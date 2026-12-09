@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.5, 2026-12-09
 
 - `daifuku task`, its `--json` and `daifuku doctor` name task ids a backlog
   gives to more than one task. Only the first of them was ever handed out,
@@ -26,6 +26,8 @@
   cells in the order the fleets are listed, whether the others are open or
   not, so six terminals and four more on a portrait monitor fill it two by
   five. A fleet that goes where the cursor is keeps a grid of its own.
+- serde_json is now 1.0.157, which fixes three advisories in how it parses
+  JSON, and serde and pin-project-lite move off versions that were yanked.
 
 ## 0.4.4, 2026-11-21
 
