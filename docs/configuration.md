@@ -204,12 +204,13 @@ The outer gap goes around the area as it goes around the monitor, so on the
 monitor's own edges the terminals line up with a fleet that fills all of it.
 Two fleets on the two halves have twice the outer gap between them.
 
-Fleets that go on the same monitor and fill the same area share one grid,
-planned for all their terminals together. Each fleet takes its cells in the
-order the fleets are listed, whether the others are open or not, so a fleet's
-terminals do not move when another one opens: six agents and four more on
-the portrait monitor fill it two by five, the six in the top three rows. The
-first `shape` among them is the grid's shape. A fleet with
+Fleets that go on the same monitor and fill the same area share one grid
+while they are open, planned for all their open terminals together. Each
+fleet takes its cells in the order the fleets are listed, so six agents and
+four more on the portrait monitor fill it two by five, the six in the top
+three rows. A fleet open alone fills the area again: when another one opens
+or closes, the open fleets that share its grid are snapped into their new
+cells. The first `shape` among the open ones is the grid's shape. A fleet with
 `"monitor": "cursor"` keeps a grid of its own.
 
 ### The grid
