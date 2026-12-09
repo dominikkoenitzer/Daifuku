@@ -497,7 +497,7 @@
     },
     "Priority": {
       "description": "The processor priority a group of processes runs at. Read in any case,\nas `monitor` and `area` are.",
-      "oneOf": [
+      "anyOf": [
         {
           "description": "Only when nothing else wants the processor, as a build should run\nwhile someone plays or listens to music.",
           "type": "string",
@@ -512,6 +512,10 @@
           "description": "As any other program.",
           "type": "string",
           "const": "normal"
+        },
+        {
+          "type": "string",
+          "pattern": "^([iI][dD][lL][eE]|[bB][eE][lL][oO][wW][--][nN][oO][rR][mM][aA][lL]|[nN][oO][rR][mM][aA][lL])$"
         }
       ]
     },

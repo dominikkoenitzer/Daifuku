@@ -645,6 +645,7 @@ fn any_case(words: &[&str]) -> String {
 /// as `monitor` and `area` are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
+#[schemars(transform = priority_in_any_case)]
 pub enum Priority {
     /// Only when nothing else wants the processor, as a build should run
     /// while someone plays or listens to music.
@@ -665,6 +666,22 @@ impl Priority {
             Self::Normal => "normal",
         }
     }
+}
+
+/// Lets the derived schema of [`Priority`] take every name in any case, as
+/// the loader does. The names stay what an editor offers, each with what it
+/// means; a pattern built from those same names takes the rest.
+fn priority_in_any_case(schema: &mut schemars::Schema) {
+    let Some(serde_json::Value::Array(mut names)) = schema.remove("oneOf") else {
+        return;
+    };
+    let words: Vec<String> = names
+        .iter()
+        .filter_map(|n| Some(n.get("const")?.as_str()?.to_owned()))
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    names.push(serde_json::json!({ "type": "string", "pattern": any_case(&words) }));
+    schema.insert("anyOf".into(), serde_json::Value::Array(names));
 }
 
 impl<'de> Deserialize<'de> for Priority {
@@ -1036,8 +1053,15 @@ pub enum ConfigError {
         reason: String,
     },
     /// One combination bound twice.
-    #[error("`{0}` is bound twice")]
-    DuplicateHotkey(String),
+    #[error("`{key}` is bound twice, by {first} and {second}")]
+    DuplicateHotkey {
+        /// The combination, as Daifuku spells it.
+        key: String,
+        /// Where it is bound first.
+        first: String,
+        /// Where it is bound again.
+        second: String,
+    },
     /// A fleet to open with another that is not in the file, or is that
     /// fleet itself.
     #[error("fleet `{name}` opens `{other}` with it, which is {reason}")]
@@ -1400,14 +1424,18 @@ impl Config {
                 });
             }
         }
-        let mut bound = BTreeSet::new();
-        for text in self.all_hotkeys() {
+        let mut bound = BTreeMap::new();
+        for (place, text) in self.all_hotkeys() {
             let key = text.parse().map_err(|e| ConfigError::Hotkey {
                 text: text.0.clone(),
                 reason: e.to_string(),
             })?;
-            if !bound.insert(key) {
-                return Err(ConfigError::DuplicateHotkey(key.to_string()));
+            if let Some(first) = bound.insert(key, place.clone()) {
+                return Err(ConfigError::DuplicateHotkey {
+                    key: key.to_string(),
+                    first,
+                    second: place,
+                });
             }
         }
         Ok(())
@@ -1490,13 +1518,21 @@ impl Config {
             .map(|(n, a)| (n.as_str(), a))
     }
 
-    fn all_hotkeys(&self) -> impl Iterator<Item = &HotkeyText> {
-        self.hotkeys
-            .next_waiting
+    /// Every hotkey in the file, with where it is bound.
+    fn all_hotkeys(&self) -> impl Iterator<Item = (String, &HotkeyText)> {
+        let global = [
+            ("next_waiting", &self.hotkeys.next_waiting),
+            ("snap", &self.hotkeys.snap),
+            ("close", &self.hotkeys.close),
+        ];
+        let global = global
+            .into_iter()
+            .filter_map(|(name, key)| Some((format!("`{name}` under hotkeys"), key.as_ref()?)));
+        let fleets = self
+            .fleets
             .iter()
-            .chain(self.hotkeys.snap.iter())
-            .chain(self.hotkeys.close.iter())
-            .chain(self.fleets.iter().filter_map(|f| f.hotkey.as_ref()))
+            .filter_map(|f| Some((format!("fleet `{}`", f.name), f.hotkey.as_ref()?)));
+        global.chain(fleets)
     }
 
     /// A fleet by name, ignoring case.
@@ -1947,7 +1983,30 @@ mod tests {
         let text = r#"{"hotkeys":{"snap":"alt + ctrl + enter"}}"#;
         assert_eq!(
             Config::from_json(text),
-            Err(ConfigError::DuplicateHotkey("ctrl + alt + return".into()))
+            Err(ConfigError::DuplicateHotkey {
+                key: "ctrl + alt + return".into(),
+                first: "`snap` under hotkeys".into(),
+                second: "fleet `agents`".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_hotkey_bound_twice_names_both_keys() {
+        let e = Config::from_json(r#"{"fleets":[{"name":"a"},{"name":"b"}]}"#).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "`ctrl + alt + return` is bound twice, by fleet `a` and fleet `b`"
+        );
+        let e = Config::from_json(r#"{"hotkeys":{"snap":"ctrl + alt + n"}}"#).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "`ctrl + alt + n` is bound twice, by `next_waiting` under hotkeys and `snap` under hotkeys"
+        );
+        let e = Config::from_json(r#"{"hotkeys":{"close":"ctrl + alt + backspace"}}"#).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "`ctrl + alt + backspace` is bound twice, by `snap` under hotkeys and `close` under hotkeys"
         );
     }
 
@@ -2356,6 +2415,43 @@ mod tests {
             Err(ConfigError::Parse(_))
         ));
         assert_eq!(Fleet::default().priority, None);
+    }
+
+    #[test]
+    fn the_schema_takes_every_priority_the_loader_takes() {
+        let schema: serde_json::Value = serde_json::from_str(&Config::schema()).unwrap();
+        let priority = schema["$defs"]["Priority"]["anyOf"].as_array().unwrap();
+        let pattern = priority.iter().find_map(|s| s["pattern"].as_str()).unwrap();
+        for text in ["idle", "IDLE", "Below-Normal", "Normal"] {
+            assert!(text.parse::<Priority>().is_ok(), "the loader takes {text}");
+            assert!(matches_any_case(pattern, text), "the schema takes {text}");
+        }
+        for text in ["low", "below normal", "belownormal", "idles"] {
+            assert!(text.parse::<Priority>().is_err(), "{text}");
+            assert!(!matches_any_case(pattern, text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_schema_says_what_each_priority_means() {
+        let schema: serde_json::Value = serde_json::from_str(&Config::schema()).unwrap();
+        let named: Vec<(&str, &str)> = schema["$defs"]["Priority"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| Some((s["const"].as_str()?, s["description"].as_str()?)))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (
+                    "idle",
+                    "Only when nothing else wants the processor, as a build should run\nwhile someone plays or listens to music."
+                ),
+                ("below-normal", "Below other programs."),
+                ("normal", "As any other program."),
+            ]
+        );
     }
 
     #[test]
