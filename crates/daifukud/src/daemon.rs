@@ -1093,9 +1093,10 @@ impl Daemon {
             None => OpenFleet::new(&fleet.name),
         };
         self.opening_windows();
+        let open = self.open_fleets();
         let result = self
             .desk
-            .open(fleet, &self.config, &mut record, self.elevated);
+            .open(fleet, &self.config, &open, &mut record, self.elevated);
         if front
             && result.is_ok()
             && let Some(first) = record.windows().next()
@@ -1104,6 +1105,7 @@ impl Daemon {
         }
         if record.windows().next().is_some() {
             self.fleets.push(record);
+            self.snap_sharing(fleet);
         }
         self.refresh_borders();
         match result {
@@ -1113,6 +1115,30 @@ impl Daemon {
                 Response::said(said.join("; "))
             }
             Err(e) => Response::error(format!("{e:#}")),
+        }
+    }
+
+    /// The names of the fleets that are open.
+    fn open_fleets(&self) -> Vec<String> {
+        self.fleets.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// Snaps the other open fleets that share a grid with `fleet`, which
+    /// just opened, into the cells the grid now leaves them.
+    fn snap_sharing(&mut self, fleet: &daifuku_core::config::Fleet) {
+        let open = self.open_fleets();
+        let definitions: Vec<_> = self
+            .fleets
+            .iter()
+            .map(|r| self.definition(&r.name))
+            .collect();
+        for (record, definition) in self.fleets.iter_mut().zip(definitions) {
+            if let Some(other) = definition
+                && !other.name.eq_ignore_ascii_case(&fleet.name)
+                && fleet::shares_grid(&other, fleet, &self.config)
+            {
+                let _ = self.desk.snap(&other, &self.config, &open, record);
+            }
         }
     }
 
@@ -1174,6 +1200,7 @@ impl Daemon {
 
     fn snap(&mut self) -> Response {
         let mut snapped = 0;
+        let open = self.open_fleets();
         let definitions: Vec<_> = self
             .fleets
             .iter()
@@ -1181,7 +1208,7 @@ impl Daemon {
             .collect();
         for (record, definition) in self.fleets.iter_mut().zip(definitions) {
             if let Some(fleet) = definition
-                && fleet::snap(&fleet, &self.config, record, true).is_ok()
+                && fleet::snap(&fleet, &self.config, &open, record, true).is_ok()
             {
                 snapped += record.windows().count();
             }
@@ -2196,6 +2223,7 @@ impl Daemon {
     /// restores it.
     fn follow_monitors(&mut self, before: &[daifuku_core::monitor::MonitorInfo]) {
         let cursor = daifuku_win::monitor::cursor();
+        let open = self.open_fleets();
         let definitions: Vec<_> = self
             .fleets
             .iter()
@@ -2203,10 +2231,18 @@ impl Daemon {
             .collect();
         for (record, definition) in self.fleets.iter_mut().zip(definitions) {
             if let Some(fleet) = definition
-                && fleet::moved(&fleet, &self.config, record, before, &self.monitors, cursor)
+                && fleet::moved(
+                    &fleet,
+                    &self.config,
+                    &open,
+                    record,
+                    before,
+                    &self.monitors,
+                    cursor,
+                )
             {
                 tracing::info!(fleet = %record.name, "monitors changed, snapping the fleet");
-                let _ = fleet::snap(&fleet, &self.config, record, false);
+                let _ = fleet::snap(&fleet, &self.config, &open, record, false);
             }
         }
         self.drop_closed_fleets();
@@ -2729,7 +2765,8 @@ impl Daemon {
                     |i| self.fleets.remove(i),
                 );
             let window = format!("{w:#x}");
-            match fleet::rejoin(&definition, &self.config, &mut record, w, seat.cell) {
+            let open = self.open_fleets();
+            match fleet::rejoin(&definition, &self.config, &open, &mut record, w, seat.cell) {
                 Ok(true) => {
                     tracing::info!(%window, fleet = %definition.name, cell = seat.cell, "a peer is back in its cell");
                 }
@@ -2912,9 +2949,10 @@ impl Daemon {
             .iter()
             .position(|f| f.name.eq_ignore_ascii_case(&base.name))
             .map_or_else(|| OpenFleet::new(&base.name), |i| self.fleets.remove(i));
+        let open = self.open_fleets();
         let spot = match self
             .desk
-            .spot(&base, &self.config, spawn, restoring, &mut record)
+            .spot(&base, &self.config, &open, spawn, restoring, &mut record)
         {
             Ok(Some(spot)) => spot,
             Ok(None) => {
@@ -6070,6 +6108,7 @@ mod tests {
             &mut self,
             fleet: &daifuku_core::config::Fleet,
             _: &Config,
+            _: &[String],
             record: &mut OpenFleet,
             _: bool,
         ) -> anyhow::Result<String> {
@@ -6088,6 +6127,7 @@ mod tests {
             &mut self,
             base: &daifuku_core::config::Fleet,
             config: &Config,
+            open: &[String],
             spawn: &Spawn,
             beside: bool,
             record: &mut OpenFleet,
@@ -6095,12 +6135,23 @@ mod tests {
             fleet::spot_on(
                 base,
                 config,
+                open,
                 spawn,
                 beside,
                 record,
                 &[stand_in_monitor()],
                 (0, 0),
             )
+        }
+
+        fn snap(
+            &mut self,
+            _: &daifuku_core::config::Fleet,
+            _: &Config,
+            _: &[String],
+            _: &mut OpenFleet,
+        ) -> anyhow::Result<()> {
+            Ok(())
         }
 
         fn spawn(

@@ -79,6 +79,7 @@ pub trait Desk {
         &mut self,
         fleet: &Fleet,
         config: &Config,
+        open_fleets: &[String],
         record: &mut OpenFleet,
         elevated: bool,
     ) -> anyhow::Result<String>;
@@ -92,10 +93,21 @@ pub trait Desk {
         &mut self,
         base: &Fleet,
         config: &Config,
+        open_fleets: &[String],
         spawn: &Spawn,
         beside: bool,
         record: &mut OpenFleet,
     ) -> anyhow::Result<Option<Spot>>;
+
+    /// Puts an open fleet's terminals back in their cells, as [`snap`] does
+    /// without restoring them.
+    fn snap(
+        &mut self,
+        fleet: &Fleet,
+        config: &Config,
+        open_fleets: &[String],
+        record: &mut OpenFleet,
+    ) -> anyhow::Result<()>;
 
     /// Opens one peer, as [`spawn`] does.
     fn spawn(
@@ -124,21 +136,33 @@ impl Desk for Live {
         &mut self,
         fleet: &Fleet,
         config: &Config,
+        open_fleets: &[String],
         record: &mut OpenFleet,
         elevated: bool,
     ) -> anyhow::Result<String> {
-        open(fleet, config, record, elevated)
+        open(fleet, config, open_fleets, record, elevated)
     }
 
     fn spot(
         &mut self,
         base: &Fleet,
         config: &Config,
+        open_fleets: &[String],
         spawn: &Spawn,
         beside: bool,
         record: &mut OpenFleet,
     ) -> anyhow::Result<Option<Spot>> {
-        spot(base, config, spawn, beside, record)
+        spot(base, config, open_fleets, spawn, beside, record)
+    }
+
+    fn snap(
+        &mut self,
+        fleet: &Fleet,
+        config: &Config,
+        open_fleets: &[String],
+        record: &mut OpenFleet,
+    ) -> anyhow::Result<()> {
+        snap(fleet, config, open_fleets, record, false)
     }
 
     fn spawn(
@@ -175,11 +199,13 @@ impl Desk for Live {
 fn cells(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     stay_on: Option<&str>,
 ) -> anyhow::Result<(MonitorInfo, Vec<Rect>)> {
     plan(
         fleet,
         config,
+        open_fleets,
         stay_on,
         &monitor::monitors(),
         monitor::cursor(),
@@ -192,12 +218,13 @@ fn cells(
 fn plan(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     stay_on: Option<&str>,
     monitors: &[MonitorInfo],
     cursor: (i32, i32),
 ) -> Option<(MonitorInfo, Vec<Rect>)> {
     let m = pick(monitors, &home_pick(&fleet.monitor, stay_on), cursor)?.clone();
-    let (before, total, shape) = shared_grid(fleet, config);
+    let (before, total, shape) = shared_grid(fleet, config, open_fleets);
     let cells = Grid::plan(total, fleet.area.within(m.work), config.gaps, shape)
         .into_iter()
         .skip(before as usize)
@@ -206,27 +233,30 @@ fn plan(
     Some((m, cells))
 }
 
-/// The grid `fleet` shares with every other fleet of `config` that goes on
-/// the same monitor and fills the same area of it, so they tile it together
-/// instead of each filling all of it on top of the others: how many of its
-/// cells come before `fleet`'s, how many there are, and its shape. The
-/// fleets take their cells in config order, whichever of them are open, so a
-/// fleet's cells do not move when another opens. A fleet that goes where the
-/// cursor is shares with none, as where the others' cursor was is not known,
-/// and neither does one that is not in the config as it stands, such as the
-/// one-terminal fleet a peer is placed by.
-fn shared_grid(fleet: &Fleet, config: &Config) -> (u32, u32, Option<Shape>) {
+/// The grid `fleet` shares with every other fleet of `config` that is open,
+/// named in `open_fleets`, and [`shares_grid`] with it, so they tile it
+/// together instead of each filling all of it on top of the others: how many
+/// of its cells come before `fleet`'s, how many there are, and its shape.
+/// The fleets take their cells in config order. A fleet open alone fills the
+/// grid it would have to itself, so the others are snapped again when one
+/// opens.
+fn shared_grid(
+    fleet: &Fleet,
+    config: &Config,
+    open_fleets: &[String],
+) -> (u32, u32, Option<Shape>) {
     let alone = (0, fleet.count, fleet.shape);
-    if fleet.monitor == MonitorPick::Cursor || !config.fleets.contains(fleet) {
+    if !shares_grid(fleet, fleet, config) {
         return alone;
     }
+    let is_open = |f: &Fleet| open_fleets.iter().any(|n| n.eq_ignore_ascii_case(&f.name));
     let mut before = 0;
     let mut total = 0;
     let mut shape = None;
     for f in config
         .fleets
         .iter()
-        .filter(|f| f.monitor == fleet.monitor && f.area == fleet.area)
+        .filter(|f| shares_grid(f, fleet, config) && (*f == fleet || is_open(f)))
     {
         if f == fleet {
             before = total;
@@ -237,6 +267,19 @@ fn shared_grid(fleet: &Fleet, config: &Config) -> (u32, u32, Option<Shape>) {
     (before, total, shape)
 }
 
+/// Whether fleets `a` and `b` of `config` go on the same monitor and fill
+/// the same area of it, and so share a grid while both are open. A fleet
+/// that goes where the cursor is shares with none, as where the others'
+/// cursor was is not known, and neither does one that is not in the config
+/// as it stands, such as the one-terminal fleet a peer is placed by.
+pub fn shares_grid(a: &Fleet, b: &Fleet, config: &Config) -> bool {
+    a.monitor != MonitorPick::Cursor
+        && a.monitor == b.monitor
+        && a.area == b.area
+        && config.fleets.contains(a)
+        && config.fleets.contains(b)
+}
+
 /// Whether the monitors going from `before` to `now` moved an open fleet's
 /// cells, or changed the scale of the monitor they are on, which makes
 /// Windows resize its terminals. A change anywhere else, such as a taskbar
@@ -244,14 +287,22 @@ fn shared_grid(fleet: &Fleet, config: &Config) -> (u32, u32, Option<Shape>) {
 pub fn moved(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     record: &OpenFleet,
     before: &[MonitorInfo],
     now: &[MonitorInfo],
     cursor: (i32, i32),
 ) -> bool {
     let on = |monitors: &[MonitorInfo]| {
-        plan(fleet, config, Some(&record.monitor), monitors, cursor)
-            .map(|(m, cells)| (m.dpi, cells))
+        plan(
+            fleet,
+            config,
+            open_fleets,
+            Some(&record.monitor),
+            monitors,
+            cursor,
+        )
+        .map(|(m, cells)| (m.dpi, cells))
     };
     on(before) != on(now)
 }
@@ -284,6 +335,7 @@ fn terminals() -> BTreeSet<u64> {
 pub fn open(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     record: &mut OpenFleet,
     elevated: bool,
 ) -> anyhow::Result<String> {
@@ -294,7 +346,7 @@ pub fn open(
         .slots
         .truncate(usize::try_from(fleet.count).unwrap_or(usize::MAX));
     let stay_on = record.windows().next().map(|_| record.monitor.clone());
-    let (m, cells) = cells(fleet, config, stay_on.as_deref())?;
+    let (m, cells) = cells(fleet, config, open_fleets, stay_on.as_deref())?;
     settle(fleet, record, &m, cells.len());
     let empty: Vec<usize> = (0..cells.len())
         .filter(|&i| record.slots[i].is_none())
@@ -470,6 +522,7 @@ pub enum Spot {
 pub fn spot(
     base: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     spawn: &Spawn,
     beside: bool,
     record: &mut OpenFleet,
@@ -478,6 +531,7 @@ pub fn spot(
     spot_on(
         base,
         config,
+        open_fleets,
         spawn,
         beside,
         record,
@@ -488,9 +542,11 @@ pub fn spot(
 
 /// [`spot`] on `monitors` with the cursor at `cursor`, for a record whose
 /// closed terminals are pruned already.
+#[allow(clippy::too_many_arguments)]
 pub fn spot_on(
     base: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     spawn: &Spawn,
     beside: bool,
     record: &mut OpenFleet,
@@ -502,7 +558,7 @@ pub fn spot_on(
         .cell
         .or_else(|| (open && !spawn.placed()).then_some(Cell::Free));
     if let Some(cell) = cell {
-        match plan_cell(base, config, record, cell, monitors, cursor)? {
+        match plan_cell(base, config, open_fleets, record, cell, monitors, cursor)? {
             Some((slot, rect)) => return Ok(Some(Spot::Cell { slot, rect })),
             None if spawn.cell.is_some() && !beside => return Ok(None),
             None => {}
@@ -512,8 +568,8 @@ pub fn spot_on(
         return Ok(Some(Spot::Loose));
     };
     let stay_on = (open && spawn.monitor.is_none()).then_some(record.monitor.as_str());
-    let (m, cells) =
-        plan(&fleet, config, stay_on, monitors, cursor).ok_or_else(|| anyhow!("no monitor"))?;
+    let (m, cells) = plan(&fleet, config, open_fleets, stay_on, monitors, cursor)
+        .ok_or_else(|| anyhow!("no monitor"))?;
     let Some(&rect) = cells.first() else {
         return Ok(Some(Spot::Loose));
     };
@@ -547,6 +603,7 @@ fn free_slot(slots: &[Option<u64>], cell: Cell) -> Option<usize> {
 fn plan_cell(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     record: &mut OpenFleet,
     cell: Cell,
     monitors: &[MonitorInfo],
@@ -556,8 +613,15 @@ fn plan_cell(
         .slots
         .truncate(usize::try_from(fleet.count).unwrap_or(usize::MAX));
     let stay_on = record.windows().next().map(|_| record.monitor.clone());
-    let (m, cells) = plan(fleet, config, stay_on.as_deref(), monitors, cursor)
-        .ok_or_else(|| anyhow!("no monitor"))?;
+    let (m, cells) = plan(
+        fleet,
+        config,
+        open_fleets,
+        stay_on.as_deref(),
+        monitors,
+        cursor,
+    )
+    .ok_or_else(|| anyhow!("no monitor"))?;
     settle(fleet, record, &m, cells.len());
     Ok(free_slot(&record.slots, cell).map(|slot| (slot, cells[slot])))
 }
@@ -574,6 +638,7 @@ fn plan_cell(
 pub fn rejoin(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     record: &mut OpenFleet,
     w: u64,
     cell: u32,
@@ -582,6 +647,7 @@ pub fn rejoin(
     rejoin_on(
         fleet,
         config,
+        open_fleets,
         record,
         w,
         cell,
@@ -592,9 +658,11 @@ pub fn rejoin(
 
 /// [`rejoin`] on `monitors` with the cursor at `cursor`, for a record whose
 /// closed terminals are pruned already.
+#[allow(clippy::too_many_arguments)]
 fn rejoin_on(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     record: &mut OpenFleet,
     w: u64,
     cell: u32,
@@ -602,7 +670,15 @@ fn rejoin_on(
     cursor: (i32, i32),
 ) -> anyhow::Result<bool> {
     let own = usize::try_from(cell).ok().and_then(|n| n.checked_sub(1));
-    match plan_cell(fleet, config, record, Cell::At(cell), monitors, cursor)? {
+    match plan_cell(
+        fleet,
+        config,
+        open_fleets,
+        record,
+        Cell::At(cell),
+        monitors,
+        cursor,
+    )? {
         Some((slot, _)) if Some(slot) == own => {
             record.slots[slot] = Some(w);
             Ok(true)
@@ -801,6 +877,7 @@ fn place_all(record: &OpenFleet, cells: &[Rect], restore: bool) {
 pub fn snap(
     fleet: &Fleet,
     config: &Config,
+    open_fleets: &[String],
     record: &mut OpenFleet,
     restore: bool,
 ) -> anyhow::Result<()> {
@@ -808,7 +885,7 @@ pub fn snap(
     record
         .slots
         .truncate(usize::try_from(fleet.count).unwrap_or(usize::MAX));
-    let (m, cells) = cells(fleet, config, Some(&record.monitor))?;
+    let (m, cells) = cells(fleet, config, open_fleets, Some(&record.monitor))?;
     settle(fleet, record, &m, cells.len());
     place_all(record, &cells, restore);
     Ok(())
@@ -1138,7 +1215,7 @@ mod tests {
         ] {
             let fleet = fleet_on(pick.clone());
             let moves = |before: &[MonitorInfo], now: &[MonitorInfo]| {
-                moved(&fleet, &config, &on_right, before, now, cursor)
+                moved(&fleet, &config, &[], &on_right, before, now, cursor)
             };
             assert!(
                 !moves(&both, &[left(wide), right(right_bar, 96)]),
@@ -1195,7 +1272,7 @@ mod tests {
                     area,
                     ..Fleet::default()
                 };
-                let (on, cells) = plan(&fleet, &config, None, &monitors, (0, 0)).unwrap();
+                let (on, cells) = plan(&fleet, &config, &[], None, &monitors, (0, 0)).unwrap();
                 assert_eq!(on.device, m.device);
                 let part = area.within(m.work);
                 assert_eq!(cells, Grid::plan(3, part, config.gaps, None), "{area:?}");
@@ -1210,7 +1287,7 @@ mod tests {
         }
         // Full is the whole work area, as before areas existed.
         let fleet = fleet_on(MonitorPick::Landscape);
-        let (_, cells) = plan(&fleet, &config, None, &monitors, (0, 0)).unwrap();
+        let (_, cells) = plan(&fleet, &config, &[], None, &monitors, (0, 0)).unwrap();
         assert_eq!(cells, Grid::plan(6, primary.work, config.gaps, None));
     }
 
@@ -1231,7 +1308,9 @@ mod tests {
         }];
         let cells = |name| {
             let fleet = config.fleet(name).unwrap();
-            plan(fleet, &config, None, &monitors, (0, 0)).unwrap().1
+            plan(fleet, &config, &[], None, &monitors, (0, 0))
+                .unwrap()
+                .1
         };
         assert_eq!(cells("lead"), vec![Rect::new(24, 24, 1896, 2088)]);
         assert_eq!(
@@ -1244,8 +1323,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn two_fleets_on_one_monitor_and_area_share_one_grid_without_overlap() {
+    /// Two fleets on the portrait monitor's whole area, one on the left of
+    /// the landscape monitor and two that follow the cursor.
+    fn shared_config() -> Config {
         let text = r#"{"fleets":[
             {"name":"agents","count":6,"monitor":"portrait","hotkey":"ctrl + alt + return"},
             {"name":"lead","count":1,"monitor":"landscape","area":"left","hotkey":null},
@@ -1253,32 +1333,32 @@ mod tests {
             {"name":"near","count":2,"monitor":"cursor","hotkey":null},
             {"name":"also","count":2,"monitor":"cursor","hotkey":null}
         ]}"#;
-        let config = Config::from_json(text).unwrap();
-        let landscape = MonitorInfo {
-            device: r"\\.\DISPLAY1".into(),
-            bounds: Rect::new(0, 0, 3840, 2160),
-            work: Rect::new(0, 0, 3840, 2112),
-            dpi: 144,
-            primary: true,
-        };
-        let portrait = MonitorInfo {
-            device: r"\\.\DISPLAY2".into(),
-            bounds: Rect::new(3840, -400, 4920, 1520),
-            work: Rect::new(3840, -400, 4920, 1472),
-            dpi: 96,
-            primary: false,
-        };
-        let monitors = [landscape.clone(), portrait.clone()];
-        let cells = |name| {
-            let fleet = config.fleet(name).unwrap();
-            plan(fleet, &config, None, &monitors, (0, 0)).unwrap().1
-        };
-        let shared = Grid::plan(10, portrait.work, config.gaps, None);
-        assert_eq!(cells("agents"), shared[..6]);
-        assert_eq!(cells("work"), shared[6..]);
-        let all: Vec<Rect> = cells("agents").into_iter().chain(cells("work")).collect();
-        for (i, a) in all.iter().enumerate() {
-            for b in &all[i + 1..] {
+        Config::from_json(text).unwrap()
+    }
+
+    /// A landscape monitor and a portrait one right of it.
+    fn landscape_and_portrait() -> [MonitorInfo; 2] {
+        [
+            MonitorInfo {
+                device: r"\\.\DISPLAY1".into(),
+                bounds: Rect::new(0, 0, 3840, 2160),
+                work: Rect::new(0, 0, 3840, 2112),
+                dpi: 144,
+                primary: true,
+            },
+            MonitorInfo {
+                device: r"\\.\DISPLAY2".into(),
+                bounds: Rect::new(3840, -400, 4920, 1520),
+                work: Rect::new(3840, -400, 4920, 1472),
+                dpi: 96,
+                primary: false,
+            },
+        ]
+    }
+
+    fn assert_apart(cells: &[Rect]) {
+        for (i, a) in cells.iter().enumerate() {
+            for b in &cells[i + 1..] {
                 let apart = a.right <= b.left
                     || b.right <= a.left
                     || a.bottom <= b.top
@@ -1286,6 +1366,25 @@ mod tests {
                 assert!(apart, "{a:?} overlaps {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn two_fleets_on_one_monitor_and_area_share_one_grid_without_overlap() {
+        let config = shared_config();
+        let monitors = landscape_and_portrait();
+        let [landscape, portrait] = monitors.clone();
+        let open: Vec<String> = config.fleets.iter().map(|f| f.name.clone()).collect();
+        let cells = |name| {
+            let fleet = config.fleet(name).unwrap();
+            plan(fleet, &config, &open, None, &monitors, (0, 0))
+                .unwrap()
+                .1
+        };
+        let shared = Grid::plan(10, portrait.work, config.gaps, None);
+        assert_eq!(cells("agents"), shared[..6]);
+        assert_eq!(cells("work"), shared[6..]);
+        let all: Vec<Rect> = cells("agents").into_iter().chain(cells("work")).collect();
+        assert_apart(&all);
         // Another area, and fleets that follow the cursor, keep their own grid.
         assert_eq!(
             cells("lead"),
@@ -1302,9 +1401,53 @@ mod tests {
             ..config.fleet("work").unwrap().clone()
         };
         assert_eq!(
-            plan(&alone, &config, None, &monitors, (0, 0)).unwrap().1,
+            plan(&alone, &config, &open, None, &monitors, (0, 0))
+                .unwrap()
+                .1,
             Grid::plan(1, portrait.work, config.gaps, None)
         );
+    }
+
+    #[test]
+    fn a_fleet_open_alone_gets_the_grid_it_would_have_on_its_own() {
+        let config = shared_config();
+        let monitors = landscape_and_portrait();
+        let work_area = monitors[1].work;
+        for (name, count) in [("agents", 6), ("work", 4)] {
+            let fleet = config.fleet(name).unwrap();
+            let open = [name.to_owned()];
+            let (_, cells) = plan(fleet, &config, &open, None, &monitors, (0, 0)).unwrap();
+            assert_eq!(
+                cells,
+                Grid::plan(count, work_area, config.gaps, fleet.shape),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_a_second_fleet_on_the_same_grid_plans_both_again_without_overlap() {
+        let config = shared_config();
+        let monitors = landscape_and_portrait();
+        let work_area = monitors[1].work;
+        let cells = |name, open: &[String]| {
+            let fleet = config.fleet(name).unwrap();
+            plan(fleet, &config, open, None, &monitors, (0, 0))
+                .unwrap()
+                .1
+        };
+        let before = cells("work", &["work".to_owned()]);
+        assert_eq!(before, Grid::plan(4, work_area, config.gaps, None));
+        let both = ["work".to_owned(), "agents".to_owned()];
+        let shared = Grid::plan(10, work_area, config.gaps, None);
+        assert_eq!(cells("agents", &both), shared[..6]);
+        assert_eq!(cells("work", &both), shared[6..]);
+        assert_ne!(cells("work", &both), before);
+        let all: Vec<Rect> = cells("agents", &both)
+            .into_iter()
+            .chain(cells("work", &both))
+            .collect();
+        assert_apart(&all);
     }
 
     #[test]
@@ -1370,10 +1513,10 @@ mod tests {
             dpi: 144,
             primary: true,
         }];
-        let (_, all) = plan(crew, &config, None, &monitors, (0, 0)).unwrap();
+        let (_, all) = plan(crew, &config, &[], None, &monitors, (0, 0)).unwrap();
         let mut record = OpenFleet::new("crew");
         let take = |record: &mut OpenFleet, cell| {
-            let got = plan_cell(crew, &config, record, cell, &monitors, (0, 0));
+            let got = plan_cell(crew, &config, &[], record, cell, &monitors, (0, 0));
             if let Ok(Some((slot, _))) = &got {
                 record.slots[*slot] = Some(100 + u64::try_from(*slot).unwrap());
             }
@@ -1441,11 +1584,12 @@ mod tests {
         let config = crew_config("landscape");
         let crew = config.fleet("crew").unwrap();
         let monitors = crew_monitors();
-        let (_, all) = plan(crew, &config, None, &monitors, (0, 0)).unwrap();
+        let (_, all) = plan(crew, &config, &[], None, &monitors, (0, 0)).unwrap();
         let mut record = record(r"\\.\DISPLAY1", vec![Some(1), None, None]);
         let got = spot_on(
             crew,
             &config,
+            &[],
             &Spawn::default(),
             false,
             &mut record,
@@ -1470,6 +1614,7 @@ mod tests {
         let got = spot_on(
             crew,
             &config,
+            &[],
             &Spawn::default(),
             false,
             &mut full,
@@ -1482,6 +1627,7 @@ mod tests {
         let got = spot_on(
             crew,
             &config,
+            &[],
             &Spawn::default(),
             false,
             &mut closed,
@@ -1502,6 +1648,7 @@ mod tests {
         let got = spot_on(
             crew,
             &config,
+            &[],
             &Spawn::default(),
             false,
             &mut full,
@@ -1522,7 +1669,7 @@ mod tests {
             ..Spawn::default()
         };
         let mut r = open();
-        let got = spot_on(crew, &config, &left, false, &mut r, &monitors, (0, 0));
+        let got = spot_on(crew, &config, &[], &left, false, &mut r, &monitors, (0, 0));
         assert_eq!(
             got.unwrap(),
             Some(Spot::Area {
@@ -1537,7 +1684,16 @@ mod tests {
             ..Spawn::default()
         };
         let mut r = open();
-        let got = spot_on(crew, &config, &portrait, false, &mut r, &monitors, (0, 0));
+        let got = spot_on(
+            crew,
+            &config,
+            &[],
+            &portrait,
+            false,
+            &mut r,
+            &monitors,
+            (0, 0),
+        );
         assert_eq!(
             got.unwrap(),
             Some(Spot::Area {
@@ -1556,6 +1712,7 @@ mod tests {
         let got = spot_on(
             &Fleet::default(),
             &config,
+            &[],
             &Spawn::default(),
             false,
             &mut r,
@@ -1575,9 +1732,27 @@ mod tests {
             ..Spawn::default()
         };
         let mut full = record(r"\\.\DISPLAY1", vec![Some(1), Some(2), Some(3)]);
-        let got = spot_on(crew, &config, &cell, false, &mut full, &monitors, (0, 0));
+        let got = spot_on(
+            crew,
+            &config,
+            &[],
+            &cell,
+            false,
+            &mut full,
+            &monitors,
+            (0, 0),
+        );
         assert_eq!(got.unwrap(), None);
-        let got = spot_on(crew, &config, &cell, true, &mut full, &monitors, (0, 0));
+        let got = spot_on(
+            crew,
+            &config,
+            &[],
+            &cell,
+            true,
+            &mut full,
+            &monitors,
+            (0, 0),
+        );
         assert_eq!(got.unwrap(), Some(right_half()));
     }
 
@@ -1597,7 +1772,7 @@ mod tests {
             primary: true,
         }];
         let back = |record: &mut OpenFleet, w, cell| {
-            rejoin_on(crew, &config, record, w, cell, &monitors, (0, 0)).unwrap()
+            rejoin_on(crew, &config, &[], record, w, cell, &monitors, (0, 0)).unwrap()
         };
         // A fleet the daemon did not take back gets a record with the peer
         // in its own cell, on the fleet's monitor.
