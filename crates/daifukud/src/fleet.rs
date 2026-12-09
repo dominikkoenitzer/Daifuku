@@ -237,9 +237,10 @@ fn plan(
 /// named in `open_fleets`, and [`shares_grid`] with it, so they tile it
 /// together instead of each filling all of it on top of the others: how many
 /// of its cells come before `fleet`'s, how many there are, and its shape.
-/// The fleets take their cells in config order. A fleet open alone fills the
-/// grid it would have to itself, so the others are snapped again when one
-/// opens.
+/// The fleets take their cells in config order, each all of its count, so a
+/// terminal closed in an open fleet keeps its cell. A fleet open alone fills
+/// the grid it would have to itself, so the others are snapped again when
+/// one opens or closes.
 fn shared_grid(
     fleet: &Fleet,
     config: &Config,
@@ -1448,6 +1449,34 @@ mod tests {
             .chain(cells("work", &both))
             .collect();
         assert_apart(&all);
+    }
+
+    #[test]
+    fn a_partly_open_fleet_keeps_all_its_cells_in_the_shared_grid() {
+        let config = shared_config();
+        let monitors = landscape_and_portrait();
+        let work_area = monitors[1].work;
+        let agents = config.fleet("agents").unwrap();
+        let work = config.fleet("work").unwrap();
+        // `work` holds one terminal, as after `daifuku spawn --fleet work --cell 1`.
+        let open = ["agents".to_owned(), "work".to_owned()];
+        assert_eq!(shared_grid(agents, &config, &open), (0, 10, None));
+        assert_eq!(shared_grid(work, &config, &open), (6, 10, None));
+        let shared = Grid::plan(10, work_area, config.gaps, None);
+        let (_, cells) = plan(agents, &config, &open, None, &monitors, (0, 0)).unwrap();
+        assert_eq!(cells, shared[..6]);
+        let (_, cells) = plan(work, &config, &open, None, &monitors, (0, 0)).unwrap();
+        assert_eq!(cells, shared[6..]);
+    }
+
+    #[test]
+    fn a_fleet_planned_while_closed_counts_the_open_ones_and_itself() {
+        let config = shared_config();
+        let agents = config.fleet("agents").unwrap();
+        let work = config.fleet("work").unwrap();
+        let open = ["agents".to_owned()];
+        assert_eq!(shared_grid(agents, &config, &open), (0, 6, None));
+        assert_eq!(shared_grid(work, &config, &open), (6, 10, None));
     }
 
     #[test]
