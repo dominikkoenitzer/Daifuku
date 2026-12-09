@@ -224,6 +224,9 @@ struct Daemon {
     backlog_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// Where fleets and peers open and terminals come to the front.
     desk: Box<dyn fleet::Desk>,
+    /// Above 0 while a caller that snaps once at its end runs, so no step
+    /// of it snaps the fleets sharing a grid on its own.
+    snaps_held: u32,
     /// The fleet and peer terminals marked to keep window managers off them.
     marked: std::collections::BTreeSet<u64>,
 }
@@ -393,6 +396,7 @@ impl Daemon {
             idle_stale: false,
             backlog_stamps: HashMap::new(),
             desk: Box::new(fleet::Live),
+            snaps_held: 0,
             marked: std::collections::BTreeSet::new(),
         }
     }
@@ -1057,15 +1061,30 @@ impl Daemon {
         };
         let mut said = Vec::new();
         let mut failed = Vec::new();
-        for other in &opening_order(&self.config, fleet) {
-            match self.open_fleet(other, by_key) {
-                Response::Error { message } => failed.push(message),
-                Response::Ok {
-                    message: Some(message),
-                } => said.push(message),
-                _ => {}
+        let name = fleet.name.clone();
+        // Taken with every record listed, so a fleet already open moves no other.
+        let before = self.open_fleets();
+        let order = opening_order(&self.config, fleet);
+        let mut placed = Vec::new();
+        self.held(|d| {
+            for (i, other) in order.iter().enumerate() {
+                match d.open_fleet(other, by_key) {
+                    Response::Error { message } => failed.push(message),
+                    Response::Ok { message } => {
+                        // The last is planned with the rest open.
+                        if i + 1 == order.len() {
+                            placed.push(name.clone());
+                        }
+                        if let Some(message) = message {
+                            said.push(message);
+                        }
+                    }
+                    _ => {}
+                }
             }
-        }
+        });
+        // Once for them all, leaving out the last only when it opened.
+        self.snap_sharing(&before, &placed);
         if failed.is_empty() {
             Response::said(said.join("; "))
         } else {
@@ -1076,7 +1095,8 @@ impl Daemon {
     /// Opens a fleet, or brings back the one that is open. Its record goes
     /// back into the list whatever happens, so a failure part way loses
     /// neither the terminals that were open nor the ones just started. With
-    /// `front`, its first terminal then comes to the front.
+    /// `front`, its first terminal then comes to the front. The fleets it
+    /// shares a grid with are left for the caller to snap.
     fn open_fleet(&mut self, fleet: &daifuku_core::config::Fleet, front: bool) -> Response {
         let notes = if fleet.resume {
             self.resume_cells(fleet)
@@ -1093,9 +1113,10 @@ impl Daemon {
             None => OpenFleet::new(&fleet.name),
         };
         self.opening_windows();
+        let open = self.open_fleets();
         let result = self
             .desk
-            .open(fleet, &self.config, &mut record, self.elevated);
+            .open(fleet, &self.config, &open, &mut record, self.elevated);
         if front
             && result.is_ok()
             && let Some(first) = record.windows().next()
@@ -1114,6 +1135,54 @@ impl Daemon {
             }
             Err(e) => Response::error(format!("{e:#}")),
         }
+    }
+
+    /// The names of the fleets that are open.
+    fn open_fleets(&self) -> Vec<String> {
+        self.fleets.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// Snaps the open fleets that share a grid with a fleet that opened or
+    /// closed since the open fleets were `before` into the cells the grid
+    /// now leaves them, all but the ones in `placed`, already in theirs.
+    fn snap_sharing(&mut self, before: &[String], placed: &[String]) {
+        if self.snaps_held > 0 {
+            return;
+        }
+        let open = self.open_fleets();
+        let changed: Vec<Fleet> = before
+            .iter()
+            .filter(|n| !listed(&open, n))
+            .chain(open.iter().filter(|n| !listed(before, n)))
+            .filter_map(|n| self.definition(n))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let definitions: Vec<_> = self
+            .fleets
+            .iter()
+            .map(|r| self.definition(&r.name))
+            .collect();
+        for (record, definition) in self.fleets.iter_mut().zip(definitions) {
+            if let Some(fleet) = definition
+                && !listed(placed, &fleet.name)
+                && changed
+                    .iter()
+                    .any(|c| fleet::shares_grid(&fleet, c, &self.config))
+            {
+                let _ = self.desk.snap(&fleet, &self.config, &open, record);
+            }
+        }
+    }
+
+    /// Runs `f` with the snaps of the fleets sharing a grid held, for a
+    /// caller that snaps them once when it is done.
+    fn held<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.snaps_held += 1;
+        let out = f(self);
+        self.snaps_held -= 1;
+        out
     }
 
     /// Six scripted agents in a clean fleet on the first fleet's monitor.
@@ -1174,6 +1243,7 @@ impl Daemon {
 
     fn snap(&mut self) -> Response {
         let mut snapped = 0;
+        let open = self.open_fleets();
         let definitions: Vec<_> = self
             .fleets
             .iter()
@@ -1181,7 +1251,7 @@ impl Daemon {
             .collect();
         for (record, definition) in self.fleets.iter_mut().zip(definitions) {
             if let Some(fleet) = definition
-                && fleet::snap(&fleet, &self.config, record, true).is_ok()
+                && fleet::snap(&fleet, &self.config, &open, record, true).is_ok()
             {
                 snapped += record.windows().count();
             }
@@ -2196,6 +2266,7 @@ impl Daemon {
     /// restores it.
     fn follow_monitors(&mut self, before: &[daifuku_core::monitor::MonitorInfo]) {
         let cursor = daifuku_win::monitor::cursor();
+        let open = self.open_fleets();
         let definitions: Vec<_> = self
             .fleets
             .iter()
@@ -2203,10 +2274,18 @@ impl Daemon {
             .collect();
         for (record, definition) in self.fleets.iter_mut().zip(definitions) {
             if let Some(fleet) = definition
-                && fleet::moved(&fleet, &self.config, record, before, &self.monitors, cursor)
+                && fleet::moved(
+                    &fleet,
+                    &self.config,
+                    &open,
+                    record,
+                    before,
+                    &self.monitors,
+                    cursor,
+                )
             {
                 tracing::info!(fleet = %record.name, "monitors changed, snapping the fleet");
-                let _ = fleet::snap(&fleet, &self.config, record, false);
+                let _ = fleet::snap(&fleet, &self.config, &open, record, false);
             }
         }
         self.drop_closed_fleets();
@@ -2214,9 +2293,20 @@ impl Daemon {
 
     /// Lets go of every fleet whose terminals are all closed, so it is no
     /// longer listed as open. Its record holds nothing worth keeping: a fleet
-    /// opened again starts from its config, as a new one does.
+    /// opened again starts from its config, as a new one does. The fleets
+    /// that shared a grid with it are snapped into the cells it leaves.
     fn drop_closed_fleets(&mut self) {
+        self.drop_closed(process::session_ending());
+    }
+
+    /// [`Daemon::drop_closed_fleets`], snapping nothing when the session is
+    /// `ending`: every terminal closes then.
+    fn drop_closed(&mut self, ending: bool) {
+        let before = self.open_fleets();
         self.fleets.retain(|f| f.windows().next().is_some());
+        if !ending {
+            self.snap_sharing(&before, &[]);
+        }
         let before = self.peers.len();
         self.peers
             .retain(|p| window::exists(p.window) && window::class(p.window) == WINDOW_CLASS);
@@ -2713,6 +2803,13 @@ impl Daemon {
     /// peer would get a terminal opened over it by the fleet's key, and stay
     /// open when the fleet closes.
     fn rejoin_fleets(&mut self, seats: Vec<(u64, FleetCell)>) {
+        let before = self.open_fleets();
+        self.held(|d| d.rejoin_each(seats));
+        self.snap_sharing(&before, &[]);
+    }
+
+    /// [`Daemon::rejoin_fleets`] for each seat, leaving the snap to it.
+    fn rejoin_each(&mut self, seats: Vec<(u64, FleetCell)>) {
         for (w, seat) in seats {
             if self.fleets.iter().any(|f| f.slots.contains(&Some(w))) {
                 continue;
@@ -2720,6 +2817,7 @@ impl Daemon {
             let Some(definition) = self.definition(&seat.fleet) else {
                 continue;
             };
+            let before = self.open_fleets();
             let mut record = self
                 .fleets
                 .iter()
@@ -2729,7 +2827,8 @@ impl Daemon {
                     |i| self.fleets.remove(i),
                 );
             let window = format!("{w:#x}");
-            match fleet::rejoin(&definition, &self.config, &mut record, w, seat.cell) {
+            let open = self.open_fleets();
+            match fleet::rejoin(&definition, &self.config, &open, &mut record, w, seat.cell) {
                 Ok(true) => {
                     tracing::info!(%window, fleet = %definition.name, cell = seat.cell, "a peer is back in its cell");
                 }
@@ -2740,7 +2839,7 @@ impl Daemon {
                     tracing::warn!(%window, error = %e, "could not put a peer back in its fleet");
                 }
             }
-            self.keep_fleet(record);
+            self.keep_fleet(record, &before);
         }
     }
 
@@ -2776,22 +2875,29 @@ impl Daemon {
         // Those that had a cell open first, so a peer without one cannot take it.
         let mut order: Vec<usize> = (0..waiting.len()).collect();
         order.sort_by_key(|&i| waiting[i].cell.is_none());
-        for i in order {
-            let spawn = &waiting[i];
-            if let Some(running) = self.running(spawn) {
-                peers[i] = Some(listed(spawn, None, Some(running)));
-                self.forget_waiting(spawn);
-                continue;
-            }
-            match self.spawn(spawn, true) {
-                Response::Spawned { window, .. } => {
-                    peers[i] = Some(listed(spawn, Some(window), None));
-                    self.forget_waiting(spawn);
+        // Snapped once at the end, so a fleet open already moves once.
+        let before = self.open_fleets();
+        self.held(|d| {
+            for i in order {
+                let spawn = &waiting[i];
+                if let Some(running) = d.running(spawn) {
+                    peers[i] = Some(listed(spawn, None, Some(running)));
+                    d.forget_waiting(spawn);
+                    continue;
                 }
-                Response::Error { message } => peers[i] = Some(listed(spawn, None, Some(message))),
-                _ => {}
+                match d.spawn(spawn, true) {
+                    Response::Spawned { window, .. } => {
+                        peers[i] = Some(listed(spawn, Some(window), None));
+                        d.forget_waiting(spawn);
+                    }
+                    Response::Error { message } => {
+                        peers[i] = Some(listed(spawn, None, Some(message)));
+                    }
+                    _ => {}
+                }
             }
-        }
+        });
+        self.snap_sharing(&before, &[]);
         self.save_peers();
         Response::Restored {
             peers: peers.into_iter().flatten().collect(),
@@ -2907,23 +3013,25 @@ impl Daemon {
         // A peer in a cell joins its fleet's record, open or not yet, as does
         // one with no place of its own while the fleet is open: it takes a
         // slot of it, placed, snapped and closed with the fleet.
+        let before = self.open_fleets();
         let mut record = self
             .fleets
             .iter()
             .position(|f| f.name.eq_ignore_ascii_case(&base.name))
             .map_or_else(|| OpenFleet::new(&base.name), |i| self.fleets.remove(i));
+        let open = self.open_fleets();
         let spot = match self
             .desk
-            .spot(&base, &self.config, spawn, restoring, &mut record)
+            .spot(&base, &self.config, &open, spawn, restoring, &mut record)
         {
             Ok(Some(spot)) => spot,
             Ok(None) => {
                 let message = fleet::no_free_cell(&base.name, record.slots.len());
-                self.keep_fleet(record);
+                self.keep_fleet(record, &before);
                 return Response::error(message);
             }
             Err(e) => {
-                self.keep_fleet(record);
+                self.keep_fleet(record, &before);
                 return Response::error(format!("{e:#}"));
             }
         };
@@ -2947,7 +3055,7 @@ impl Daemon {
             kept.cell = Some(peer::Cell::At(number));
             in_fleet = Some((record.name.clone(), number));
         }
-        self.keep_fleet(record);
+        self.keep_fleet(record, &before);
         match opened {
             Ok(window) => {
                 tracing::info!(window = format!("{window:#x}"), label = ?spawn.label, fleet = ?in_fleet, "spawned a peer");
@@ -3000,11 +3108,15 @@ impl Daemon {
     }
 
     /// Puts a fleet's record back among the open fleets, when it has a
-    /// terminal open.
-    fn keep_fleet(&mut self, record: OpenFleet) {
+    /// terminal open. One that was not open `before` takes its cells from
+    /// the fleets it shares a grid with, which are snapped into theirs, as
+    /// they are into the cells of one that was and now has none.
+    fn keep_fleet(&mut self, record: OpenFleet, before: &[String]) {
+        let name = record.name.clone();
         if record.windows().next().is_some() {
             self.fleets.push(record);
         }
+        self.snap_sharing(before, &[name]);
     }
 
     /// Sends the borders their end state: one frame per agent window that is
@@ -3151,6 +3263,11 @@ fn opening_order(
         .collect();
     order.push(fleet);
     order
+}
+
+/// Whether `name` is one of `names`, which match in any case.
+fn listed(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// The `daifuku.exe` in the folder this daemon runs from.
@@ -4188,6 +4305,8 @@ mod tests {
             daifuku_core::config::Fleet {
                 name: "plain".into(),
                 command: None,
+                // Off crew's grid, so closing one never snaps the other on the live desktop.
+                area: daifuku_core::config::Area::Right,
                 ..daifuku_core::config::Fleet::default()
             },
         ];
@@ -6027,12 +6146,16 @@ mod tests {
     }
 
     /// A desktop of one monitor where every empty cell and every peer gets a
-    /// made-up window, and the windows brought to the front and the places
-    /// peers open in are noted.
+    /// made-up window, and the windows brought to the front, the places
+    /// peers open in, the fleets snapped and the open fleets each snap was
+    /// planned with are noted. A fleet in `refused` fails to open.
     struct StandIn {
         next: u64,
         focused: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
         spots: Noted<fleet::Spot>,
+        snapped: Noted<String>,
+        plans: Noted<Vec<String>>,
+        refused: Noted<String>,
         /// Hidden windows of the test's own in place of made-up ones, which
         /// then take the real marker.
         own: Option<Vec<crate::test_support::OwnWindow>>,
@@ -6070,9 +6193,13 @@ mod tests {
             &mut self,
             fleet: &daifuku_core::config::Fleet,
             _: &Config,
+            _: &[String],
             record: &mut OpenFleet,
             _: bool,
         ) -> anyhow::Result<String> {
+            if listed(&self.refused.borrow(), &fleet.name) {
+                anyhow::bail!("could not open {}", fleet.name);
+            }
             record
                 .slots
                 .resize(usize::try_from(fleet.count).unwrap(), None);
@@ -6088,6 +6215,7 @@ mod tests {
             &mut self,
             base: &daifuku_core::config::Fleet,
             config: &Config,
+            open: &[String],
             spawn: &Spawn,
             beside: bool,
             record: &mut OpenFleet,
@@ -6095,12 +6223,25 @@ mod tests {
             fleet::spot_on(
                 base,
                 config,
+                open,
                 spawn,
                 beside,
                 record,
                 &[stand_in_monitor()],
                 (0, 0),
             )
+        }
+
+        fn snap(
+            &mut self,
+            fleet: &daifuku_core::config::Fleet,
+            _: &Config,
+            open: &[String],
+            _: &mut OpenFleet,
+        ) -> anyhow::Result<()> {
+            self.snapped.borrow_mut().push(fleet.name.clone());
+            self.plans.borrow_mut().push(open.to_vec());
+            Ok(())
         }
 
         fn spawn(
@@ -6138,17 +6279,41 @@ mod tests {
 
     /// [`on_stand_in`], with the places peers open in.
     fn with_spots(config: &str) -> (Daemon, Noted<u64>, Noted<fleet::Spot>) {
+        let (d, notes) = with_snaps(config);
+        (d, notes.focused, notes.spots)
+    }
+
+    /// What a stand-in notes, shared with the test, and the fleets it is to
+    /// fail to open.
+    struct Notes {
+        focused: Noted<u64>,
+        spots: Noted<fleet::Spot>,
+        snapped: Noted<String>,
+        plans: Noted<Vec<String>>,
+        refused: Noted<String>,
+    }
+
+    /// [`on_stand_in`], with all a stand-in notes.
+    fn with_snaps(config: &str) -> (Daemon, Notes) {
         let mut d = daemon();
         d.config = Config::from_json(config).unwrap();
-        let focused = std::rc::Rc::default();
-        let spots = std::rc::Rc::default();
+        let notes = Notes {
+            focused: std::rc::Rc::default(),
+            spots: std::rc::Rc::default(),
+            snapped: std::rc::Rc::default(),
+            plans: std::rc::Rc::default(),
+            refused: std::rc::Rc::default(),
+        };
         d.desk = Box::new(StandIn {
             next: 0x100,
-            focused: std::rc::Rc::clone(&focused),
-            spots: std::rc::Rc::clone(&spots),
+            focused: std::rc::Rc::clone(&notes.focused),
+            spots: std::rc::Rc::clone(&notes.spots),
+            snapped: std::rc::Rc::clone(&notes.snapped),
+            plans: std::rc::Rc::clone(&notes.plans),
+            refused: std::rc::Rc::clone(&notes.refused),
             own: None,
         });
-        (d, focused, spots)
+        (d, notes)
     }
 
     /// A daemon on `config` whose fleets and peers open in hidden windows
@@ -6160,6 +6325,9 @@ mod tests {
             next: 0,
             focused: std::rc::Rc::default(),
             spots: std::rc::Rc::default(),
+            snapped: std::rc::Rc::default(),
+            plans: std::rc::Rc::default(),
+            refused: std::rc::Rc::default(),
             own: Some(Vec::new()),
         });
         d
@@ -6429,5 +6597,218 @@ mod tests {
                 rect: left,
             }]
         );
+    }
+
+    const SHARED: &str = r#"{"fleets":[
+        {"name":"agents","count":6,"hotkey":null},
+        {"name":"work","count":4,"hotkey":null},
+        {"name":"lead","count":1,"with":["crew"],"hotkey":null},
+        {"name":"crew","count":2,"hotkey":null},
+        {"name":"mouse","count":2,"monitor":"cursor","hotkey":null},
+        {"name":"side","count":2,"area":"right","hotkey":null}
+    ]}"#;
+
+    /// Opens fleet `name` on `d`, which must say it did.
+    fn open_named(d: &mut Daemon, name: &str) {
+        let said = d.control(&Request::Open {
+            fleet: Some(name.into()),
+        });
+        assert!(matches!(said, Response::Ok { .. }), "{said:?}");
+    }
+
+    /// Takes what `snapped` noted so far.
+    fn taken(snapped: &Noted<String>) -> Vec<String> {
+        std::mem::take(&mut *snapped.borrow_mut())
+    }
+
+    /// Closes every terminal of open fleet `name` on `d`.
+    fn close_named(d: &mut Daemon, name: &str) {
+        let record = d.fleets.iter().find(|f| f.name == name).unwrap();
+        let windows: Vec<u64> = record.windows().collect();
+        for w in windows {
+            d.window_destroyed(w);
+        }
+    }
+
+    /// Asserts no snap brought a terminal to the front.
+    fn assert_unfocused(notes: &Notes) {
+        assert_eq!(*notes.focused.borrow(), Vec::<u64>::new());
+    }
+
+    /// A closed peer of fleet `fleet` waiting for cell `cell`, on session `id`.
+    fn waiting_in_cell(fleet: &str, cell: u32, id: &str) -> Spawn {
+        Spawn {
+            directory: std::env::current_dir().unwrap(),
+            fleet: Some(fleet.into()),
+            cell: Some(daifuku_core::peer::Cell::At(cell)),
+            resume: Some(id.into()),
+            ..Spawn::default()
+        }
+    }
+
+    #[test]
+    fn a_fleet_that_opens_snaps_only_the_open_fleets_on_its_grid() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        assert_eq!(taken(&notes.snapped), Vec::<String>::new());
+        open_named(&mut d, "agents");
+        assert_eq!(taken(&notes.snapped), ["work"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn a_cursor_fleet_and_one_in_another_area_are_never_snapped() {
+        let (mut d, notes) = with_snaps(SHARED);
+        for name in ["mouse", "side", "work", "agents"] {
+            open_named(&mut d, name);
+        }
+        close_named(&mut d, "agents");
+        assert_eq!(taken(&notes.snapped), ["work", "work"]);
+        // Nor do they move `work` when they open or close while it is open.
+        for name in ["mouse", "side"] {
+            close_named(&mut d, name);
+            open_named(&mut d, name);
+        }
+        assert_eq!(d.open_fleets(), ["work", "mouse", "side"]);
+        assert_eq!(taken(&notes.snapped), Vec::<String>::new());
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn opening_a_fleet_that_is_open_snaps_nothing() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        open_named(&mut d, "agents");
+        taken(&notes.snapped);
+        open_named(&mut d, "agents");
+        open_named(&mut d, "work");
+        assert_eq!(taken(&notes.snapped), Vec::<String>::new());
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn a_spawn_that_opens_a_closed_fleet_snaps_the_fleets_on_its_grid() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "agents");
+        let said = d.control(&Request::Spawn(Spawn {
+            directory: std::env::current_dir().unwrap(),
+            fleet: Some("work".into()),
+            cell: Some(daifuku_core::peer::Cell::At(1)),
+            ..Spawn::default()
+        }));
+        assert!(
+            matches!(said, Response::Spawned { cell: Some(1), .. }),
+            "{said:?}"
+        );
+        assert_eq!(taken(&notes.snapped), ["agents"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn a_fleet_that_closes_snaps_the_fleets_on_its_grid() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        open_named(&mut d, "agents");
+        taken(&notes.snapped);
+        close_named(&mut d, "agents");
+        assert_eq!(d.open_fleets(), ["work"]);
+        assert_eq!(taken(&notes.snapped), ["work"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn the_snap_after_a_close_plans_without_the_closed_fleet() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        open_named(&mut d, "agents");
+        notes.plans.borrow_mut().clear();
+        close_named(&mut d, "agents");
+        assert_eq!(*notes.plans.borrow(), [["work"]]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn fleets_that_open_together_are_snapped_once() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "agents");
+        open_named(&mut d, "lead");
+        assert_eq!(d.open_fleets(), ["agents", "crew", "lead"]);
+        assert_eq!(taken(&notes.snapped), ["agents", "crew"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn a_fleet_whose_record_is_emptied_snaps_the_fleets_on_its_grid() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        open_named(&mut d, "agents");
+        taken(&notes.snapped);
+        let before = d.open_fleets();
+        let mut record = d.fleets.remove(1);
+        record.slots.fill(None);
+        d.keep_fleet(record, &before);
+        assert_eq!(d.open_fleets(), ["work"]);
+        assert_eq!(taken(&notes.snapped), ["work"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn a_fleet_that_fails_to_open_is_still_snapped() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        // Its old terminals stay where `work` alone put them.
+        d.config.fleets[1].with = vec!["agents".into()];
+        notes.refused.borrow_mut().push("work".into());
+        let said = d.control(&Request::Open {
+            fleet: Some("work".into()),
+        });
+        assert!(matches!(said, Response::Error { .. }), "{said:?}");
+        assert_eq!(d.open_fleets(), ["agents", "work"]);
+        assert_eq!(taken(&notes.snapped), ["agents", "work"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn a_resume_fleet_with_a_waiting_cell_snaps_the_fleets_on_its_grid_once() {
+        let (mut d, notes) = with_snaps(
+            r#"{"fleets":[
+                {"name":"agents","count":6,"hotkey":null},
+                {"name":"work","count":4,"resume":true,"hotkey":null}
+            ]}"#,
+        );
+        open_named(&mut d, "agents");
+        d.closed.push(waiting_in_cell("work", 1, "s-1"));
+        open_named(&mut d, "work");
+        assert!(d.closed.is_empty(), "resumed");
+        assert_eq!(d.open_fleets(), ["agents", "work"]);
+        assert_eq!(taken(&notes.snapped), ["agents"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn restoring_peers_into_two_closed_fleets_on_one_grid_snaps_once() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        d.closed.push(waiting_in_cell("agents", 1, "s-1"));
+        d.closed.push(waiting_in_cell("crew", 1, "s-2"));
+        let Response::Restored { peers } = d.restore_peers(false, false) else {
+            panic!("not restored");
+        };
+        assert!(peers.iter().all(|p| p.error.is_none()), "{peers:?}");
+        assert_eq!(d.open_fleets(), ["work", "agents", "crew"]);
+        assert_eq!(taken(&notes.snapped), ["work", "agents", "crew"]);
+        assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn fleets_that_close_as_the_session_ends_snap_nothing() {
+        let (mut d, notes) = with_snaps(SHARED);
+        open_named(&mut d, "work");
+        open_named(&mut d, "agents");
+        taken(&notes.snapped);
+        d.fleets[1].slots.fill(None);
+        d.drop_closed(true);
+        assert_eq!(d.open_fleets(), ["work"]);
+        assert_eq!(taken(&notes.snapped), Vec::<String>::new());
     }
 }

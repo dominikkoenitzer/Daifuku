@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fleets that go on the same monitor and fill the same area share a grid
+  only while they are open, planned for all the terminals of the open
+  fleets, and a fleet open alone fills the area again.
+  When one of them opens or closes, the others that are open are snapped
+  into their new cells, also when `daifuku spawn` or `restore` opens a
+  closed fleet with a peer in one of its cells.
+
 ## 0.4.5, 2026-12-09
 
 - `daifuku task`, its `--json` and `daifuku doctor` name task ids a backlog
