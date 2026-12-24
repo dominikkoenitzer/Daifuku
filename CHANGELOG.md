@@ -8,7 +8,8 @@
   fleets, and a fleet open alone fills the area again.
   When one of them opens or closes, the others that are open are snapped
   into their new cells, also when `daifuku spawn` or `restore` opens a
-  closed fleet with a peer in one of its cells.
+  closed fleet with a peer in one of its cells. Fleets open during the update
+  stay where they are; the snap hotkey puts them on the new grid.
 - A tasks file that does not read is no longer written over, which lost the
   tasks handed out. One whose text is no list of tasks is put aside under its
   name with `.unreadable` after it, and new ones are saved again. One that
@@ -16,7 +17,9 @@
 - A backlog that two fleets share is settled once per check, so a task missing
   from one read is not taken for gone.
 - `daifuku task` shows a task list of more than 256 KB, which it refused
-  before, and commands ask again while the daemon is busy with another one.
+  before.
+- Installing and uninstalling ask a daemon that is busy with another command
+  again before they give up on stopping it.
 - Account folders written in another case count as the same account, also
   with letters such as ü or é.
 - The message about a hotkey bound twice names both places, and the schema
