@@ -321,7 +321,8 @@ enum Command {
         #[arg(long)]
         no_hooks: bool,
         /// Stop a running daemon and do not start it again; the next
-        /// `daifuku` command or agent hook starts it.
+        /// `daifuku` command or agent hook starts it, an elevated one its
+        /// logon task at the next sign-in.
         #[arg(long)]
         no_start: bool,
         /// Wait for Enter at the end, so the window the offer to install
@@ -1790,7 +1791,6 @@ fn group_cmd(
     else {
         return ExitCode::FAILURE;
     };
-    job::outlive_ctrl_c();
     // Inside a heavy job already, which holds the turn for its whole tree.
     let nested = std::env::var_os(job::IN_HEAVY).is_some();
     let _turn = if queue && !nested {
@@ -1807,6 +1807,8 @@ fn group_cmd(
     } else {
         None
     };
+    // Only now: Ctrl+C while waiting for the turn ends the wait.
+    job::outlive_ctrl_c();
     let mut command = std::process::Command::new(program);
     command.args(args);
     if queue {
@@ -2849,6 +2851,17 @@ mod tests {
             assert!(text.contains("Usage: daifuku "), "{args:?}: {text}");
             assert!(!text.contains("daifuku.exe"), "{args:?}: {text}");
         }
+    }
+
+    #[test]
+    fn install_no_start_says_an_elevated_daemon_waits_for_sign_in() {
+        let mut cli = Cli::command();
+        let help = cli
+            .find_subcommand_mut("install")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("next sign-in"), "{help}");
     }
 
     #[test]

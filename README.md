@@ -247,7 +247,8 @@ new folder.
 From an administrator terminal in its folder, `.\daifuku.exe install` does
 the same as the double click. `--no-hooks` leaves Claude Code's and Codex's
 settings alone, and `--no-start` stops a running daemon and
-leaves it to start with the next `daifuku` command or agent hook. `.\daifuku.exe install --dry-run`
+leaves it to start with the next `daifuku` command or agent hook, an elevated
+one with its logon task at the next sign-in. `.\daifuku.exe install --dry-run`
 lists every file, folder, `PATH` entry, task, hook and Settings entry it
 would create or change, and changes nothing; it runs from any terminal.
 

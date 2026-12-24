@@ -167,3 +167,51 @@ fn a_heavy_job_inside_a_heavy_job_has_its_turn_already() {
     };
     assert_eq!(status.code(), Some(3));
 }
+
+#[test]
+fn ctrl_break_ends_a_heavy_job_still_waiting_for_its_turn() {
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::process::CommandExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    }
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    let mut first = daifuku()
+        .args(["heavy", "--", "ping.exe", "-n", "30", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let mut second = daifuku()
+        .args(["heavy", "--", "cmd.exe", "/d", "/c", "exit 0"])
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    BufReader::new(second.stderr.take().unwrap())
+        .read_line(&mut said)
+        .unwrap();
+    assert!(said.contains("waiting for the heavy job"), "{said}");
+    // SAFETY: plain arguments; the second job leads its own process group.
+    assert_ne!(
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, second.id()) },
+        0
+    );
+    let start = Instant::now();
+    let ended = loop {
+        if let Some(status) = second.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = first.kill();
+    let _ = second.kill();
+    let ended = ended.expect("Ctrl+Break did not end a heavy job waiting for its turn");
+    assert!(!ended.success());
+}

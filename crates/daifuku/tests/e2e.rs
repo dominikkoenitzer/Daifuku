@@ -2049,7 +2049,7 @@ fn a_border_goes_when_its_agent_process_is_killed() {
         );
         let doctor = run(&["doctor"]);
         assert!(
-            doctor.contains("close it with `daifuku close --terminal \"held\"`"),
+            doctor.contains("close it with `daifuku close --terminal held`"),
             "{doctor}"
         );
         steps += 1;

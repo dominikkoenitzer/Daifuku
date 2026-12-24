@@ -62,6 +62,9 @@ pub enum Pipe {
 /// sixteen terminals is a few kilobytes; anything past this is not Daifuku.
 const MAX_LINE: usize = 256 * 1024;
 
+/// The longest reply the command line reads: a task list can run past [`MAX_LINE`].
+const MAX_REPLY: usize = 64 * 1024 * 1024;
+
 impl Pipe {
     /// The pipe's full name, per Remote Desktop session so two people signed
     /// in at once each talk to their own daemon.
@@ -314,20 +317,31 @@ fn overlapped(
     }
 }
 
-/// Reads one line, at most [`MAX_LINE`] bytes, from an overlapped handle.
+/// Reads one line, at most `max` bytes, from an overlapped handle.
 /// A peer that hangs up ends the line where it is, as does a server that
 /// disconnects the client.
-fn read_line(handle: HANDLE, event: HANDLE, deadline: Option<Instant>) -> io::Result<String> {
+fn read_line(
+    handle: HANDLE,
+    event: HANDLE,
+    deadline: Option<Instant>,
+    max: usize,
+) -> io::Result<String> {
     let mut line = Vec::new();
     let mut chunk = [0u8; 4096];
-    while !line.contains(&b'\n') && line.len() < MAX_LINE {
+    // Only the new chunk is searched: a long reply is not scanned again for each one.
+    let mut ended = false;
+    while !ended && line.len() < max {
         // SAFETY: chunk outlives the operation, which overlapped() waits for.
         let read = overlapped(handle, event, deadline, |ov| unsafe {
             ReadFile(handle, Some(&mut chunk), None, Some(ov))
         });
         match read {
             Ok(0) => break,
-            Ok(n) => line.extend_from_slice(&chunk[..usize::try_from(n).unwrap_or(0)]),
+            Ok(n) => {
+                let got = &chunk[..usize::try_from(n).unwrap_or(0)];
+                ended = got.contains(&b'\n');
+                line.extend_from_slice(got);
+            }
             Err(e)
                 if matches!(
                     os_error(&e),
@@ -342,7 +356,7 @@ fn read_line(handle: HANDLE, event: HANDLE, deadline: Option<Instant>) -> io::Re
     if let Some(end) = line.iter().position(|&b| b == b'\n') {
         line.truncate(end + 1);
     }
-    line.truncate(MAX_LINE);
+    line.truncate(max);
     String::from_utf8(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
@@ -429,6 +443,7 @@ impl Connection<'_> {
             raw(&self.instance.handle),
             raw(&self.instance.event),
             Some(self.accepted + within),
+            MAX_LINE,
         )
     }
 
@@ -544,7 +559,7 @@ fn ask_at(name: &str, line: &str, wait: Duration, answer: Duration) -> io::Resul
     }
     let event = event()?;
     write_all(h, raw(&event), line.as_bytes(), Some(Instant::now() + wait))?;
-    let reply = read_line(h, raw(&event), Some(Instant::now() + answer))?;
+    let reply = read_line(h, raw(&event), Some(Instant::now() + answer), MAX_LINE)?;
     if !reply.ends_with('\n') {
         return Err(stopped());
     }
@@ -638,7 +653,7 @@ fn trusted_server(server: u32) -> bool {
 /// the daemon exited while it answered: a broken pipe ends a read as the end
 /// of the line does, and what came before it is not a reply.
 fn read_reply(handle: HANDLE, event: HANDLE) -> io::Result<String> {
-    let reply = read_line(handle, event, None)?;
+    let reply = read_line(handle, event, None, MAX_REPLY)?;
     if !reply.ends_with('\n') {
         return Err(stopped());
     }
@@ -1023,6 +1038,24 @@ mod tests {
                 assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{sent:?}: {e}");
             }
         }
+    }
+
+    #[test]
+    fn a_reply_longer_than_a_request_is_read_whole() {
+        let sddl = &Pipe::Hook.sddl(process::current_is_elevated());
+        let name = private_name();
+        let server = create(&name, sddl, true, 1).unwrap();
+        let client = control_client(&name);
+        let sent = format!("{{\"tasks\":\"{}\"}}\n", "x".repeat(MAX_LINE));
+        let reply = std::thread::scope(|s| {
+            // The pipe holds 64 KiB: the write waits for the read.
+            s.spawn(|| {
+                let written = event().unwrap();
+                write_all(raw(&server), raw(&written), sent.as_bytes(), None).unwrap();
+            });
+            read_reply(raw(&client), raw(&event().unwrap()))
+        });
+        assert_eq!(reply.unwrap(), sent);
     }
 
     #[test]

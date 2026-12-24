@@ -125,7 +125,13 @@ pub fn step(status: &Status, target: &str, until: Until, seen: &mut Seen) -> Ste
         .flat_map(|f| &f.windows)
         .find(|&&w| is(w, None))
         .copied();
-    match (peer.or(in_fleet), followed) {
+    // A fleet's terminal by its name, as status shows it.
+    let named = status
+        .terminals
+        .iter()
+        .find(|t| is(t.window, t.label.as_ref()))
+        .map(|t| t.window);
+    match (peer.or(in_fleet).or(named), followed) {
         // Its agent reported and is gone: it ended, by `/exit` or because
         // its process did.
         (Some(w), _) if seen.agent => Step::Exited(w),
@@ -141,7 +147,7 @@ pub fn step(status: &Status, target: &str, until: Until, seen: &mut Seen) -> Ste
 #[cfg(test)]
 mod tests {
     use super::*;
-    use daifuku_core::protocol::{AgentWindow, FleetStatus, PeerStatus};
+    use daifuku_core::protocol::{AgentWindow, FleetStatus, PeerStatus, TerminalStatus};
 
     fn agent(window: u64, state: AgentState, label: Option<&str>) -> AgentWindow {
         AgentWindow {
@@ -265,6 +271,19 @@ mod tests {
         let (found, seen) = first(&s, "docs", Until::Done);
         assert_eq!((found, seen.window), (Step::Waiting, Some(20)));
         assert_eq!(first(&s, "30", Until::Done).1.window, Some(30));
+    }
+
+    #[test]
+    fn a_fleet_terminal_is_waited_for_by_its_name_before_its_agent_reports() {
+        let mut s = status();
+        s.terminals = vec![TerminalStatus {
+            window: 30,
+            label: Some("agents 3".into()),
+            agent: false,
+            problem: None,
+        }];
+        let (found, seen) = first(&s, "AGENTS 3", Until::Turn);
+        assert_eq!((found, seen.window), (Step::Waiting, Some(30)));
     }
 
     #[test]

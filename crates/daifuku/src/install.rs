@@ -1264,9 +1264,10 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
     // This program, moved aside because it runs, goes once it has exited.
     let moved = std::env::temp_dir().join(aside_name("daifuku.exe"));
     if moved.is_file()
-        && let Some(args) = delete_after_exit(&moved)
-        && let Some(cmd) = paths::system_dir().map(|d| d.join("cmd.exe"))
+        && let Some(system) = paths::system_dir()
+        && let Some(args) = delete_after_exit(&moved, &system)
     {
+        let cmd = system.join("cmd.exe");
         use std::os::windows::process::CommandExt;
         /// `CREATE_NO_WINDOW`.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1286,14 +1287,16 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
 /// minute, which covers the window Settings opened staying up to be read.
 /// `None` for a path with a `%` in it, which `cmd` would read as a variable;
 /// such a file goes at the next restart.
-fn delete_after_exit(file: &Path) -> Option<String> {
+fn delete_after_exit(file: &Path, system: &Path) -> Option<String> {
     let file = file.display().to_string();
-    if file.contains('%') {
+    // By its full path: cmd looks in its current folder, the user's temp, first.
+    let ping = system.join("PING.EXE").display().to_string();
+    if file.contains('%') || ping.contains('%') {
         return None;
     }
     // ping is the one wait cmd offers that needs no console input.
     Some(format!(
-        "/d /c for /l %i in (1,1,60) do (ping -n 2 127.0.0.1 >nul & del /f /q \"{file}\" 2>nul & if not exist \"{file}\" exit)"
+        "/d /c for /l %i in (1,1,60) do (\"{ping}\" -n 2 127.0.0.1 >nul & del /f /q \"{file}\" 2>nul & if not exist \"{file}\" exit)"
     ))
 }
 
@@ -1784,7 +1787,8 @@ fn lacking_agents(terminals: &[daifuku_core::protocol::TerminalStatus]) -> Vec<S
                 .clone()
                 .unwrap_or_else(|| format!("{:#010x}", t.window));
             Some(format!(
-                "{name}: {problem}; close it with `daifuku close --terminal \"{name}\"`"
+                "{name}: {problem}; close it with `daifuku close --terminal {}`",
+                crate::shell_word(&name)
             ))
         })
         .collect()
@@ -1879,12 +1883,27 @@ fn runs_for(users: &[String], sid: &str, account: Option<&str>, machine: Option<
             .all(|u| u.eq_ignore_ascii_case(sid) || is_account(u))
 }
 
+/// Asks with `ask` until the pipe is no longer busy, at most `tries` times;
+/// whether the request went through.
+fn ask_to_stop(tries: usize, mut ask: impl FnMut() -> std::io::Result<Option<String>>) -> bool {
+    for _ in 0..tries {
+        match ask() {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            other => return other.is_ok(),
+        }
+    }
+    false
+}
+
 /// Asks a running daemon to stop and waits a moment for it to exit.
 fn stop_daemon() {
     let Ok(line) = to_line(&Request::Stop) else {
         return;
     };
-    if send(Pipe::Control, &line, Duration::from_millis(500)).is_err() {
+    // A daemon busy with another command is still asked, as doctor does.
+    if !ask_to_stop(BUSY_TRIES, || {
+        send(Pipe::Control, &line, Duration::from_secs(2))
+    }) {
         return;
     }
     let start = Instant::now();
@@ -3133,7 +3152,7 @@ mod tests {
     #[test]
     fn this_program_is_deleted_after_it_exits_and_never_through_a_variable() {
         let file = Path::new(r"C:\Users\ada\AppData\Local\Temp\daifuku-old-7-daifuku.exe");
-        let args = delete_after_exit(file).unwrap();
+        let args = delete_after_exit(file, Path::new(r"C:\Windows\system32")).unwrap();
         assert!(
             args.starts_with("/d /c for /l %i in (1,1,60) do ("),
             "{args}"
@@ -3146,13 +3165,27 @@ mod tests {
         );
         assert!(args.contains(r#"if not exist "C:\Users\ada"#), "{args}");
         assert_eq!(
-            delete_after_exit(Path::new(r"C:\Users\100%\daifuku-old-7-daifuku.exe")),
+            delete_after_exit(
+                Path::new(r"C:\Users\100%\daifuku-old-7-daifuku.exe"),
+                Path::new(r"C:\Windows\system32"),
+            ),
             None
         );
         assert_eq!(
             aside_name("daifuku.exe"),
             format!("daifuku-old-{}-daifuku.exe", std::process::id())
         );
+    }
+
+    #[test]
+    fn the_wait_before_the_delete_runs_ping_from_system32_not_the_current_folder() {
+        let file = Path::new(r"C:\Users\ada\AppData\Local\Temp\daifuku-old-7-daifuku.exe");
+        let args = delete_after_exit(file, Path::new(r"C:\Windows\system32")).unwrap();
+        assert!(
+            args.contains(r#"("C:\Windows\system32\PING.EXE" -n 2 127.0.0.1 >nul &"#),
+            "{args}"
+        );
+        assert!(!args.contains("(ping "), "{args}");
     }
 
     /// The one file a release publishes, as a browser saves it a second time.
@@ -3908,10 +3941,47 @@ mod tests {
         assert_eq!(
             lacking_agents(&terminals),
             [
-                "0x0000002a: no agent has reported from it; close it with `daifuku close --terminal \"0x0000002a\"`"
+                "0x0000002a: no agent has reported from it; close it with `daifuku close --terminal 0x0000002a`"
             ]
         );
         assert!(lacking_agents(&terminals[..1]).is_empty());
+    }
+
+    #[test]
+    fn doctor_quotes_a_label_so_the_shell_keeps_it_whole() {
+        use daifuku_core::protocol::TerminalStatus;
+        let terminals = [TerminalStatus {
+            window: 1,
+            label: Some("fix \"login\" $x".into()),
+            agent: false,
+            problem: Some("no agent has reported from it".into()),
+        }];
+        let said = &lacking_agents(&terminals)[0];
+        assert!(
+            said.ends_with("`daifuku close --terminal 'fix \"login\" $x'`"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_daemon_busy_with_another_command_is_still_asked_to_stop() {
+        let mut asks = 0;
+        let stopped = ask_to_stop(3, || {
+            asks += 1;
+            if asks < 3 {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "busy"))
+            } else {
+                Ok(Some("{}\n".into()))
+            }
+        });
+        assert!(stopped);
+        assert_eq!(asks, 3);
+        let mut asks = 0;
+        assert!(!ask_to_stop(3, || {
+            asks += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        }));
+        assert_eq!(asks, 1, "only busy is asked again");
     }
 
     /// What `send` returns while another command holds the control pipe.
