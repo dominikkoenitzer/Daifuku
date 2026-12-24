@@ -230,7 +230,9 @@ impl Queue {
     ///
     /// A file that is there but does not read stays as it is: saving would lose its claims.
     pub fn load(&mut self, alive: impl Fn(u64) -> bool) {
-        let Some(file) = self.file.clone() else { return };
+        let Some(file) = self.file.clone() else {
+            return;
+        };
         let read = match crate::daemon::read_while_held(&file) {
             Ok(text) => serde_json::from_str::<Vec<Claim>>(&text).map_err(std::io::Error::other),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,

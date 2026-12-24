@@ -6147,7 +6147,11 @@ mod tests {
         // A2 missing from both fleets' reads in one sweep is one moment, not two reads in a row.
         d.watch_idle();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(d.queue.claims_in(&backlog).count(), 1, "kept after one sweep");
+        assert_eq!(
+            d.queue.claims_in(&backlog).count(),
+            1,
+            "kept after one sweep"
+        );
     }
 
     #[test]

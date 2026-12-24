@@ -179,11 +179,17 @@ fn ctrl_break_ends_a_heavy_job_still_waiting_for_its_turn() {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
     const CTRL_BREAK_EVENT: u32 = 1;
     let mut first = daifuku()
-        .args(["heavy", "--", "ping.exe", "-n", "30", "127.0.0.1"])
-        .stdout(Stdio::null())
+        .args(["heavy", "--", "cmd.exe", "/d", "/c"])
+        .arg("echo go&ping.exe -n 30 127.0.0.1>nul")
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    // Its program runs only once it holds the turn.
+    let mut go = String::new();
+    BufReader::new(first.stdout.take().unwrap())
+        .read_line(&mut go)
+        .unwrap();
+    assert!(go.starts_with("go"), "{go}");
     let mut second = daifuku()
         .args(["heavy", "--", "cmd.exe", "/d", "/c", "exit 0"])
         .creation_flags(CREATE_NEW_PROCESS_GROUP)
@@ -211,6 +217,7 @@ fn ctrl_break_ends_a_heavy_job_still_waiting_for_its_turn() {
         std::thread::sleep(Duration::from_millis(100));
     };
     let _ = first.kill();
+    let _ = first.wait();
     let _ = second.kill();
     let ended = ended.expect("Ctrl+Break did not end a heavy job waiting for its turn");
     assert!(!ended.success());
