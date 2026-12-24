@@ -228,16 +228,16 @@ impl Queue {
     /// Reads [`Queue::file`]. A terminal that fails `alive` is gone, so its
     /// handle, which Windows may give a new window, holds nothing.
     ///
-    /// A file that is there but does not read stays as it is: saving would lose its claims.
+    /// A file whose text is no list of claims is put aside, so the next save neither loses it nor
+    /// waits for it. One that cannot be opened stays, and nothing is saved over it.
     pub fn load(&mut self, alive: impl Fn(u64) -> bool) {
         let Some(file) = self.file.clone() else {
             return;
         };
-        let read = match crate::daemon::read_while_held(&file) {
-            Ok(text) => serde_json::from_str::<Vec<Claim>>(&text).map_err(std::io::Error::other),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => Err(e),
-        };
+        let read = crate::daemon::read_while_held(&file).and_then(|text| {
+            serde_json::from_str::<Vec<Claim>>(&text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        });
         match read {
             Ok(mut claims) => {
                 claims.retain(|c| backlog::id_ok(&c.id));
@@ -245,6 +245,10 @@ impl Queue {
                 self.claims = claims;
                 self.forget_windows_of_other_starts(daifuku_win::clock::boot_id());
                 self.windows_gone(alive);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && put_aside(&file) => {
+                tracing::warn!(path = %file.display(), error = %e, "the tasks file does not read; it was put aside as .unreadable");
             }
             Err(e) => {
                 tracing::warn!(path = %file.display(), error = %e, "the tasks file does not read; it stays as it is and the tasks are not saved until the daemon starts again");
@@ -276,6 +280,16 @@ impl Queue {
             tracing::warn!(path = %file.display(), error = %e, "could not save the tasks");
         }
     }
+}
+
+/// Renames `file` to its name with `.unreadable` after it. True when it went.
+fn put_aside(file: &Path) -> bool {
+    let aside = file.with_extension("json.unreadable");
+    let went = std::fs::rename(file, &aside).is_ok();
+    if went {
+        crate::daemon::keep_day_only(&aside);
+    }
+    went
 }
 
 #[cfg(test)]
@@ -498,24 +512,32 @@ mod tests {
     }
 
     #[test]
-    fn a_tasks_file_that_does_not_read_is_not_written_over() {
+    fn a_tasks_file_that_does_not_read_is_kept_aside_and_the_next_claims_are_saved() {
         let dir = std::env::temp_dir().join(format!("daifuku-claims-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("tasks.json");
-        // As a version this one cannot read might have written it.
-        let kept = r#"{"claims": [{"backlog": "C:\\work\\BACKLOG.md", "id": "A1"}]}"#;
-        std::fs::write(&file, kept).unwrap();
-        let mut q = Queue {
-            file: Some(file.clone()),
-            ..Queue::default()
-        };
-        q.load(|_| false);
-        assert!(q.claim(claim("A2", 7, "s2")));
-        q.save(&daifuku_win::setup::private_file_sddl(None, false));
-        let now = std::fs::read_to_string(&file).unwrap();
+        // As a version this one cannot read might have written it; then empty, cut and not text.
+        let newer = br#"{"claims": [{"backlog": "C:\\work\\BACKLOG.md", "id": "A1"}]}"#;
+        for kept in [&newer[..], b"", br#"[{"backlog": "C:"#, b"\xff\xfe["] {
+            std::fs::write(&file, kept).unwrap();
+            let start = || {
+                let mut q = Queue {
+                    file: Some(file.clone()),
+                    ..Queue::default()
+                };
+                q.load(|_| false);
+                q
+            };
+            let mut q = start();
+            assert!(q.claim(claim("A2", 7, "s2")));
+            q.save(&daifuku_win::setup::private_file_sddl(None, false));
+            let aside = std::fs::read(dir.join("tasks.json.unreadable")).unwrap();
+            assert_eq!(aside, kept, "the claims it holds are not lost");
+            // The daemon starts again: A2 is still out.
+            assert_eq!(start().claims_in(Path::new(FILE)).count(), 1);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(now, kept, "the claims it holds are not lost");
     }
 
     #[test]
