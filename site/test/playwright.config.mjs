@@ -16,16 +16,10 @@ const TEST_TIMEOUT = 60_000;
 export default defineConfig({
   testDir: ".",
   testMatch: "*.spec.mjs",
-  snapshotPathTemplate: "snapshots/{arg}-{projectName}-{platform}{ext}",
   timeout: TEST_TIMEOUT,
   forbidOnly: !!process.env.CI,
   workers: process.env.CI ? 4 : 2,
   reporter: process.env.CI ? [["list"], ["html", { outputFolder: "report", open: "never" }]] : [["list"]],
-  expect: {
-    // A first screenshot needs two matching captures, and WebKit on a CI runner takes longer than the
-    // five second default for a tall phone page, so a screenshot may use the whole test's time.
-    toHaveScreenshot: { animations: "disabled", scale: "css", maxDiffPixelRatio: 0.01, timeout: TEST_TIMEOUT },
-  },
   use: {
     baseURL: `http://127.0.0.1:${PORT}`,
     reducedMotion: "reduce",
