@@ -122,14 +122,16 @@ states read in greyscale and to every kind of colour vision:
 
 ## How agents report
 
-The agent calls `daifuku hook` on every change of state, in the background, so
-it never waits for it. The hook finds the terminal window it runs in and tells
+The agent calls `daifuku hook` on every change of state, in the background but
+for two hooks. The hook finds the terminal window it runs in and tells
 the daemon, which colours that window's border. Several agents in tabs of one
 window show the most urgent of their states.
 
-Claude Code's `Stop` hook is the one the agent waits for: when its fleet has a
+The agent waits for Claude Code's `Stop` hook: when its fleet has a
 [`backlog`](docs/configuration.md#backlog), the answer can be its next task,
-which it goes on with instead of stopping.
+which it goes on with instead of stopping, and may take up to five seconds. It
+also waits for Codex's `SessionEnd`, which Codex runs in the foreground. An
+event that finds no daemon running starts it, which can take four seconds more.
 
 No hook reports your answer at a permission prompt, so after you approve one
 the border stays yellow until the approved tool has run. A Claude Code turn

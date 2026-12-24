@@ -147,7 +147,7 @@ hook instance and says nothing therefore holds them for a moment, not for
 ever. One that keeps reconnecting can still crowd hooks out while it runs,
 which keeps borders from updating and does nothing more. A hook gives up
 just as fast on a pipe that does not take its line, so a process posing as
-the daemon cannot make agents wait.
+the daemon cannot make agents wait longer than that.
 
 ## Hotkeys
 

@@ -53,7 +53,7 @@ Codex limits `SessionEnd` and `Interrupt` hooks, so there the timeout is `3`, an
 
 A hook is Daifuku's when it runs a program named exactly `daifuku.exe` with `hook`. Uninstall removes exactly those.
 
-Two hooks make the agent wait: Claude Code's `Stop`, up to five seconds for the daemon's answer, and Codex's `SessionEnd`, which Codex runs in the foreground. All others run in the background. A hook finds the Windows Terminal window it runs in and sends the state to the daemon over a pipe, normally within 100 ms. The first event without a running daemon starts it, which can take up to four seconds. It prints nothing but a task the daemon hands that `Stop` hook, and always exits 0, so a stopped daemon never disturbs an agent.
+Two hooks make the agent wait: Claude Code's `Stop`, up to five seconds for the daemon's answer when a fleet has a `backlog`, and Codex's `SessionEnd`, which Codex runs in the foreground. All others run in the background. A hook finds the Windows Terminal window it runs in and sends the state to the daemon over a pipe, normally within 100 ms. The first event without a running daemon starts it, which can take up to four seconds. It prints nothing but a task the daemon hands that `Stop` hook, and always exits 0, so a stopped daemon never disturbs an agent.
 
 Install leaves a settings file alone, and says why, when:
 
