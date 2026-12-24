@@ -1,13 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.4.6, 2026-12-24
 
-- Fleets that go on the same monitor and fill the same area share a grid
-  only while they are open, planned for all the terminals of the open
+- Repairs the shared grid of 0.4.5, which left a fleet open alone on half of
+  its area. Fleets that go on the same monitor and fill the same area share a
+  grid only while they are open, planned for all the terminals of the open
   fleets, and a fleet open alone fills the area again.
   When one of them opens or closes, the others that are open are snapped
   into their new cells, also when `daifuku spawn` or `restore` opens a
   closed fleet with a peer in one of its cells.
+- A tasks file that does not read is no longer written over, which lost the
+  tasks handed out. One whose text is no list of tasks is put aside under its
+  name with `.unreadable` after it, and new ones are saved again. One that
+  cannot be opened stays as it is until the daemon starts again.
+- A backlog that two fleets share is settled once per check, so a task missing
+  from one read is not taken for gone.
+- `daifuku task` shows a task list of more than 256 KB, which it refused
+  before, and commands ask again while the daemon is busy with another one.
+- Account folders written in another case count as the same account, also
+  with letters such as ü or é.
+- The message about a hotkey bound twice names both places, and the schema
+  takes a `priority` in any case, as the config always did.
+- The command `daifuku doctor` prints for closing a terminal works as
+  written, also for a name with quotes in it.
+- Uninstalling calls `ping` by its full path, not whatever carries that name
+  in the current folder.
 
 ## 0.4.5, 2026-12-09
 
