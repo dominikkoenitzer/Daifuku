@@ -22,7 +22,7 @@ for a person and may change. Read the fields you need and ignore the rest.
 
 | Command | Prints |
 |---|---|
-| `daifuku status --json` | the status, below; from a terminal that is not elevated, the local status |
+| `daifuku status --json` | the status, below; from a terminal that is not elevated, when the daemon does not answer it, the local status |
 | `daifuku doctor --json` | the doctor's report, below |
 | `daifuku config --path --json` | `{"path": "C:\\ProgramData\\Daifuku\\daifuku.json"}` |
 | `daifuku schema --json` | the config's JSON schema, the same as without `--json` |
@@ -113,7 +113,7 @@ runs.
 |---|---|---|
 | `result` | string | Always `"status"`. |
 | `version` | string | The daemon's version, which can differ from `daifuku`'s. |
-| `config` | string | The config file the daemon read. |
+| `config` | string | The config file the daemon read; when it does not load, followed by ` (invalid, using the defaults: <why>)` or ` (invalid, using the last good one: <why>)`. |
 | `elevated` | boolean | Whether the daemon runs elevated. |
 | `hotkeys` | array of strings | Each hotkey and what it does. One another program holds ends in `: refused, another program holds it`. |
 | `fleets` | array of objects | Every open fleet. |

@@ -100,4 +100,4 @@ Install and uninstall print one line per step, a label padded to 13 characters, 
 
 ## Hidden commands
 
-`daifuku hook` is what agents call. It reads one hook event on standard input, never prints and always exits 0. Do not run it by hand.
+`daifuku hook` is what agents call. It reads one hook event on standard input, prints nothing but a task the daemon hands Claude Code's `Stop` hook, and always exits 0. Do not run it by hand.

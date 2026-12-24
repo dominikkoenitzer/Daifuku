@@ -41,6 +41,8 @@ Claude Code entry:
 { "hooks": [ { "type": "command", "command": "C:\\Program Files\\Daifuku\\daifuku.exe", "args": ["hook"], "async": true, "timeout": 10 } ] }
 ```
 
+The `Stop` entry differs: `"args": ["hook", "--ask"]` and no `async`, so the agent waits for its answer.
+
 Codex entry:
 
 ```json
@@ -51,7 +53,7 @@ Codex limits `SessionEnd` and `Interrupt` hooks, so there the timeout is `3`, an
 
 A hook is Daifuku's when it runs a program named exactly `daifuku.exe` with `hook`. Uninstall removes exactly those.
 
-The hook runs in the background, so the agent never waits for it. It finds the Windows Terminal window it runs in and sends the state to the daemon over a pipe, waiting at most 100 ms. It never prints and always exits 0, so a stopped daemon never disturbs an agent.
+Two hooks make the agent wait: Claude Code's `Stop`, up to five seconds for the daemon's answer, and Codex's `SessionEnd`, which Codex runs in the foreground. All others run in the background. A hook finds the Windows Terminal window it runs in and sends the state to the daemon over a pipe, normally within 100 ms. The first event without a running daemon starts it, which can take up to four seconds. It prints nothing but a task the daemon hands that `Stop` hook, and always exits 0, so a stopped daemon never disturbs an agent.
 
 Install leaves a settings file alone, and says why, when:
 

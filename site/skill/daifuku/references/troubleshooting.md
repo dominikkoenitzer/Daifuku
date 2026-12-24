@@ -11,7 +11,7 @@ Each line starts with a marker:
 - `--    <note>`: information, not a failure.
 - `logs  <folder>`: where the daemon writes its logs.
 
-Exit code 0 when every check passed, 1 otherwise. There is no JSON output.
+Exit code 0 when every check passed, 1 otherwise. `daifuku doctor --json` prints the same report as JSON.
 
 | Check | Fix it prints when it fails |
 |---|---|
