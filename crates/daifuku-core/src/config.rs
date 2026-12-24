@@ -1551,19 +1551,53 @@ impl Config {
     }
 }
 
-/// A folder as accounts are told apart by: each part in lower case, so
-/// `C:\Users\Me\.claude\` and `c:\users\me\.claude` are one.
+/// A folder's path parts, each letter lowered on its own: `C:\Users\Me` and `c:\users\me` match.
 #[must_use]
 pub fn folder_key(folder: &Path) -> Vec<String> {
     folder
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .map(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_with_a_letter_outside_ascii_is_one_folder_in_either_case() {
+        // Windows tells folders apart without regard to case, for every letter
+        // and not only the ASCII ones, so two spellings of one folder have to
+        // come out as one key here as well.
+        assert_eq!(
+            folder_key(Path::new("C:/Users/M\u{00dc}LLER/.claude")),
+            folder_key(Path::new("C:/Users/m\u{00fc}ller/.claude"))
+        );
+        assert_eq!(
+            folder_key(Path::new("C:/Users/Caf\u{00e9}/.claude")),
+            folder_key(Path::new("C:/Users/CAF\u{00c9}/.claude"))
+        );
+    }
+
+    #[test]
+    fn a_folder_ending_in_the_final_small_sigma_is_not_the_one_in_capitals() {
+        // Windows keeps these two apart, and takes the other small sigma for the capital one.
+        let capitals = folder_key(Path::new("C:/\u{039f}\u{0394}\u{039f}\u{03a3}/.claude"));
+        assert_eq!(
+            folder_key(Path::new("C:/\u{03bf}\u{03b4}\u{03bf}\u{03c3}/.claude")),
+            capitals
+        );
+        assert_ne!(
+            folder_key(Path::new("C:/\u{03bf}\u{03b4}\u{03bf}\u{03c2}/.claude")),
+            capitals
+        );
+    }
 
     #[test]
     fn every_monitor_keyword_parses_to_its_own_pick() {
