@@ -143,10 +143,11 @@
     "code": "{\n  \"fleets\": [\n    { \"name\": \"agents\", \"count\": 6, \"monitor\": \"portrait\" },\n    {\n      \"name\": \"site\",\n      \"count\": 4,\n      \"monitor\": \"primary\",\n      \"directory\": \"C:\\\\src\\\\site\",\n      \"hotkey\": \"ctrl + alt + w\"\n    }\n  ]\n}"
   },
   "new": {
-    "version": "0.4.5",
+    "version": "0.4.6",
     "items": [
-      "Fleets that go on the same monitor and fill the same area share one grid, each taking its cells in the order the fleets are listed, instead of filling it on top of each other.",
-      "Other accounts on the same PC can no longer read the saved state, peers, tasks and usage numbers an elevated daemon keeps in <code>ProgramData\\Daifuku</code>."
+      "Repairs the shared grid of 0.4.5, which left a fleet open alone on half of its area. Only fleets that are open share a grid now, and a fleet open alone fills the area again.",
+      "A tasks file that cannot be read is no longer written over, so the tasks already handed out are kept.",
+      "<code>daifuku task</code> shows long task lists it refused before."
     ]
   },
   "requirements": [

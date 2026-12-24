@@ -436,9 +436,9 @@ footer p { margin: 0.3rem 0; }
 <h2 id="new-h" class="vh">Details</h2>
 <div class="grid2">
 <div class="card">
-<div class="num">Version 0.4.5</div>
+<div class="num">Version 0.4.6</div>
 <h3>What's new</h3>
-<ul><li>Fleets that go on the same monitor and fill the same area share one grid, each taking its cells in the order the fleets are listed, instead of filling it on top of each other.</li><li>Other accounts on the same PC can no longer read the saved state, peers, tasks and usage numbers an elevated daemon keeps in <code>ProgramData\Daifuku</code>.</li></ul>
+<ul><li>Repairs the shared grid of 0.4.5, which left a fleet open alone on half of its area. Only fleets that are open share a grid now, and a fleet open alone fills the area again.</li><li>A tasks file that cannot be read is no longer written over, so the tasks already handed out are kept.</li><li><code>daifuku task</code> shows long task lists it refused before.</li></ul>
 </div>
 <div class="card">
 <div class="num">Requirements</div>
