@@ -154,9 +154,12 @@ impl Queue {
     /// The first open task of the backlog at `path` that nobody has: not
     /// handed out and not taken by hand.
     pub fn next<'a>(&self, path: &Path, backlog: &'a Backlog) -> Option<&'a Task> {
+        // Claims are kept by id, so only the first task of an id goes out.
+        let mut seen = std::collections::HashSet::new();
         backlog
             .tasks
             .iter()
+            .filter(|&t| seen.insert(t.id.as_str()))
             .filter(|t| t.is_open())
             .find(|t| !backlog.taken.contains(&t.id) && !self.claims_in(path).any(|c| c.id == t.id))
     }
@@ -224,12 +227,16 @@ impl Queue {
 
     /// Reads [`Queue::file`]. A terminal that fails `alive` is gone, so its
     /// handle, which Windows may give a new window, holds nothing.
+    ///
+    /// A file that is there but does not read stays as it is: saving would lose its claims.
     pub fn load(&mut self, alive: impl Fn(u64) -> bool) {
-        let Some(file) = &self.file else { return };
-        let Ok(text) = daifuku_win::day::read_day_only(file) else {
-            return;
+        let Some(file) = self.file.clone() else { return };
+        let read = match crate::daemon::read_while_held(&file) {
+            Ok(text) => serde_json::from_str::<Vec<Claim>>(&text).map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => Err(e),
         };
-        match serde_json::from_str::<Vec<Claim>>(&text) {
+        match read {
             Ok(mut claims) => {
                 claims.retain(|c| backlog::id_ok(&c.id));
                 claims.truncate(MAX_CLAIMS);
@@ -237,7 +244,10 @@ impl Queue {
                 self.forget_windows_of_other_starts(daifuku_win::clock::boot_id());
                 self.windows_gone(alive);
             }
-            Err(_) => tracing::warn!(path = %file.display(), "ignored an unreadable tasks file"),
+            Err(e) => {
+                tracing::warn!(path = %file.display(), error = %e, "the tasks file does not read; it stays as it is and the tasks are not saved until the daemon starts again");
+                self.file = None;
+            }
         }
     }
 
@@ -486,6 +496,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tasks_file_that_does_not_read_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("daifuku-claims-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tasks.json");
+        // As a version this one cannot read might have written it.
+        let kept = r#"{"claims": [{"backlog": "C:\\work\\BACKLOG.md", "id": "A1"}]}"#;
+        std::fs::write(&file, kept).unwrap();
+        let mut q = Queue {
+            file: Some(file.clone()),
+            ..Queue::default()
+        };
+        q.load(|_| false);
+        assert!(q.claim(claim("A2", 7, "s2")));
+        q.save(&daifuku_win::setup::private_file_sddl(None, false));
+        let now = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(now, kept, "the claims it holds are not lost");
+    }
+
+    #[test]
     fn a_terminal_found_gone_keeps_its_task_with_the_session_alone() {
         let mut q = Queue::default();
         q.claim(claim("A1", 7, "s1"));
@@ -522,6 +553,19 @@ mod tests {
         assert_eq!(q.claims_in(Path::new(OTHER)).count(), 1);
         assert_eq!(q.backlogs_with("A1"), [Path::new(OTHER)]);
         assert_eq!(q.release(Path::new(FILE), "A1"), 0);
+    }
+
+    #[test]
+    fn only_the_first_task_of_a_repeated_id_goes_out() {
+        let q = Queue::default();
+        let b = backlog(
+            "\
+### A1. First | owner: crew-1 | status: done
+### A1. Again | owner: | status: open
+### A2. Second | owner: | status: open
+",
+        );
+        assert_eq!(q.next(Path::new(FILE), &b).unwrap().id, "A2");
     }
 
     #[test]

@@ -940,7 +940,8 @@ impl Daemon {
         if std::mem::take(&mut self.idle_stale) {
             self.idle.retain(|(_, told)| *told);
         }
-        let mut next: HashMap<String, Option<String>> = HashMap::new();
+        // By backlog: two fleets that share one settle it once a sweep, as a listing does.
+        let mut next: HashMap<Vec<String>, Option<String>> = HashMap::new();
         for (w, id, fleet) in done {
             if self.idle.iter().any(|((x, y), _)| *x == w && *y == id) {
                 continue;
@@ -948,11 +949,16 @@ impl Daemon {
             let Some(config) = self.config.fleet(&fleet).cloned() else {
                 continue;
             };
-            let task = match next.get(&fleet) {
+            let key = config
+                .backlog
+                .as_deref()
+                .map(daifuku_core::config::folder_key)
+                .unwrap_or_default();
+            let task = match next.get(&key) {
                 Some(task) => task.clone(),
                 None => {
                     let task = self.next_task(&config);
-                    next.insert(fleet.clone(), task.clone());
+                    next.insert(key, task.clone());
                     task
                 }
             };
@@ -1497,7 +1503,9 @@ impl Daemon {
         if let Some(p) = self.peers.iter().find(|p| p.window == w) {
             t.session_id.clone_from(&p.spawn.resume);
             t.directory = Some(p.spawn.directory.display().to_string());
-            t.kept = p.spawn.resume.as_deref().is_some_and(peer::session_id_ok);
+            // As keep_closed_peers keeps it: one a fleet kept only while that fleet resumes.
+            t.kept = p.spawn.resume.as_deref().is_some_and(peer::session_id_ok)
+                && (!p.spawn.adopted || self.resumes(p.spawn.fleet.as_deref()));
             return (t, None);
         }
         let Some(session) = self
@@ -3755,7 +3763,7 @@ fn stamp(path: &std::path::Path) -> Option<std::time::SystemTime> {
 /// Reads `file`, again for half a second while another program holds it, as
 /// a scanner or a backup tool may for a moment while the daemon starts at
 /// logon.
-fn read_while_held(file: &std::path::Path) -> std::io::Result<String> {
+pub(crate) fn read_while_held(file: &std::path::Path) -> std::io::Result<String> {
     let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
     loop {
         match daifuku_win::day::read_day_only(file) {
@@ -5060,6 +5068,30 @@ mod tests {
     }
 
     #[test]
+    fn stop_does_not_say_it_keeps_a_peer_its_fleet_no_longer_resumes() {
+        let mut d = daemon();
+        d.config.fleets[0].name = "crew".to_owned();
+        d.config.fleets[0].resume = false;
+        d.peers.push(Peer {
+            window: 9,
+            spawn: Spawn {
+                directory: PathBuf::from(r"C:\src\crew-1"),
+                resume: Some("p-1".to_owned()),
+                fleet: Some("crew".to_owned()),
+                cell: Some(peer::Cell::At(1)),
+                adopted: true,
+                ..Spawn::default()
+            },
+        });
+        let (t, keep) = d.stop_plan(9);
+        assert!(keep.is_none());
+        assert!(!t.kept, "a fleet close would not keep it either");
+        d.config.fleets[0].resume = true;
+        let (t, _) = d.stop_plan(9);
+        assert!(t.kept, "kept while its fleet resumes");
+    }
+
+    #[test]
     fn each_user_saves_to_files_of_their_own() {
         let dir = std::path::Path::new(r"C:\ProgramData\Daifuku");
         let a = SavedFiles::in_dir(dir, Some("S-1-5-21-1-2-3-1001"));
@@ -6074,6 +6106,48 @@ mod tests {
             "let go after the second"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_fleets_on_one_backlog_settle_it_once_an_idle_sweep() {
+        use daifuku_core::state::HookEvent;
+        let dir = std::env::temp_dir().join(format!("daifuku-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backlog = dir.join("BACKLOG.md");
+        std::fs::write(
+            &backlog,
+            "### A1. Write the guide | owner: | status: open\n",
+        )
+        .unwrap();
+        let mut d = daemon();
+        d.config.fleets[0].backlog = Some(backlog.clone());
+        let crew = d.config.fleets[0].name.clone();
+        let mut docs = d.config.fleets[0].clone();
+        docs.name = "docs".into();
+        d.config.fleets.push(docs);
+        for (name, w) in [(crew.as_str(), 1), ("docs", 2)] {
+            let mut record = OpenFleet::new(name);
+            record.slots = vec![Some(w)];
+            d.fleets.push(record);
+        }
+        d.queue.claim(queue::Claim {
+            backlog: backlog.clone(),
+            id: "A2".into(),
+            window: 9,
+            session: "s9".into(),
+            since: Stamp::default(),
+        });
+        let stop = |session: &str| HookEvent {
+            session_id: session.into(),
+            hook_event_name: "Stop".into(),
+            ..HookEvent::default()
+        };
+        d.agents.apply(1, &stop("a"));
+        d.agents.apply(2, &stop("b"));
+        // A2 missing from both fleets' reads in one sweep is one moment, not two reads in a row.
+        d.watch_idle();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(d.queue.claims_in(&backlog).count(), 1, "kept after one sweep");
     }
 
     #[test]

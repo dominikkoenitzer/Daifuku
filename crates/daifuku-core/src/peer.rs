@@ -243,7 +243,7 @@ fn agent_in(line: &str) -> Option<(usize, Agent)> {
 /// version after `@` or an extension. A word that sets a variable is none,
 /// whatever its value says.
 fn agent_named(word: &str) -> Option<Agent> {
-    if word.starts_with('$') || word.contains('=') {
+    if word.contains('=') {
         return None;
     }
     let last = word.rsplit(['\\', '/']).next().unwrap_or(word);
@@ -557,6 +557,22 @@ mod tests {
         // Written again, it keeps no clock time.
         let text = serde_json::to_string(&read).unwrap();
         assert!(!text.contains("1762"), "{text}");
+    }
+
+    #[test]
+    fn an_agent_on_a_path_that_starts_with_a_variable_is_found() {
+        assert_eq!(
+            resume_command(
+                r#"& "$env:LOCALAPPDATA\Programs\codex\codex.exe" --yolo"#,
+                "abc-1"
+            ),
+            r#"& "$env:LOCALAPPDATA\Programs\codex\codex.exe" resume abc-1 --yolo"#
+        );
+        // A variable that is set is still no agent.
+        assert_eq!(
+            resume_command(r"$env:CODEX_HOME='C:\codex'; codex", "abc-1"),
+            r"$env:CODEX_HOME='C:\codex'; codex resume abc-1"
+        );
     }
 
     #[test]
