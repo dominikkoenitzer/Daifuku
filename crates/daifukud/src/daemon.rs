@@ -3991,9 +3991,10 @@ pub(crate) fn shells_in(all: &HashMap<u32, process::Proc>) -> Vec<u32> {
 /// Whether the process a save names by its `mark` still runs, by the mark of
 /// the one that has its id now, `None` when that does not read, and whether
 /// there is one at all, `listed`: one the daemon has no right to ask counts
-/// as running.
+/// as running. One that ended says when it started for as long as a program
+/// holds on to it, and is no longer listed.
 fn same_process(mark: &str, now: Option<&str>, listed: bool) -> bool {
-    now.map_or(listed, |m| m == mark)
+    listed && now.is_none_or(|m| m == mark)
 }
 
 /// How long the daemon waits for `daifuku console-window`.
@@ -7491,6 +7492,10 @@ mod tests {
         assert!(!same_process("m", Some("n"), true), "another one");
         assert!(same_process("m", None, true), "it does not say");
         assert!(!same_process("m", None, false), "there is none");
+        assert!(
+            !same_process("m", Some("m"), false),
+            "ended, and still held"
+        );
     }
 
     #[test]
