@@ -30,12 +30,12 @@ pub fn file(path: &Path) -> Result<(), Problem> {
     read(path, |p| std::fs::read(p))
 }
 
-/// [`file`], read with `read`, as the installed config is: the daemon takes
+/// [`file()`], read with `read`, as the installed config is: the daemon takes
 /// none that another account may change.
 ///
 /// # Errors
 ///
-/// As [`file`], and when `read` refuses it.
+/// As [`file()`], and when `read` refuses it.
 pub fn read(
     path: &Path,
     read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
