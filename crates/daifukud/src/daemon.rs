@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use daifuku_core::config::{Border, Config, Fleet, LocalTime};
-use daifuku_core::peer::{self, FleetCell, Kept, KeptFile, Spawn};
+use daifuku_core::peer::{self, FleetCell, Kept, KeptFile, Spawn, Started};
 use daifuku_core::protocol::{
     AgentWindow, FleetEvent, FleetQueue, FleetStatus, HandedTo, HookAnswer, HookMessage, Leftover,
     LoggedEvent, PeerStatus, QueuedTask, Request, Response, RestoredPeer, Status, StoppedTerminal,
@@ -122,11 +122,15 @@ impl AgentProcess {
 struct Opening {
     /// What it was opened with, still waiting to be restored.
     spawn: Spawn,
-    since: std::time::Instant,
-    /// When it was started, as [`process::started`] says it.
-    at: u64,
-    /// Whether a shell that can be its own was seen since.
-    seen: bool,
+    started: Started,
+}
+
+impl Opening {
+    /// How long ago it was started.
+    fn waited(&self) -> std::time::Duration {
+        let ticks = clock::ticks().saturating_sub(self.started.ticks);
+        std::time::Duration::from_micros(ticks / 10)
+    }
 }
 
 /// What [`Daemon::resume_cells`] leaves for the rest of an open.
@@ -686,6 +690,14 @@ impl Daemon {
         let session = &message.event.session_id;
         let agent = trusted_agent(message.pid, sender);
         self.note_peer_session(w, session, agent);
+        // Starting over in it leaves the session it was asked with behind.
+        if matches!(message.event.source.as_deref(), Some("clear" | "resume"))
+            && let Some(peer) = self.peers.iter().find(|p| p.window == w)
+            && peer.spawn.resume.as_deref() == Some(session)
+            && let Some(kept) = self.asked.get_mut(&w)
+        {
+            kept.clone_from(&peer.spawn);
+        }
         if message.event.hook_event_name == "UserPromptSubmit"
             && message.event.agent_id.is_none()
             && self
@@ -1173,7 +1185,7 @@ impl Daemon {
             self.resume_cells(fleet)
         } else {
             self.drop_unresumed();
-            Resumed::default()
+            self.hold_cells(fleet).unwrap_or_default()
         };
         let mut record = match self
             .fleets
@@ -1430,7 +1442,9 @@ impl Daemon {
             return Response::error(format!("Windows refused to close {name}"));
         }
         // Closed on its own, whatever was asked of it before.
-        self.asked.remove(&w);
+        if self.asked.remove(&w).is_some() {
+            self.save_peers();
+        }
         let start = std::time::Instant::now();
         while window::exists(w) && start.elapsed() < CLOSE_WAIT {
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -2103,7 +2117,6 @@ impl Daemon {
             window::close,
         );
         self.note_seen();
-        self.settle_openings();
         // The config changed on disk: take it, as `daifuku reload` would.
         if stamp(&self.config_path) != self.config_stamp {
             tracing::info!("config file changed, reloading");
@@ -2795,13 +2808,12 @@ impl Daemon {
             .filter_map(|s| Some((s.cell?.number()?, s.clone())))
             .collect();
         if waiting.is_empty() {
-            return Resumed::default();
+            return self.hold_cells(fleet).unwrap_or_default();
         }
-        let every = 0..usize::try_from(fleet.count).unwrap_or(usize::MAX);
         if let Some(message) = self.still_opening() {
             return Resumed {
                 notes: vec![message],
-                kept: every.collect(),
+                kept: every_cell(fleet),
             };
         }
         waiting.sort_by_key(|(n, _)| *n);
@@ -2834,7 +2846,7 @@ impl Daemon {
                 notes.push(format!("cell {n} stays empty: {message}"));
                 kept.extend(usize::try_from(n - 1));
                 if self.openings.iter().any(|o| o.spawn == spawn) {
-                    kept = every.collect();
+                    kept = every_cell(fleet);
                     break;
                 }
                 continue;
@@ -2859,19 +2871,44 @@ impl Daemon {
         format!("`daifuku restore --forget` lets go of {what}")
     }
 
+    /// Starts nothing in `fleet` right after a terminal that did not show in
+    /// time: its window would be taken for the next one's.
+    fn hold_cells(&mut self, fleet: &daifuku_core::config::Fleet) -> Option<Resumed> {
+        Some(Resumed {
+            notes: vec![self.just_started()?],
+            kept: every_cell(fleet),
+        })
+    }
+
+    /// What to say while a window may still come up that is not the one of
+    /// the terminal started next. Later than an agent takes to start, only
+    /// the sessions that wait are held back: [`Daemon::still_opening`].
+    fn just_started(&mut self) -> Option<String> {
+        let message = self.still_opening()?;
+        self.openings
+            .iter()
+            .any(|o| o.waited() < STARTING)
+            .then_some(message)
+    }
+
     /// What to say while a terminal started earlier has yet to show, `None`
     /// once every one is settled.
     fn still_opening(&mut self) -> Option<String> {
         self.settle_openings();
         let o = self.openings.first()?;
-        Some(format!(
-            "session {} is still opening, so nothing else starts yet",
-            o.spawn.resume.as_deref().unwrap_or_default()
-        ))
+        let session = o.spawn.resume.as_deref().unwrap_or_default();
+        Some(if o.waited() < LATE {
+            format!("session {session} is still opening, so nothing else starts yet")
+        } else {
+            format!(
+                "session {session} may run in a terminal that opened late: close the one without an agent, then try again"
+            )
+        })
     }
 
     /// Lets go of every terminal that was started and will not show any more:
-    /// see [`gave_up`].
+    /// after [`LATE`], once no shell runs that can be its own. Done when
+    /// someone asks for a terminal, as looking takes a moment.
     fn settle_openings(&mut self) {
         if self.openings.is_empty() {
             return;
@@ -2882,26 +2919,38 @@ impl Daemon {
             .values()
             .flat_map(|r| r.chain.iter().map(|&(pid, _)| pid))
             .collect();
-        for mut o in std::mem::take(&mut self.openings) {
-            let runs = self.desk.shell_since(o.at, &known);
-            o.seen |= runs;
-            if gave_up(runs, o.seen, o.since.elapsed()) {
-                tracing::info!(session = ?o.spawn.resume, "a terminal that did not show in time is gone");
+        let all = self.openings.len();
+        // One let go of meanwhile holds nothing back.
+        let waits = |s: &Spawn| self.dormant.contains(s) || self.closed.contains(s);
+        self.openings.retain(|o| waits(&o.spawn));
+        for o in std::mem::take(&mut self.openings) {
+            let waited = o.waited();
+            // A shell started long after it is not its own.
+            let runs = waited >= LATE && {
+                let ago = |d: std::time::Duration| u64::try_from(d.as_micros() * 10).unwrap_or(0);
+                let at = file_time_now().saturating_sub(ago(waited));
+                self.desk
+                    .shell_since(at..at + ago(LATE), &known, &o.started.before)
+            };
+            if waited >= LATE && !runs {
+                tracing::info!(session = ?o.spawn.resume, "a terminal that did not show in time will not any more");
             } else {
                 self.openings.push(o);
             }
+        }
+        if self.openings.len() != all {
+            self.save_peers();
         }
     }
 
     /// Takes in the terminal of a session that did not show in time, once
     /// its `agent` reports `session` from window `w`: it no longer waits, and
-    /// goes into its cell. False when `session` is no such one.
+    /// goes into its cell. False when `session` is no such one, or runs in a
+    /// window that was there before.
     fn opened_late(&mut self, w: u64, session: &str, agent: Option<u32>) -> bool {
-        let Some(i) = self
-            .openings
-            .iter()
-            .position(|o| o.spawn.resume.as_deref() == Some(session))
-        else {
+        let Some(i) = self.openings.iter().position(|o| {
+            o.spawn.resume.as_deref() == Some(session) && !o.started.before.contains(&w)
+        }) else {
             return false;
         };
         if !agent.is_some_and(|a| self.desk.holds(a, w)) {
@@ -2937,6 +2986,10 @@ impl Daemon {
         }
         let boot_id = clock::boot_id();
         let sign_in = Some(process::session());
+        let opening = |spawn: &Spawn| {
+            let o = self.openings.iter().find(|o| o.spawn == *spawn)?;
+            Some(o.started.clone())
+        };
         let kept = KeptFile {
             boot_id,
             dormant_boot_id: self.dormant_boot_id,
@@ -2951,6 +3004,7 @@ impl Daemon {
                     in_cell: self.cell_of(p.window),
                     sign_in,
                     asked: self.asked.contains_key(&p.window),
+                    opening: None,
                 })
                 .chain(
                     self.asked
@@ -2964,6 +3018,7 @@ impl Daemon {
                             in_cell: None,
                             sign_in,
                             asked: true,
+                            opening: None,
                         }),
                 )
                 .chain(self.dormant.iter().map(|spawn| Kept {
@@ -2972,8 +3027,9 @@ impl Daemon {
                     boot_id: self.dormant_boot_id,
                     closed_with_fleet: false,
                     in_cell: None,
-                    sign_in: None,
+                    sign_in: opening(spawn).and(sign_in),
                     asked: false,
+                    opening: opening(spawn),
                 }))
                 .chain(self.closed.iter().map(|spawn| Kept {
                     spawn: spawn.clone(),
@@ -2981,8 +3037,9 @@ impl Daemon {
                     boot_id,
                     closed_with_fleet: true,
                     in_cell: None,
-                    sign_in: None,
+                    sign_in: opening(spawn).and(sign_in),
                     asked: false,
+                    opening: opening(spawn),
                 }))
                 .collect(),
         };
@@ -3040,6 +3097,7 @@ impl Daemon {
             dormant,
             closed,
             asked,
+            openings,
             from: dormant_boot_id,
         } = sort_kept(kept, clock::boot_id(), process::session(), |w| {
             window::exists(w) && window::class(w) == WINDOW_CLASS
@@ -3056,6 +3114,7 @@ impl Daemon {
         self.dormant_boot_id = dormant_boot_id;
         self.closed = closed;
         self.asked = asked.into_iter().collect();
+        self.openings = openings;
         self.rejoin_fleets(seats);
         self.drop_unresumed();
         self.save_peers();
@@ -3308,6 +3367,9 @@ impl Daemon {
         {
             return Response::error(format!("there is no folder {}", spawn.directory.display()));
         }
+        if !restoring && let Some(message) = self.just_started() {
+            return Response::error(message);
+        }
         self.drop_closed_fleets();
         let taken: Vec<u64> = self
             .fleets
@@ -3344,7 +3406,10 @@ impl Daemon {
             tracing::info!(fleet = %base.name, "no free cell for a restored peer, opening it beside");
         }
         self.opening_windows();
-        let at = file_time_now();
+        let started = Started {
+            ticks: clock::ticks(),
+            before: self.desk.terminals(),
+        };
         let opened = self
             .desk
             .spawn(&base, &self.config, spawn, self.elevated, &taken, &spot);
@@ -3398,10 +3463,9 @@ impl Daemon {
                 if restoring && e.is::<fleet::Late>() {
                     self.openings.push(Opening {
                         spawn: spawn.clone(),
-                        since: std::time::Instant::now(),
-                        at,
-                        seen: false,
+                        started,
                     });
+                    self.save_peers();
                 }
                 Response::error(format!("{e:#}"))
             }
@@ -3877,35 +3941,36 @@ fn resident_chain(
         .collect()
 }
 
-/// Whether a terminal started `waited` ago that did not show in time will not
-/// any more: no shell that can be its own runs, and either one was `seen` and
-/// ended, or none came in as long as a save of the state stays fresh. Right
-/// after the start none being there says nothing, so an agent's usual time to
-/// start passes first.
-fn gave_up(runs: bool, seen: bool, waited: std::time::Duration) -> bool {
-    const LONG: std::time::Duration =
-        std::time::Duration::from_secs(daifuku_core::saved::FRESH_SECONDS);
-    !runs && waited >= if seen { STARTING } else { LONG }
+/// How long a terminal that did not show in time may still come up, as long
+/// as a save of the state stays fresh. After that it is given up once no
+/// shell runs that can be its own.
+const LATE: std::time::Duration =
+    std::time::Duration::from_secs(daifuku_core::saved::FRESH_SECONDS);
+
+/// Every cell of `fleet`, counted from 0.
+fn every_cell(fleet: &Fleet) -> Vec<usize> {
+    (0..usize::try_from(fleet.count).unwrap_or(0)).collect()
 }
 
-/// Whether Windows Terminal runs a shell in `all` that started at `since` or
-/// later by `started`, apart from the ones in `known`. The hosts of its
-/// consoles are no shells.
-pub(crate) fn shell_since(
+/// The shells Windows Terminal runs in `all` that started in `when` by
+/// `started`, apart from the ones in `known`. The hosts of its consoles are
+/// no shells.
+pub(crate) fn shells_of(
     all: &HashMap<u32, process::Proc>,
     started: impl Fn(u32) -> Option<u64>,
-    since: u64,
+    when: &std::ops::Range<u64>,
     known: &[u32],
-) -> bool {
+) -> Vec<u32> {
     let is = |name: &str, exe: &str| name.eq_ignore_ascii_case(exe);
-    all.values().any(|p| {
+    let shell = |p: &&process::Proc| {
         all.get(&p.parent)
             .is_some_and(|t| is(&t.name, "WindowsTerminal.exe"))
             && !is(&p.name, "OpenConsole.exe")
             && !is(&p.name, "conhost.exe")
             && !known.contains(&p.pid)
-            && started(p.pid).is_some_and(|at| at >= since)
-    })
+            && started(p.pid).is_some_and(|at| when.contains(&at))
+    };
+    all.values().filter(shell).map(|p| p.pid).collect()
 }
 
 /// How long the daemon waits for `daifuku console-window`.
@@ -3998,9 +4063,21 @@ fn sort_kept(file: KeptFile, boot_id: u64, sign_in: u32, alive: impl Fn(u64) -> 
     let mut dormant = Vec::new();
     let mut closed = Vec::new();
     let mut asked = Vec::new();
+    let mut openings = Vec::new();
     for k in file.peers {
         let now = k.of_start(boot_id);
         let was = SignIn::of(k.sign_in, sign_in);
+        // Written in this start of Windows, though the session may wait from
+        // the one before.
+        if let Some(started) = &k.opening
+            && file.boot_id == boot_id
+            && was != SignIn::Other
+        {
+            openings.push(Opening {
+                spawn: k.spawn.clone(),
+                started: started.clone(),
+            });
+        }
         let signed_out = k.window != 0 && was != SignIn::Same;
         if k.window != 0 && (now || !known) && was != SignIn::Other && alive(k.window) {
             if k.asked && k.resumable() {
@@ -4021,6 +4098,7 @@ fn sort_kept(file: KeptFile, boot_id: u64, sign_in: u32, alive: impl Fn(u64) -> 
         dormant,
         closed,
         asked,
+        openings,
         from,
     }
 }
@@ -4037,6 +4115,8 @@ struct Sorted {
     closed: Vec<Spawn>,
     /// The ones still open that were asked to close, by their window.
     asked: Vec<(u64, Spawn)>,
+    /// The waiting ones whose terminal had yet to show.
+    openings: Vec<Opening>,
     /// The start of Windows the dormant ones are from.
     from: u64,
 }
@@ -5243,6 +5323,7 @@ mod tests {
             in_cell: None,
             sign_in: None,
             asked: false,
+            opening: None,
         }
     }
 
@@ -5860,6 +5941,7 @@ mod tests {
                 in_cell: None,
                 sign_in: None,
                 asked: false,
+                opening: None,
             }],
         };
         let held = serde_json::to_string(&dormant).unwrap();
@@ -5903,6 +5985,7 @@ mod tests {
                 in_cell: None,
                 sign_in: None,
                 asked: false,
+                opening: None,
             }],
         };
         std::fs::write(&file, serde_json::to_string(&kept).unwrap()).unwrap();
@@ -6072,6 +6155,43 @@ mod tests {
         assert!(d.asked.is_empty());
         d.window_destroyed(w);
         assert!(d.closed.is_empty());
+    }
+
+    #[test]
+    fn a_session_its_owner_left_with_clear_stays_left() {
+        let folder = tempfile::Folder::new();
+        let (mut d, w) = asked_to_close(&folder.0);
+        // As the agent in it reports a `/clear`: the peer moves on.
+        d.peers[0].spawn.resume = Some("next".into());
+        let mut clear = event("next", "SessionStart");
+        clear.event.source = Some("clear".into());
+        d.report(w, &clear, &[], None);
+        assert_eq!(d.asked[&w].resume.as_deref(), Some("next"));
+        d.report(w, &event("next", "UserPromptSubmit"), &[], None);
+        assert!(d.asked.is_empty());
+        d.window_destroyed(w);
+        assert!(d.closed.is_empty());
+    }
+
+    #[test]
+    fn a_subagent_s_prompt_is_not_its_owner_s() {
+        let folder = tempfile::Folder::new();
+        let (mut d, w) = asked_to_close(&folder.0);
+        let mut sub = event("asked", "UserPromptSubmit");
+        sub.event.agent_id = Some("sub".into());
+        d.report(w, &sub, &[], None);
+        assert!(d.asked.contains_key(&w));
+    }
+
+    #[test]
+    fn both_files_say_which_sign_in_they_are_from() {
+        let folder = tempfile::Folder::new();
+        let (d, _) = asked_to_close(&folder.0);
+        let text = std::fs::read_to_string(d.peers_file.as_ref().unwrap()).unwrap();
+        let here = Some(process::session());
+        let read = peer::read_kept(&text).unwrap();
+        assert!(read.peers.iter().all(|k| k.sign_in == here), "{read:?}");
+        assert_eq!(d.to_saved(0).sign_in, here);
     }
 
     #[test]
@@ -6336,6 +6456,9 @@ mod tests {
             }
             serde_json::Value::String(s) => {
                 out.extend(s.parse().ok().map(|n| (key.to_owned(), n)));
+                // Longer than a process mark, which is no moment.
+                let hex = u64::from_str_radix(s, 16).ok().filter(|_| s.len() > 8);
+                out.extend(hex.map(|n| (key.to_owned(), n)));
             }
             serde_json::Value::Array(a) => a.iter().for_each(|v| numbers(v, key, out)),
             serde_json::Value::Object(o) => o.iter().for_each(|(k, v)| numbers(v, k, out)),
@@ -6865,6 +6988,8 @@ mod tests {
         late: Noted<String>,
         /// Whether a shell runs that can be a late terminal's.
         shell: std::rc::Rc<std::cell::Cell<bool>>,
+        /// The terminals there are before one is started.
+        before: Noted<u64>,
         /// Which process runs in which window.
         holds: Noted<(u32, u64)>,
         /// Hidden windows of the test's own in place of made-up ones, which
@@ -6993,7 +7118,11 @@ mod tests {
             self.holds.borrow().contains(&(pid, w))
         }
 
-        fn shell_since(&self, _: u64, _: &[u32]) -> bool {
+        fn terminals(&self) -> Vec<u64> {
+            self.before.borrow().clone()
+        }
+
+        fn shell_since(&self, _: std::ops::Range<u64>, _: &[u32], _: &[u64]) -> bool {
             self.shell.get()
         }
     }
@@ -7022,6 +7151,7 @@ mod tests {
         opened: Noted<String>,
         late: Noted<String>,
         shell: std::rc::Rc<std::cell::Cell<bool>>,
+        before: Noted<u64>,
         holds: Noted<(u32, u64)>,
     }
 
@@ -7038,6 +7168,7 @@ mod tests {
             opened: std::rc::Rc::default(),
             late: std::rc::Rc::default(),
             shell: std::rc::Rc::default(),
+            before: std::rc::Rc::default(),
             holds: std::rc::Rc::default(),
         };
         d.desk = Box::new(StandIn {
@@ -7050,6 +7181,7 @@ mod tests {
             opened: std::rc::Rc::clone(&notes.opened),
             late: std::rc::Rc::clone(&notes.late),
             shell: std::rc::Rc::clone(&notes.shell),
+            before: std::rc::Rc::clone(&notes.before),
             holds: std::rc::Rc::clone(&notes.holds),
             own: None,
         });
@@ -7071,6 +7203,7 @@ mod tests {
             opened: std::rc::Rc::default(),
             late: std::rc::Rc::default(),
             shell: std::rc::Rc::default(),
+            before: std::rc::Rc::default(),
             holds: std::rc::Rc::default(),
             own: Some(Vec::new()),
         });
@@ -7099,6 +7232,7 @@ mod tests {
                 ..Spawn::default()
             });
         }
+        d.dormant_boot_id = 1;
         d.peers_file = Some(folder.0.join("peers.json"));
         (d, notes, folder)
     }
@@ -7244,15 +7378,32 @@ mod tests {
         assert_eq!(sessions(&d.dormant), ["b", "c"]);
     }
 
-    #[test]
-    fn a_late_terminal_is_given_up_only_once_nothing_of_it_runs() {
-        let s = std::time::Duration::from_secs;
-        assert!(!gave_up(true, true, s(100_000)), "its shell runs");
-        assert!(gave_up(false, true, s(59)), "its shell ended");
-        assert!(!gave_up(false, true, s(58)));
-        assert!(!gave_up(false, false, s(299)), "none came yet");
-        assert!(gave_up(false, false, s(300)));
+    /// Makes the terminal that is late have been started `seconds` ago.
+    fn started_ago(d: &mut Daemon, seconds: u64) {
+        let ago = seconds * daifuku_core::saved::TICKS_PER_SECOND;
+        d.openings[0].started.ticks = clock::ticks() - ago;
+    }
 
+    #[test]
+    fn a_late_terminal_is_given_up_after_five_minutes_without_a_shell_of_its_own() {
+        let (mut d, notes, _folder) = waiting_crew(&[]);
+        notes.late.borrow_mut().push("a".into());
+        d.open(Some("crew"), true);
+        notes.late.borrow_mut().clear();
+        started_ago(&mut d, 299);
+        assert!(d.still_opening().is_some(), "it may still come");
+        started_ago(&mut d, 301);
+        notes.shell.set(true);
+        let said = d.still_opening().unwrap();
+        assert!(said.contains("close the one without an agent"), "{said}");
+        notes.shell.set(false);
+        assert!(d.still_opening().is_none());
+        assert!(matches!(d.open(Some("crew"), true), Response::Ok { .. }));
+        assert_eq!(*notes.opened.borrow(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_late_terminal_s_own_shell_started_with_it() {
         let proc = |pid, parent, name: &str| {
             let name = name.to_owned();
             (pid, process::Proc { pid, parent, name })
@@ -7265,10 +7416,95 @@ mod tests {
             proc(20, 1, "pwsh.exe"),
         ]);
         let at = |pid: u32| Some(u64::from(pid));
-        assert!(shell_since(&all, at, 12, &[]));
-        assert!(!shell_since(&all, at, 13, &[]), "older than the start");
-        assert!(!shell_since(&all, at, 12, &[12]), "another agent's");
-        assert!(!shell_since(&all, |_| None, 0, &[]));
+        assert_eq!(shells_of(&all, at, &(11..13), &[]), [12]);
+        assert!(shells_of(&all, at, &(13..30), &[]).is_empty(), "older");
+        assert!(shells_of(&all, at, &(2..12), &[]).is_empty(), "later");
+        assert!(shells_of(&all, at, &(11..13), &[12]).is_empty(), "known");
+        assert!(shells_of(&all, |_| None, &(0..99), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_late_terminal_is_not_a_window_that_was_there_before() {
+        let (mut d, notes, _folder) = waiting_crew(&[]);
+        let (mine, own) = (
+            crate::test_support::OwnWindow::new(),
+            crate::test_support::OwnWindow::new(),
+        );
+        notes.late.borrow_mut().push("a".into());
+        notes.before.borrow_mut().push(mine.0);
+        d.open(Some("crew"), true);
+        notes.holds.borrow_mut().extend([(41, mine.0), (42, own.0)]);
+        // Someone resumes the session in a terminal of theirs.
+        d.note_peer_session(mine.0, "a", Some(41));
+        assert!(d.peers.is_empty(), "not a terminal of the fleet");
+        assert!(d.fleets.is_empty());
+        d.note_peer_session(own.0, "a", Some(42));
+        assert_eq!(d.peers.len(), 1);
+    }
+
+    #[test]
+    fn the_next_daemon_does_not_start_a_late_terminal_twice() {
+        let (mut d, notes, _folder) = waiting_crew(&[]);
+        notes.late.borrow_mut().push("a".into());
+        notes.before.borrow_mut().push(5);
+        d.open(Some("crew"), true);
+        let file = d.peers_file.clone().unwrap();
+        let restart = || {
+            let (mut next, notes) =
+                with_snaps(r#"{"fleets":[{"name":"crew","count":3,"resume":true,"hotkey":null}]}"#);
+            next.peers_file = Some(file.clone());
+            next.load_peers();
+            (next, notes)
+        };
+        drop(restart());
+        // The second one reads what the first wrote back.
+        let (mut next, notes) = restart();
+        assert_eq!(next.openings.len(), 1);
+        assert_eq!(next.openings[0].started.before, [5]);
+        let said = next.open(Some("crew"), true);
+        assert!(
+            text(&said).contains("session a is still opening"),
+            "{said:?}"
+        );
+        assert!(notes.opened.borrow().is_empty());
+    }
+
+    #[test]
+    fn nothing_else_starts_right_after_a_terminal_that_is_late() {
+        let (mut d, notes, folder) = waiting_crew(&[]);
+        d.config = Config::from_json(
+            r#"{"fleets":[{"name":"lead","count":1,"with":["crew"],"hotkey":null},
+                {"name":"crew","count":3,"resume":true,"hotkey":null}]}"#,
+        )
+        .unwrap();
+        notes.late.borrow_mut().push("a".into());
+        let said = d.open(Some("lead"), true);
+        assert!(
+            text(&said).contains("session a is still opening"),
+            "{said:?}"
+        );
+        assert!(d.fleets.is_empty(), "a fresh one could take its window");
+        let fresh = Spawn {
+            directory: folder.0.clone(),
+            ..Spawn::default()
+        };
+        let said = d.spawn(&fresh, false);
+        assert!(
+            text(&said).contains("session a is still opening"),
+            "{said:?}"
+        );
+        // Once an agent's usual time to start passed, only what waits is
+        // held back.
+        started_ago(&mut d, 60);
+        assert!(matches!(d.spawn(&fresh, false), Response::Spawned { .. }));
+        let said = d.open(Some("crew"), true);
+        assert!(
+            text(&said).contains("session a is still opening"),
+            "{said:?}"
+        );
+        // Let go of, it holds nothing back.
+        d.dormant.clear();
+        assert!(d.still_opening().is_none());
     }
 
     #[test]

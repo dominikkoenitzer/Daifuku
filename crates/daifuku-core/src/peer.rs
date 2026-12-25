@@ -378,6 +378,19 @@ pub struct Kept {
     /// has [`Kept::closed_with_fleet`] set as well.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
+    /// Set while it waits and a terminal started for it has yet to show, so
+    /// the next daemon does not start a second one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<Started>,
+}
+
+/// A terminal that was started and did not show in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Started {
+    /// When, as an interrupt time.
+    pub ticks: u64,
+    /// The terminals there were by then: none of them is the one.
+    pub before: Vec<u64>,
 }
 
 /// A cell of an open fleet.
@@ -505,6 +518,7 @@ mod tests {
             in_cell: None,
             sign_in: None,
             asked: false,
+            opening: None,
         }
     }
 

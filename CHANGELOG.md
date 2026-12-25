@@ -8,7 +8,8 @@
 - Opening a fleet with `resume` no longer lets go of a session whose terminal
   did not open, such as one in a folder on a drive that is not there yet. Its
   cell stays empty, the answer says why, and the next `open` tries it again.
-  A session whose window is late is not started a second time.
+  A session whose window is late is not started a second time, also not by
+  a daemon that starts in between, and nothing else starts right after it.
 - A terminal that closes only after you answered Windows Terminal's question
   is kept for `daifuku restore` like the others its fleet, or `daifuku
   stop-agents`, closed. After five seconds it counted as closed by hand.

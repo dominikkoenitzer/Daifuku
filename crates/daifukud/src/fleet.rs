@@ -131,9 +131,13 @@ pub trait Desk {
     /// Whether process `pid` runs in the terminal that is window `w`.
     fn holds(&self, pid: u32, w: u64) -> bool;
 
-    /// Whether Windows Terminal runs a shell started at `since` or later,
-    /// apart from the ones in `known`.
-    fn shell_since(&self, since: u64, known: &[u32]) -> bool;
+    /// Every terminal window there is.
+    fn terminals(&self) -> Vec<u64>;
+
+    /// Whether Windows Terminal runs a shell started in `when`, as
+    /// [`daifuku_win::process::started`] says it, apart from the ones in
+    /// `known` and the ones in a window of `before`.
+    fn shell_since(&self, when: std::ops::Range<u64>, known: &[u32], before: &[u64]) -> bool;
 }
 
 /// Why a terminal that was started is not one yet: its window did not show
@@ -217,9 +221,19 @@ impl Desk for Live {
         crate::daemon::in_terminal(pid, w)
     }
 
-    fn shell_since(&self, since: u64, known: &[u32]) -> bool {
+    fn terminals(&self) -> Vec<u64> {
+        terminals().into_iter().collect()
+    }
+
+    fn shell_since(&self, when: std::ops::Range<u64>, known: &[u32], before: &[u64]) -> bool {
         use daifuku_win::process;
-        crate::daemon::shell_since(&process::snapshot(), process::started, since, known)
+        let all = process::snapshot();
+        let shells = crate::daemon::shells_of(&all, process::started, &when, known);
+        let old = |pid| {
+            let mut windows = before.iter().filter(|&&w| window::exists(w));
+            windows.any(|&w| self.holds(pid, w))
+        };
+        shells.into_iter().any(|pid| !old(pid))
     }
 }
 
