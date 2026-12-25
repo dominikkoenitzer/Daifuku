@@ -391,6 +391,10 @@ pub struct Started {
     pub ticks: u64,
     /// The terminals there were by then: none of them is the one.
     pub before: Vec<u64>,
+    /// The shells Windows Terminal ran by then, each by its process mark: none
+    /// of them is its own.
+    #[serde(default)]
+    pub shells: Vec<String>,
 }
 
 /// A cell of an open fleet.

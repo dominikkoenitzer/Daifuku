@@ -134,10 +134,8 @@ pub trait Desk {
     /// Every terminal window there is.
     fn terminals(&self) -> Vec<u64>;
 
-    /// Whether Windows Terminal runs a shell started in `when`, as
-    /// [`daifuku_win::process::started`] says it, apart from the ones in
-    /// `known` and the ones in a window of `before`.
-    fn shell_since(&self, when: std::ops::Range<u64>, known: &[u32], before: &[u64]) -> bool;
+    /// The shells Windows Terminal runs, each with its process mark.
+    fn shells(&self) -> Vec<(u32, String)>;
 }
 
 /// Why a terminal that was started is not one yet: its window did not show
@@ -225,15 +223,16 @@ impl Desk for Live {
         terminals().into_iter().collect()
     }
 
-    fn shell_since(&self, when: std::ops::Range<u64>, known: &[u32], before: &[u64]) -> bool {
-        use daifuku_win::process;
-        let all = process::snapshot();
-        let shells = crate::daemon::shells_of(&all, process::started, &when, known);
-        let old = |pid| {
-            let mut windows = before.iter().filter(|&&w| window::exists(w));
-            windows.any(|&w| self.holds(pid, w))
-        };
-        shells.into_iter().any(|pid| !old(pid))
+    fn shells(&self) -> Vec<(u32, String)> {
+        use daifuku_win::{clock, process};
+        crate::daemon::shells_in(&process::snapshot())
+            .into_iter()
+            .filter_map(|pid| {
+                let at = process::started(pid)?;
+                let mark = daifuku_core::saved::process_mark(pid, at, clock::boot_id());
+                Some((pid, mark))
+            })
+            .collect()
     }
 }
 

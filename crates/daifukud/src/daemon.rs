@@ -123,6 +123,8 @@ struct Opening {
     /// What it was opened with, still waiting to be restored.
     spawn: Spawn,
     started: Started,
+    /// The shells that came since and can be its own, by their process mark.
+    own: std::collections::BTreeSet<String>,
 }
 
 impl Opening {
@@ -2117,6 +2119,7 @@ impl Daemon {
             window::close,
         );
         self.note_seen();
+        self.note_shells(false);
         // The config changed on disk: take it, as `daifuku reload` would.
         if stamp(&self.config_path) != self.config_stamp {
             tracing::info!("config file changed, reloading");
@@ -2370,8 +2373,16 @@ impl Daemon {
             self.agents.forget_window(w);
         }
         for p in saved.processes {
-            let same = |a: &AgentProcess| a.mark.as_ref() == Some(&p.mark) && !a.watch.ended();
-            let running = AgentProcess::open(p.pid).filter(same);
+            let running = AgentProcess::open(p.pid)
+                .filter(|a| a.mark.as_ref() == Some(&p.mark) && !a.watch.ended());
+            let now = process::started(p.pid).map(|at| process_mark(p.pid, at, clock::boot_id()));
+            let there = || {
+                same_process(
+                    &p.mark,
+                    now.as_deref(),
+                    process::snapshot().contains_key(&p.pid),
+                )
+            };
             let (known, _): (Vec<String>, Vec<String>) =
                 p.sessions.into_iter().partition(|s| self.agents.knows(s));
             match running {
@@ -2380,6 +2391,8 @@ impl Daemon {
                     self.agent_processes.insert(p.pid, a);
                 }
                 Some(_) => {}
+                // Running, but not this daemon's to watch.
+                None if there() => {}
                 // It ended while no daemon ran, and its sessions with it.
                 None => {
                     for session in known {
@@ -2897,24 +2910,45 @@ impl Daemon {
         self.settle_openings();
         let o = self.openings.first()?;
         let session = o.spawn.resume.as_deref().unwrap_or_default();
-        Some(if o.waited() < LATE {
+        Some(if o.waited() < STARTING {
             format!("session {session} is still opening, so nothing else starts yet")
         } else {
             format!(
-                "session {session} may run in a terminal that opened late: close the one without an agent, then try again"
+                "session {session} may run in a terminal that opened late: close that terminal, then try again"
             )
         })
     }
 
+    /// Notes the shells that can be the own one of a terminal that has yet to
+    /// show: the ones that came since it was started, for as long as [`LATE`].
+    /// `now` takes in what runs at this moment however late it is, for a
+    /// daemon that was not there to see them come.
+    fn note_shells(&mut self, now: bool) {
+        if !self.openings.iter().any(|o| now || o.waited() < LATE) {
+            return;
+        }
+        let shells = self.desk.shells();
+        for o in &mut self.openings {
+            if now || o.waited() < LATE {
+                let new = shells.iter().map(|(_, mark)| mark);
+                o.own
+                    .extend(new.filter(|m| !o.started.shells.contains(m)).cloned());
+            }
+        }
+    }
+
     /// Lets go of every terminal that was started and will not show any more:
-    /// after [`LATE`], once no shell runs that can be its own. Done when
-    /// someone asks for a terminal, as looking takes a moment.
+    /// an agent's usual time to start passed, and no shell runs that can be
+    /// its own. Done when someone asks for a terminal, as finding out which
+    /// window a shell is in takes a moment.
     fn settle_openings(&mut self) {
         if self.openings.is_empty() {
             return;
         }
-        // The shells an agent reported from are not the one looked for.
-        let known: Vec<u32> = self
+        self.note_shells(false);
+        let shells = self.desk.shells();
+        // One an agent reported from is not the one looked for.
+        let agents: Vec<u32> = self
             .residents
             .values()
             .flat_map(|r| r.chain.iter().map(|&(pid, _)| pid))
@@ -2922,23 +2956,20 @@ impl Daemon {
         let all = self.openings.len();
         // One let go of meanwhile holds nothing back.
         let waits = |s: &Spawn| self.dormant.contains(s) || self.closed.contains(s);
-        self.openings.retain(|o| waits(&o.spawn));
-        for o in std::mem::take(&mut self.openings) {
-            let waited = o.waited();
-            // A shell started long after it is not its own.
-            let runs = waited >= LATE && {
-                let ago = |d: std::time::Duration| u64::try_from(d.as_micros() * 10).unwrap_or(0);
-                let at = file_time_now().saturating_sub(ago(waited));
-                self.desk
-                    .shell_since(at..at + ago(LATE), &known, &o.started.before)
+        let desk = &self.desk;
+        self.openings.retain(|o| {
+            let runs = || {
+                shells.iter().any(|(pid, mark)| {
+                    let old = |w: &u64| window::exists(*w) && desk.holds(*pid, *w);
+                    o.own.contains(mark)
+                        && !agents.contains(pid)
+                        && !o.started.before.iter().any(old)
+                })
             };
-            if waited >= LATE && !runs {
-                tracing::info!(session = ?o.spawn.resume, "a terminal that did not show in time will not any more");
-            } else {
-                self.openings.push(o);
-            }
-        }
+            waits(&o.spawn) && (o.waited() < STARTING || runs())
+        });
         if self.openings.len() != all {
+            tracing::info!("a terminal that did not show in time will not any more");
             self.save_peers();
         }
     }
@@ -3115,6 +3146,7 @@ impl Daemon {
         self.closed = closed;
         self.asked = asked.into_iter().collect();
         self.openings = openings;
+        self.note_shells(true);
         self.rejoin_fleets(seats);
         self.drop_unresumed();
         self.save_peers();
@@ -3409,6 +3441,7 @@ impl Daemon {
         let started = Started {
             ticks: clock::ticks(),
             before: self.desk.terminals(),
+            shells: self.desk.shells().into_iter().map(|(_, m)| m).collect(),
         };
         let opened = self
             .desk
@@ -3464,6 +3497,7 @@ impl Daemon {
                     self.openings.push(Opening {
                         spawn: spawn.clone(),
                         started,
+                        own: std::collections::BTreeSet::new(),
                     });
                     self.save_peers();
                 }
@@ -3827,17 +3861,6 @@ fn now_stamp() -> Stamp {
     }
 }
 
-/// Now, as [`process::started`] says when a process started: 100 ns ticks
-/// since 1601.
-fn file_time_now() -> u64 {
-    const FROM_1601: u64 = 11_644_473_600;
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| {
-            (d.as_secs() + FROM_1601) * 10_000_000 + u64::from(d.subsec_nanos() / 100)
-        })
-}
-
 /// The wall clock, in seconds since 1970.
 fn wall_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -3941,9 +3964,9 @@ fn resident_chain(
         .collect()
 }
 
-/// How long a terminal that did not show in time may still come up, as long
-/// as a save of the state stays fresh. After that it is given up once no
-/// shell runs that can be its own.
+/// How long after a terminal was started a new shell can still be its own, as
+/// long as a save of the state stays fresh. One that comes later is someone
+/// else's, who would hold its session back otherwise.
 const LATE: std::time::Duration =
     std::time::Duration::from_secs(daifuku_core::saved::FRESH_SECONDS);
 
@@ -3952,25 +3975,25 @@ fn every_cell(fleet: &Fleet) -> Vec<usize> {
     (0..usize::try_from(fleet.count).unwrap_or(0)).collect()
 }
 
-/// The shells Windows Terminal runs in `all` that started in `when` by
-/// `started`, apart from the ones in `known`. The hosts of its consoles are
-/// no shells.
-pub(crate) fn shells_of(
-    all: &HashMap<u32, process::Proc>,
-    started: impl Fn(u32) -> Option<u64>,
-    when: &std::ops::Range<u64>,
-    known: &[u32],
-) -> Vec<u32> {
+/// The shells Windows Terminal runs in `all`. The hosts of its consoles are
+/// none.
+pub(crate) fn shells_in(all: &HashMap<u32, process::Proc>) -> Vec<u32> {
     let is = |name: &str, exe: &str| name.eq_ignore_ascii_case(exe);
     let shell = |p: &&process::Proc| {
         all.get(&p.parent)
             .is_some_and(|t| is(&t.name, "WindowsTerminal.exe"))
             && !is(&p.name, "OpenConsole.exe")
             && !is(&p.name, "conhost.exe")
-            && !known.contains(&p.pid)
-            && started(p.pid).is_some_and(|at| when.contains(&at))
     };
     all.values().filter(shell).map(|p| p.pid).collect()
+}
+
+/// Whether the process a save names by its `mark` still runs, by the mark of
+/// the one that has its id now, `None` when that does not read, and whether
+/// there is one at all, `listed`: one the daemon has no right to ask counts
+/// as running.
+fn same_process(mark: &str, now: Option<&str>, listed: bool) -> bool {
+    now.map_or(listed, |m| m == mark)
 }
 
 /// How long the daemon waits for `daifuku console-window`.
@@ -4076,6 +4099,7 @@ fn sort_kept(file: KeptFile, boot_id: u64, sign_in: u32, alive: impl Fn(u64) -> 
             openings.push(Opening {
                 spawn: k.spawn.clone(),
                 started: started.clone(),
+                own: std::collections::BTreeSet::new(),
             });
         }
         let signed_out = k.window != 0 && was != SignIn::Same;
@@ -6466,6 +6490,17 @@ mod tests {
         }
     }
 
+    /// Now, as [`process::started`] says when a process started: 100 ns ticks
+    /// since 1601.
+    fn file_time_now() -> u64 {
+        const FROM_1601: u64 = 11_644_473_600;
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| {
+                (d.as_secs() + FROM_1601) * 10_000_000 + u64::from(d.subsec_nanos() / 100)
+            })
+    }
+
     #[test]
     fn nothing_the_daemon_keeps_on_disk_holds_a_clock_time() {
         use daifuku_core::state::HookEvent;
@@ -6986,8 +7021,8 @@ mod tests {
         opened: Noted<String>,
         /// The sessions whose terminal does not show in time.
         late: Noted<String>,
-        /// Whether a shell runs that can be a late terminal's.
-        shell: std::rc::Rc<std::cell::Cell<bool>>,
+        /// The shells Windows Terminal runs, with their marks.
+        shells: Noted<(u32, String)>,
         /// The terminals there are before one is started.
         before: Noted<u64>,
         /// Which process runs in which window.
@@ -7122,8 +7157,8 @@ mod tests {
             self.before.borrow().clone()
         }
 
-        fn shell_since(&self, _: std::ops::Range<u64>, _: &[u32], _: &[u64]) -> bool {
-            self.shell.get()
+        fn shells(&self) -> Vec<(u32, String)> {
+            self.shells.borrow().clone()
         }
     }
 
@@ -7150,7 +7185,7 @@ mod tests {
         refused: Noted<String>,
         opened: Noted<String>,
         late: Noted<String>,
-        shell: std::rc::Rc<std::cell::Cell<bool>>,
+        shells: Noted<(u32, String)>,
         before: Noted<u64>,
         holds: Noted<(u32, u64)>,
     }
@@ -7167,7 +7202,7 @@ mod tests {
             refused: std::rc::Rc::default(),
             opened: std::rc::Rc::default(),
             late: std::rc::Rc::default(),
-            shell: std::rc::Rc::default(),
+            shells: std::rc::Rc::default(),
             before: std::rc::Rc::default(),
             holds: std::rc::Rc::default(),
         };
@@ -7180,7 +7215,7 @@ mod tests {
             refused: std::rc::Rc::clone(&notes.refused),
             opened: std::rc::Rc::clone(&notes.opened),
             late: std::rc::Rc::clone(&notes.late),
-            shell: std::rc::Rc::clone(&notes.shell),
+            shells: std::rc::Rc::clone(&notes.shells),
             before: std::rc::Rc::clone(&notes.before),
             holds: std::rc::Rc::clone(&notes.holds),
             own: None,
@@ -7202,7 +7237,7 @@ mod tests {
             refused: std::rc::Rc::default(),
             opened: std::rc::Rc::default(),
             late: std::rc::Rc::default(),
-            shell: std::rc::Rc::default(),
+            shells: std::rc::Rc::default(),
             before: std::rc::Rc::default(),
             holds: std::rc::Rc::default(),
             own: Some(Vec::new()),
@@ -7328,7 +7363,6 @@ mod tests {
     fn a_window_that_is_late_shifts_no_cell_and_its_session_is_not_opened_twice() {
         let (mut d, notes, _folder) = waiting_crew(&[]);
         notes.late.borrow_mut().push("a".into());
-        notes.shell.set(true);
         let said = d.open(Some("crew"), true);
         assert!(text(&said).contains("cell 1 stays empty"), "{said:?}");
         assert!(notes.opened.borrow().is_empty(), "nothing after a late one");
@@ -7385,25 +7419,58 @@ mod tests {
     }
 
     #[test]
-    fn a_late_terminal_is_given_up_after_five_minutes_without_a_shell_of_its_own() {
-        let (mut d, notes, _folder) = waiting_crew(&[]);
-        notes.late.borrow_mut().push("a".into());
-        d.open(Some("crew"), true);
-        notes.late.borrow_mut().clear();
-        started_ago(&mut d, 299);
-        assert!(d.still_opening().is_some(), "it may still come");
-        started_ago(&mut d, 301);
-        notes.shell.set(true);
-        let said = d.still_opening().unwrap();
-        assert!(said.contains("close the one without an agent"), "{said}");
-        notes.shell.set(false);
-        assert!(d.still_opening().is_none());
+    fn a_late_terminal_holds_its_session_back_while_its_own_shell_can_run() {
+        let shell = |pid: u32| (pid, format!("shell {pid}"));
+        // One that was there, and one of a tab in a window that was.
+        let there = [shell(1)];
+        let late = |came: &[u32]| {
+            let (mut d, notes, folder) = waiting_crew(&[]);
+            notes.shells.borrow_mut().extend(there.clone());
+            notes.late.borrow_mut().push("a".into());
+            d.open(Some("crew"), true);
+            notes.late.borrow_mut().clear();
+            started_ago(&mut d, 20);
+            let came = came.iter().map(|&pid| shell(pid));
+            notes.shells.borrow_mut().extend(came);
+            d.note_shells(false);
+            (d, notes, folder)
+        };
+        // None came: an agent's usual time to start is waited for.
+        let (mut d, notes, _folder) = late(&[]);
+        started_ago(&mut d, 58);
+        assert!(d.still_opening().is_some());
+        started_ago(&mut d, 60);
         assert!(matches!(d.open(Some("crew"), true), Response::Ok { .. }));
         assert_eq!(*notes.opened.borrow(), ["a", "b", "c"]);
+
+        // One came: for as long as it runs.
+        let (mut d, notes, _folder) = late(&[2]);
+        started_ago(&mut d, 100_000);
+        let said = d.still_opening().unwrap();
+        assert!(said.contains("close that terminal"), "{said}");
+        notes.shells.borrow_mut().truncate(1);
+        assert!(d.still_opening().is_none());
+
+        // One that comes long after is someone else's.
+        let (mut d, notes, _folder) = late(&[]);
+        started_ago(&mut d, 301);
+        notes.shells.borrow_mut().push(shell(3));
+        d.note_shells(false);
+        assert!(d.still_opening().is_none());
+
+        // So is one in a window that was there before, and one an agent
+        // reported from.
+        let (mut d, notes, _folder) = late(&[2]);
+        let mine = crate::test_support::OwnWindow::new();
+        d.openings[0].started.before = vec![mine.0];
+        started_ago(&mut d, 60);
+        assert!(d.still_opening().is_some());
+        notes.holds.borrow_mut().push((2, mine.0));
+        assert!(d.still_opening().is_none());
     }
 
     #[test]
-    fn a_late_terminal_s_own_shell_started_with_it() {
+    fn the_shells_of_windows_terminal_are_told_from_everything_else() {
         let proc = |pid, parent, name: &str| {
             let name = name.to_owned();
             (pid, process::Proc { pid, parent, name })
@@ -7415,12 +7482,15 @@ mod tests {
             proc(12, 10, "pwsh.exe"),
             proc(20, 1, "pwsh.exe"),
         ]);
-        let at = |pid: u32| Some(u64::from(pid));
-        assert_eq!(shells_of(&all, at, &(11..13), &[]), [12]);
-        assert!(shells_of(&all, at, &(13..30), &[]).is_empty(), "older");
-        assert!(shells_of(&all, at, &(2..12), &[]).is_empty(), "later");
-        assert!(shells_of(&all, at, &(11..13), &[12]).is_empty(), "known");
-        assert!(shells_of(&all, |_| None, &(0..99), &[]).is_empty());
+        assert_eq!(shells_in(&all), [12]);
+    }
+
+    #[test]
+    fn a_process_that_does_not_open_is_not_taken_for_ended() {
+        assert!(same_process("m", Some("m"), true));
+        assert!(!same_process("m", Some("n"), true), "another one");
+        assert!(same_process("m", None, true), "it does not say");
+        assert!(!same_process("m", None, false), "there is none");
     }
 
     #[test]
@@ -7447,12 +7517,15 @@ mod tests {
         let (mut d, notes, _folder) = waiting_crew(&[]);
         notes.late.borrow_mut().push("a".into());
         notes.before.borrow_mut().push(5);
+        let shell = |pid: u32| (pid, format!("shell {pid}"));
+        notes.shells.borrow_mut().push(shell(1));
         d.open(Some("crew"), true);
         let file = d.peers_file.clone().unwrap();
         let restart = || {
             let (mut next, notes) =
                 with_snaps(r#"{"fleets":[{"name":"crew","count":3,"resume":true,"hotkey":null}]}"#);
             next.peers_file = Some(file.clone());
+            notes.shells.borrow_mut().extend([shell(1), shell(2)]);
             next.load_peers();
             (next, notes)
         };
@@ -7461,6 +7534,9 @@ mod tests {
         let (mut next, notes) = restart();
         assert_eq!(next.openings.len(), 1);
         assert_eq!(next.openings[0].started.before, [5]);
+        assert_eq!(next.openings[0].started.shells, ["shell 1"]);
+        let own: Vec<&String> = next.openings[0].own.iter().collect();
+        assert_eq!(own, ["shell 2"], "it may have come in between");
         let said = next.open(Some("crew"), true);
         assert!(
             text(&said).contains("session a is still opening"),
@@ -7494,14 +7570,13 @@ mod tests {
             "{said:?}"
         );
         // Once an agent's usual time to start passed, only what waits is
-        // held back.
+        // held back, while a shell runs that can be its own.
+        notes.shells.borrow_mut().push((2, "shell 2".into()));
+        d.note_shells(false);
         started_ago(&mut d, 60);
         assert!(matches!(d.spawn(&fresh, false), Response::Spawned { .. }));
         let said = d.open(Some("crew"), true);
-        assert!(
-            text(&said).contains("session a is still opening"),
-            "{said:?}"
-        );
+        assert!(text(&said).contains("session a may run"), "{said:?}");
         // Let go of, it holds nothing back.
         d.dormant.clear();
         assert!(d.still_opening().is_none());
