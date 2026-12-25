@@ -463,6 +463,22 @@ pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
         dir: facts.data.clone(),
         found: facts.data_locked,
     });
+    if setup_held(facts) {
+        // The task starts the daemon as it was set up to; nothing here says
+        // that it should change.
+        if !options.no_start {
+            steps.push(Step::StartTask {
+                name: task_name(&facts.sid),
+            });
+        }
+        if facts.legacy_task_ours {
+            steps.push(Step::RemoveLegacyTask {
+                sid: facts.sid.clone(),
+            });
+        }
+        steps.extend(hook_steps(facts, options));
+        return steps;
+    }
     // A config that does not read asks for nothing.
     let asked = facts.config.as_ref().is_some_and(|c| c.elevated);
     steps.push(Step::Config {
@@ -510,6 +526,39 @@ pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
             sid: facts.sid.clone(),
         });
     }
+    steps.extend(hook_steps(facts, options));
+    steps
+}
+
+/// Whether an update leaves the logon task and the config with its access
+/// list as they are: the config does not read, so it cannot say whether it
+/// still asks for an elevated daemon, and the task and the lock say that it
+/// did. Never for a config the user could write, which is not trusted with
+/// administrator rights.
+fn setup_held(facts: &Facts) -> bool {
+    facts.config.is_none()
+        && facts.config_exists
+        && facts.data_locked == Some(true)
+        && !facts.config_open
+        && facts.task
+}
+
+/// What to say when [`setup_held`]: the mistake, and what shows it.
+fn setup_held_note(facts: &Facts) -> Option<String> {
+    let why = facts
+        .accounts_unread
+        .as_deref()
+        .unwrap_or("it does not read");
+    setup_held(facts).then(|| {
+        format!(
+            "The config has a mistake, so the logon task and the config stay as they are and the daemon runs on its defaults: {why}. `daifuku config validate` shows it"
+        )
+    })
+}
+
+/// The steps that add the hooks to the agents' settings files.
+fn hook_steps(facts: &Facts, options: &Options) -> Vec<Step> {
+    let mut steps = Vec::new();
     if !options.no_hooks {
         let exe = facts.to.join("daifuku.exe").to_string_lossy().into_owned();
         for h in &facts.hooks {
@@ -863,6 +912,7 @@ fn install_notes(facts: &Facts, options: &Options) -> Vec<String> {
     if let Some(note) = elevation_held_back(facts) {
         notes.push(note.into());
     }
+    notes.extend(setup_held_note(facts));
     notes
 }
 
@@ -958,7 +1008,10 @@ pub fn install(options: &Options) -> anyhow::Result<()> {
             "\nWindows Terminal is not installed; fleets need it (winget install Microsoft.WindowsTerminal)."
         );
     }
-    if let Some(note) = elevation_held_back(&facts) {
+    if let Some(note) = elevation_held_back(&facts)
+        .map(str::to_owned)
+        .or_else(|| setup_held_note(&facts))
+    {
         println!("\nNote: {note}.");
         return Ok(());
     }
@@ -2674,6 +2727,48 @@ mod tests {
         f.config_open = true;
         assert_eq!(elevation_held_back(&f), None);
         assert_eq!(config_writer(&f).as_deref(), Some(SID));
+    }
+
+    #[test]
+    fn an_update_over_a_config_with_a_mistake_keeps_the_elevated_setup() {
+        let mut f = installed();
+        f.config = None;
+        f.accounts_unread = Some("line 3: trailing comma".into());
+        f.task = true;
+        let steps = install_plan(&f, &ALL);
+        let has = |steps: &[Step], action| names(steps).contains(&action);
+        assert!(has(&steps, "start_task"), "{:?}", names(&steps));
+        for gone in ["remove_task", "register_task", "start_daemon"] {
+            assert!(!has(&steps, gone), "{gone}");
+        }
+        assert!(!steps.iter().any(|s| matches!(s, Step::Config { .. })));
+        let note = setup_held_note(&f).unwrap();
+        assert!(note.contains("line 3: trailing comma"), "{note}");
+        assert!(note.contains("daifuku config validate"), "{note}");
+        let stopped = Options {
+            no_start: true,
+            ..ALL
+        };
+        assert!(!has(&install_plan(&f, &stopped), "start_task"));
+
+        // The same mistake in one the user could write is trusted with
+        // nothing, one with no task had no elevated daemon, and one that
+        // reads says itself what it asks for: the plan is the usual one.
+        let usual = |f: &Facts| {
+            assert_eq!(setup_held_note(f), None);
+            let steps = install_plan(f, &ALL);
+            assert_eq!(config_writer(f).as_deref(), Some(SID));
+            assert_eq!(has(&steps, "remove_task"), f.task);
+            assert!(has(&steps, "start_daemon"));
+        };
+        f.config_open = true;
+        usual(&f);
+        f.config_open = false;
+        f.task = false;
+        usual(&f);
+        f.task = true;
+        f.config = Some(Config::default());
+        usual(&f);
     }
 
     #[test]

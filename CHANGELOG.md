@@ -29,6 +29,9 @@
   not that you need an administrator terminal.
 - `daifuku open` that starts fewer terminals than asked, and `daifuku close`
   that leaves one open, fail and say how many, with `--json` too.
+- Updating with a mistake in the config of an elevated daemon keeps its logon
+  task and the config's access list, and says where the mistake is. It took
+  the task away and let your ordinary programs write the config.
 
 ## 0.4.6, 2026-12-24
 
