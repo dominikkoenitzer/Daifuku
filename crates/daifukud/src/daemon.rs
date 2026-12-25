@@ -5904,10 +5904,15 @@ mod tests {
     }
 
     /// A process that runs until it is ended and starts nothing.
+    /// A process that runs for a minute, without a console: the host of one is
+    /// its child and can outlive it for a moment.
     fn sleeper() -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
         std::process::Command::new("ping.exe")
             .args(["-n", "60", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
             .spawn()
             .unwrap()
     }
@@ -6062,11 +6067,15 @@ mod tests {
             "still held"
         );
         assert!(process::end(ping.0, ping.1).unwrap());
+        // The host of their console can take a moment longer than the ping.
         let start = std::time::Instant::now();
-        while process::runs(ping.0, ping.1) && start.elapsed() < CLOSE_WAIT {
+        let mut closed = close_left_after(&mut d, LEFT_GRACE);
+        while closed.is_empty() && start.elapsed() < CLOSE_WAIT {
             std::thread::sleep(std::time::Duration::from_millis(25));
+            closed = close_left_after(&mut d, LEFT_GRACE);
         }
-        assert_eq!(close_left_after(&mut d, LEFT_GRACE), [7]);
+        assert_eq!(closed, [7]);
+        assert!(!process::runs(ping.0, ping.1));
     }
 
     #[test]
