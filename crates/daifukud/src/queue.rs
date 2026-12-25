@@ -34,6 +34,11 @@ pub struct Claim {
     /// version that kept the clock time.
     #[serde(default)]
     pub since: Stamp,
+    /// The fleet it was handed out for, so the claim follows that fleet's
+    /// backlog when the config names another file; none from a version that
+    /// did not keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<String>,
 }
 
 /// A backlog as read.
@@ -94,9 +99,12 @@ pub struct Queue {
     /// The last save failed, so the next look tries it again.
     unsaved: std::cell::Cell<bool>,
     /// Claims, as backlog key and task id, whose task the last read of its
-    /// backlog did not list. One such read may be a file caught halfway
-    /// through a rewrite; a claim goes only when the next read agrees.
-    missing: Vec<(Vec<String>, String)>,
+    /// backlog did not list, and the look that was. One such read may be a
+    /// file caught halfway through a rewrite; a claim goes only when a read
+    /// of a later look agrees.
+    missing: Vec<(Vec<String>, String, u64)>,
+    /// Which look this is: see [`Queue::next_look`].
+    look: u64,
 }
 
 impl Queue {
@@ -109,7 +117,8 @@ impl Queue {
     }
 
     /// Lets go of the tasks from `path` its backlog now lists as finished, or
-    /// has not listed on two reads in a row. True when any went. A backlog
+    /// has not listed on two reads in a row, a look or more apart. True when
+    /// any went. A backlog
     /// that lists no task at all lets go of none: it may be one read halfway
     /// through a rewrite, and so may one that lists only the first tasks.
     pub fn settle(&mut self, path: &Path, backlog: &Backlog) -> bool {
@@ -127,10 +136,13 @@ impl Queue {
             match backlog.tasks.iter().find(|t| t.id == c.id) {
                 Some(task) => !task.is_finished(),
                 None => {
-                    let entry = (key.clone(), c.id.clone());
-                    let again = missing_before.contains(&entry);
+                    let first = missing_before
+                        .iter()
+                        .find(|(k, id, _)| *k == key && *id == c.id)
+                        .map_or(self.look, |&(_, _, look)| look);
+                    let again = first < self.look;
                     if !again {
-                        missing_now.push(entry);
+                        missing_now.push((key.clone(), c.id.clone(), first));
                     }
                     !again
                 }
@@ -138,10 +150,94 @@ impl Queue {
         });
         self.missing = missing_before
             .into_iter()
-            .filter(|(k, _)| *k != key)
+            .filter(|(k, ..)| *k != key)
             .chain(missing_now)
             .collect();
         self.claims.len() != before
+    }
+
+    /// A sweep passed: a read from now on counts as another one than those
+    /// before. Two listings in a row are no two reads.
+    pub const fn next_look(&mut self) {
+        self.look += 1;
+    }
+
+    /// The backlogs whose last read lacked a task that is handed out.
+    pub fn in_doubt(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for c in &self.claims {
+            let key = folder_key(&c.backlog);
+            let lacks = |(k, id, _): &(Vec<String>, String, u64)| *k == key && *id == c.id;
+            if self.missing.iter().any(lacks) && !paths.contains(&c.backlog) {
+                paths.push(c.backlog.clone());
+            }
+        }
+        paths
+    }
+
+    /// Takes the claims of `fleets`, each with the backlog its config names
+    /// now, along when that is another file than the one they were handed out
+    /// from and no fleet names the old one any more. `read` reads a backlog,
+    /// `None` for one that is gone. A claim moves when the old file is gone or
+    /// has the task under the same title as the new one; the same id in
+    /// another project's file is another task. Else it stays with the old
+    /// file, which is settled here as it is no longer read elsewhere. True
+    /// when any claim changed.
+    pub fn follow(
+        &mut self,
+        fleets: &[(String, PathBuf)],
+        read: impl Fn(&Path) -> Option<Result<Backlog, String>>,
+    ) -> bool {
+        let named: Vec<Vec<String>> = fleets.iter().map(|(_, p)| folder_key(p)).collect();
+        let mut olds: Vec<PathBuf> = Vec::new();
+        for c in &self.claims {
+            let left = c.fleet.is_some() && !named.contains(&folder_key(&c.backlog));
+            if left && !olds.contains(&c.backlog) {
+                olds.push(c.backlog.clone());
+            }
+        }
+        let mut changed = false;
+        for old in olds {
+            let there = read(&old);
+            let titled = |b: &Option<Result<Backlog, String>>, id: &str| {
+                let tasks = &b.as_ref()?.as_ref().ok()?.tasks;
+                let task = tasks.iter().find(|t| t.id == id)?;
+                Some(task.title.clone())
+            };
+            let claims = std::mem::take(&mut self.claims);
+            let taken = |all: &[Claim], path: &Path, id: &str| {
+                let key = folder_key(path);
+                all.iter()
+                    .any(|c| c.id == id && folder_key(&c.backlog) == key)
+            };
+            let all = claims.clone();
+            self.claims = claims
+                .into_iter()
+                .map(|mut c| {
+                    let to = fleets.iter().find(|(name, _)| {
+                        c.fleet
+                            .as_ref()
+                            .is_some_and(|f| f.eq_ignore_ascii_case(name))
+                    });
+                    let Some((_, to)) = to.filter(|_| c.backlog == old) else {
+                        return c;
+                    };
+                    let same = || {
+                        let before = titled(&there, &c.id);
+                        before.is_some() && before == titled(&read(to), &c.id)
+                    };
+                    if (there.is_none() || same()) && !taken(&all, to, &c.id) {
+                        c.backlog.clone_from(to);
+                        changed = true;
+                    }
+                    c
+                })
+                .collect();
+            if let Some(Ok(backlog)) = &there {
+                changed |= self.settle(&old, backlog);
+            }
+        }
+        changed
     }
 
     /// The task the session `session` wherever it runs still works on, or
@@ -334,6 +430,7 @@ mod tests {
             window,
             session: session.to_owned(),
             since: Stamp::default(),
+            fleet: None,
         }
     }
 
@@ -378,6 +475,7 @@ mod tests {
         assert!(q.settle(Path::new(FILE), &backlog(now)));
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(left, ["A1", "A3"]);
+        q.next_look();
         assert!(q.settle(Path::new(FILE), &backlog(now)));
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(left, ["A1"]);
@@ -399,6 +497,7 @@ mod tests {
         // Once the file lists tasks again, a dropped one is let go on the
         // second read that agrees.
         assert!(!q.settle(Path::new(FILE), &backlog(&TEXT.replace("A2", "B2"))));
+        q.next_look();
         assert!(q.settle(Path::new(FILE), &backlog(&TEXT.replace("A2", "B2"))));
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(left, ["A1"]);
@@ -419,10 +518,68 @@ mod tests {
         assert!(!q.settle(Path::new(FILE), &backlog(TEXT)));
         assert!(!q.settle(Path::new(FILE), &backlog(cut)));
         assert_eq!(q.claims.len(), 2);
-        // Missing on the next read too: now it really went.
+        // A read right after may catch the same rewrite.
+        assert!(!q.settle(Path::new(FILE), &backlog(cut)));
+        assert_eq!(q.in_doubt(), [PathBuf::from(FILE)]);
+        q.next_look();
+        // Missing on the next look too: now it really went.
         assert!(q.settle(Path::new(FILE), &backlog(cut)));
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(left, ["A1"]);
+    }
+
+    #[test]
+    fn a_claim_follows_its_fleet_s_backlog_and_never_another_task_of_its_id() {
+        const NEW: &str = r"D:\new\BACKLOG.md";
+        let mine = |id: &str| Claim {
+            fleet: Some("crew".into()),
+            ..claim(id, 7, "s1")
+        };
+        let fleets = [("Crew".to_owned(), PathBuf::from(NEW))];
+        // What each file holds, and `None` for the old one once it is gone.
+        let follow = |old: Option<&str>, new: &str, c: Claim| {
+            let mut q = Queue::default();
+            q.claim(c);
+            q.follow(&fleets, |p| {
+                if p == Path::new(NEW) {
+                    Some(Ok(backlog(new)))
+                } else {
+                    old.map(|text| Ok(backlog(text)))
+                }
+            });
+            q.claims
+                .iter()
+                .map(|c| c.backlog.clone())
+                .collect::<Vec<_>>()
+        };
+        let (here, there) = ([PathBuf::from(FILE)], [PathBuf::from(NEW)]);
+        assert_eq!(follow(None, TEXT, mine("A1")), there, "moved away");
+        assert_eq!(follow(Some(TEXT), TEXT, mine("A1")), there, "copied");
+        let other = TEXT.replace("First", "Something else");
+        assert_eq!(follow(Some(TEXT), &other, mine("A1")), here, "another task");
+        assert_eq!(follow(Some(TEXT), "", mine("A1")), here);
+        // It waits for its own file to say that it is finished.
+        let done = TEXT.replace("status: open", "status: done");
+        assert!(follow(Some(&done), &other, mine("A1")).is_empty());
+        // One that does not say whose it is stays, and so does one whose
+        // file a fleet still names.
+        assert_eq!(follow(None, TEXT, claim("A1", 7, "s1")), here);
+        let mut q = Queue::default();
+        q.claim(mine("A1"));
+        let named = [
+            ("crew".to_owned(), PathBuf::from(NEW)),
+            ("docs".to_owned(), PathBuf::from(FILE)),
+        ];
+        assert!(!q.follow(&named, |_| None));
+        // Already out from the new file: it is not out twice there.
+        let mut q = Queue::default();
+        q.claim(mine("A1"));
+        q.claim(Claim {
+            backlog: PathBuf::from(NEW),
+            ..claim("A1", 8, "s2")
+        });
+        q.follow(&fleets, |_| None);
+        assert_eq!(q.claims_in(Path::new(NEW)).count(), 1);
     }
 
     #[test]

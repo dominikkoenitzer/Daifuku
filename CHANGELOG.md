@@ -55,6 +55,10 @@
 - `daifuku install`, as `daifuku doctor` tells you to run it, writes the
   daemon again when it is missing or older than the installed program. It said
   it had installed and changed nothing.
+- A backlog that moved to another file keeps the tasks handed out from it: one
+  that ran went out a second time, and its agent got no other. An agent that
+  takes its finished task out of the file is told as idle, not left without a
+  word.
 
 ## 0.4.6, 2026-12-24
 

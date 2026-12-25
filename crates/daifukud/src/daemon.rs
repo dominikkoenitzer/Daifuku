@@ -963,6 +963,7 @@ impl Daemon {
         }
         let fleet = self.config.fleet(&self.fleet_of(w)?)?.clone();
         let path = fleet.backlog.clone()?;
+        self.follow_backlogs();
         let backlog = match queue::read(&path, self.elevated) {
             Ok(b) => b,
             Err(error) => {
@@ -1000,6 +1001,7 @@ impl Daemon {
             window: w,
             session: event.session_id.clone(),
             since: now_stamp(),
+            fleet: Some(fleet.name.clone()),
         });
         if !claimed {
             tracing::warn!("handed out no task: too many are out");
@@ -1034,6 +1036,7 @@ impl Daemon {
 
     /// Every fleet's backlog, for `daifuku task`.
     fn queues(&mut self) -> Vec<FleetQueue> {
+        self.follow_backlogs();
         let fleets: Vec<Fleet> = self
             .config
             .fleets
@@ -1095,6 +1098,44 @@ impl Daemon {
             self.queue.save(&self.saved_access);
         }
         queues
+    }
+
+    /// Lets the claims follow their fleets' backlogs: see [`Queue::follow`].
+    ///
+    /// [`Queue::follow`]: queue::Queue::follow
+    fn follow_backlogs(&mut self) {
+        let fleets: Vec<(String, PathBuf)> = self
+            .config
+            .fleets
+            .iter()
+            .filter_map(|f| Some((f.name.clone(), f.backlog.clone()?)))
+            .collect();
+        let elevated = self.elevated;
+        let changed = self.queue.follow(&fleets, |path| {
+            let gone =
+                std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            (!gone).then(|| queue::read(path, elevated))
+        });
+        if changed {
+            self.queue.save(&self.saved_access);
+            self.idle_stale = true;
+        }
+    }
+
+    /// Reads again each backlog that lacked a task handed out, a sweep after
+    /// that read: a task its agent took out of the file is let go of then, and
+    /// the agent, which got nothing at its stop, told as idle.
+    fn settle_backlogs(&mut self) {
+        self.queue.next_look();
+        let mut changed = false;
+        for path in self.queue.in_doubt() {
+            if let Ok(backlog) = queue::read(&path, self.elevated) {
+                changed |= self.queue.settle(&path, &backlog);
+            }
+        }
+        if changed {
+            self.queue.save(&self.saved_access);
+        }
     }
 
     fn release_task(&mut self, id: &str) -> Response {
@@ -2406,6 +2447,7 @@ impl Daemon {
         if dead {
             self.refresh_borders();
         }
+        self.settle_backlogs();
         self.watch_idle();
         self.watch_saver();
         self.save_again();
@@ -5095,6 +5137,50 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_that_takes_its_finished_task_out_of_the_file_is_told_idle() {
+        let mut c = Crew::new();
+        c.outer("PreToolUse", "");
+        assert!(c.outer("Stop", ""), "handed the first one");
+        let file = c.d.config.fleets[0].backlog.clone().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let rest: String = text.lines().skip(1).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&file, rest).unwrap();
+        assert!(!c.outer("Stop", ""), "one read may be half a file");
+        c.d.watch_idle();
+        assert!(c.d.events.is_empty());
+        c.d.settle_backlogs();
+        c.d.watch_idle();
+        let (_, _, event) = c.d.events.back().expect("told");
+        assert!(
+            matches!(event, FleetEvent::Idle { task, .. } if task == "A2"),
+            "{event:?}"
+        );
+        assert!(c.outer("Stop", ""), "and its next stop gets the next one");
+    }
+
+    #[test]
+    fn a_moved_backlog_hands_no_running_task_out_twice() {
+        let mut c = Crew::new();
+        assert!(c.outer("Stop", ""));
+        let old = c.d.config.fleets[0].backlog.clone().unwrap();
+        let new = old.with_file_name("TASKS.md");
+        std::fs::rename(&old, &new).unwrap();
+        c.d.config.fleets[0].backlog = Some(new.clone());
+        assert_eq!(c.d.queues()[0].next.as_deref(), Some("A2"));
+        assert_eq!(c.d.queue.claims_in(&new).count(), 1);
+        // Marked done there, its agent gets the next one.
+        let text = std::fs::read_to_string(&new).unwrap();
+        let done = text.replacen("status: open", "status: done", 1);
+        std::fs::write(&new, done).unwrap();
+        assert!(c.outer("Stop", ""));
+        // On the built-in config no fleet names a file, and nothing moves.
+        c.d.config = Config::default();
+        std::fs::remove_file(&new).unwrap();
+        c.d.follow_backlogs();
+        assert_eq!(c.d.queue.claims_in(&new).count(), 1);
+    }
+
+    #[test]
     fn a_late_prompt_of_the_session_before_a_clear_takes_nothing() {
         let mut c = Crew::new();
         let pid = c.outer.id();
@@ -6682,6 +6768,7 @@ mod tests {
             window: 7,
             session: "s".into(),
             since: now_stamp(),
+            fleet: None,
         });
         d.queue.save(&d.saved_access);
         let access = setup::canonical_sddl(&setup::private_file_sddl(Some(&sid), false)).unwrap();
@@ -7537,6 +7624,7 @@ mod tests {
             window: 7,
             session: "s".into(),
             since: now_stamp(),
+            fleet: None,
         });
         d.queue.save(&d.saved_access);
 
@@ -7616,6 +7704,7 @@ mod tests {
             window: 7,
             session: "s".into(),
             since: now_stamp(),
+            fleet: None,
         });
         d.queue.save(&d.saved_access);
         // A daemon that starts again reads every file back.
@@ -7715,6 +7804,7 @@ mod tests {
             window,
             session: session.to_owned(),
             since: Stamp::default(),
+            fleet: None,
         };
         d.queue.claim(claim("A1", 7, "s1"));
         d.queue.claim(claim("A2", 8, "s2"));
@@ -7891,6 +7981,7 @@ mod tests {
             window: 1,
             session: "s1".into(),
             since: Stamp::default(),
+            fleet: None,
         });
         // Both fleets read the backlog in one listing; A2 is missing from both
         // reads, which is one moment, not two reads in a row.
@@ -7903,8 +7994,14 @@ mod tests {
         let _ = d.queues();
         assert_eq!(
             d.queue.claims_in(&backlog).count(),
+            1,
+            "two listings in a row are one moment as well"
+        );
+        d.settle_backlogs();
+        assert_eq!(
+            d.queue.claims_in(&backlog).count(),
             0,
-            "let go after the second"
+            "let go by the next sweep"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7937,6 +8034,7 @@ mod tests {
             window: 9,
             session: "s9".into(),
             since: Stamp::default(),
+            fleet: None,
         });
         let stop = |session: &str| HookEvent {
             session_id: session.into(),
@@ -7970,6 +8068,7 @@ mod tests {
             window,
             session: format!("s{window}"),
             since: Stamp::default(),
+            fleet: None,
         };
         d.queue.claim(claim(r"C:\work\BACKLOG.md", "A1", 1));
         d.queue.claim(claim(r"C:\docs\BACKLOG.md", "A1", 2));
