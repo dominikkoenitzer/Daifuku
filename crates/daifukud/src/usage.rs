@@ -416,6 +416,16 @@ mod tests {
             43,
             "an old high number does not come back"
         );
+        // Neither does a first number that is lower, from a terminal or from
+        // none: who sent it may have been idle for long.
+        for w in [Some(10), None, None] {
+            b.note(&report(folder, Some(5), None), w, stamp(NOW));
+            assert_eq!(
+                b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used,
+                43,
+                "{w:?}"
+            );
+        }
         // The next window starts low again.
         let mut next = report(folder, Some(3), None);
         next.usage.five_hour.as_mut().unwrap().resets_at += FIVE_HOURS;
