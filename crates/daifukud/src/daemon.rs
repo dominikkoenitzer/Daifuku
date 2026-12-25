@@ -127,6 +127,17 @@ impl AgentProcess {
     }
 }
 
+/// A terminal of ours whose window just went, and not because we closed it.
+struct Went {
+    /// Its Windows Terminal process.
+    host: u32,
+    /// What `daifuku restore` opens should it have gone with that process,
+    /// `None` for one with no session to keep, which counts all the same.
+    spawn: Option<Spawn>,
+    /// Whether a sweep looked already.
+    looked: bool,
+}
+
 /// A session whose terminal was started and did not show in time. It may
 /// still come up with the session in it, so the session is not started again
 /// before that is settled.
@@ -229,14 +240,13 @@ struct Daemon {
     /// that are still open, and what `daifuku restore` opens for each once it
     /// went, as after an answer to Windows Terminal's question.
     asked: std::collections::BTreeMap<u64, Spawn>,
-    /// The Windows Terminal process of each peer's window, and a watch on
-    /// each such process.
-    host_of: HashMap<u64, u32>,
+    /// The Windows Terminal process of each terminal of ours, a peer's or a
+    /// fleet's own, and a watch on each such process.
+    host_of: std::collections::BTreeMap<u64, u32>,
     hosts: HashMap<u32, process::Watch>,
-    /// The peers whose window just went, until it is known whether it was
-    /// closed or went with its Windows Terminal: that process, what `restore`
-    /// opens, and whether a sweep looked already.
-    went: Vec<(u32, Spawn, bool)>,
+    /// The terminals of ours whose window just went, until it is known whether
+    /// it was closed or went with its Windows Terminal.
+    went: Vec<Went>,
     /// The sessions of those two whose terminal has yet to show.
     openings: Vec<Opening>,
     /// Where the peers are kept across a restart of Windows, `None` when
@@ -466,7 +476,7 @@ impl Daemon {
             dormant_boot_id: 0,
             closed: Vec::new(),
             asked: std::collections::BTreeMap::new(),
-            host_of: HashMap::new(),
+            host_of: std::collections::BTreeMap::new(),
             hosts: HashMap::new(),
             went: Vec::new(),
             openings: Vec::new(),
@@ -1402,6 +1412,7 @@ impl Daemon {
     /// when its key opened it, `by_key`, does a terminal come to the front:
     /// a script that opens a fleet leaves the front as it was.
     fn open(&mut self, name: Option<&str>, by_key: bool) -> Response {
+        self.look_now();
         let fleet = match name {
             Some(n) => self.config.fleet(n).cloned(),
             None => self.config.fleets.first().cloned(),
@@ -1729,6 +1740,8 @@ impl Daemon {
         if !closed {
             return close_outcome(&name, false, &[]);
         }
+        // Closed on purpose, however its Windows Terminal ends.
+        self.host_of.remove(&w);
         if self.window_destroyed(w) {
             self.refresh_borders();
         }
@@ -2782,7 +2795,7 @@ impl Daemon {
         }
         let before = self.peers.len();
         let open = |w: u64| window::exists(w) && window::class(w) == WINDOW_CLASS;
-        let gone: Vec<u64> = self.peers.iter().map(|p| p.window).collect();
+        let gone: Vec<u64> = self.host_of.keys().copied().collect();
         for w in gone.into_iter().filter(|&w| !open(w)) {
             self.note_went(w);
         }
@@ -3116,15 +3129,21 @@ impl Daemon {
     /// starts, as its window would be taken for the next one's.
     fn resume_cells(&mut self, fleet: &daifuku_core::config::Fleet) -> Resumed {
         self.drop_unresumed();
+        let of_fleet = |s: &Spawn| {
+            let name = s.fleet.as_deref();
+            name.is_some_and(|f| f.eq_ignore_ascii_case(&fleet.name))
+        };
+        if self.undecided().iter().any(|s| of_fleet(s)) {
+            return Resumed {
+                notes: vec![JUST_WENT.to_owned()],
+                kept: every_cell(fleet),
+            };
+        }
         let mut waiting: Vec<(u32, Spawn)> = self
             .dormant
             .iter()
             .chain(&self.closed)
-            .filter(|s| {
-                s.fleet
-                    .as_deref()
-                    .is_some_and(|f| f.eq_ignore_ascii_case(&fleet.name))
-            })
+            .filter(|s| of_fleet(s))
             .filter_map(|s| Some((s.cell?.number()?, s.clone())))
             .collect();
         if waiting.is_empty() {
@@ -3370,16 +3389,21 @@ impl Daemon {
                     opening: opening(spawn),
                 }))
                 // Not known yet whether it was closed by hand: kept until then.
-                .chain(self.went.iter().map(|(_, spawn, _)| Kept {
-                    spawn: spawn.clone(),
-                    window: 0,
-                    boot_id,
-                    closed_with_fleet: true,
-                    in_cell: None,
-                    sign_in: None,
-                    asked: false,
-                    opening: None,
-                }))
+                .chain(
+                    self.went
+                        .iter()
+                        .filter_map(|g| g.spawn.as_ref())
+                        .map(|spawn| Kept {
+                            spawn: spawn.clone(),
+                            window: 0,
+                            boot_id,
+                            closed_with_fleet: true,
+                            in_cell: None,
+                            sign_in: None,
+                            asked: false,
+                            opening: None,
+                        }),
+                )
                 .chain(self.closed.iter().map(|spawn| Kept {
                     spawn: spawn.clone(),
                     window: 0,
@@ -3546,14 +3570,22 @@ impl Daemon {
             window,
             error,
         };
+        self.look_now();
+        let undecided: Vec<RestoredPeer> = self
+            .undecided()
+            .into_iter()
+            .map(|s| listed(s, None, Some(JUST_WENT.to_owned())))
+            .collect();
         if dry_run || forget {
             let peers = self
                 .dormant
                 .iter()
                 .chain(&self.closed)
                 .map(|s| listed(s, None, None))
+                .chain(undecided)
                 .collect();
             if forget && !dry_run {
+                self.went.clear();
                 self.dormant.clear();
                 self.closed.clear();
                 self.openings.clear();
@@ -3597,7 +3629,7 @@ impl Daemon {
         self.snap_sharing(&before, &[]);
         self.save_peers();
         Response::Restored {
-            peers: peers.into_iter().flatten().collect(),
+            peers: peers.into_iter().flatten().chain(undecided).collect(),
         }
     }
 
@@ -3637,15 +3669,21 @@ impl Daemon {
         }
     }
 
-    /// Watches the Windows Terminal process of every peer's window, so that
+    /// Watches the Windows Terminal process of every terminal of ours, so that
     /// its end is known once the windows went.
     fn note_hosts(&mut self) {
-        let peers = &self.peers;
+        let ours: std::collections::BTreeSet<u64> = self
+            .fleets
+            .iter()
+            .flat_map(OpenFleet::windows)
+            .chain(self.peers.iter().map(|p| p.window))
+            .collect();
+        // One that went is for the sweep to note.
         self.host_of
-            .retain(|w, _| peers.iter().any(|p| p.window == *w));
-        for p in &self.peers {
-            let host = window::pid(p.window);
-            let moved = host != 0 && self.host_of.insert(p.window, host) != Some(host);
+            .retain(|w, _| ours.contains(w) || !window::exists(*w));
+        for w in ours {
+            let host = window::pid(w);
+            let moved = host != 0 && self.host_of.insert(w, host) != Some(host);
             if moved
                 && let std::collections::hash_map::Entry::Vacant(e) = self.hosts.entry(host)
                 && let Some(watch) = process::Watch::open(host)
@@ -3655,23 +3693,26 @@ impl Daemon {
         }
         let (host_of, went) = (&self.host_of, &self.went);
         self.hosts
-            .retain(|h, _| host_of.values().any(|x| x == h) || went.iter().any(|(x, ..)| x == h));
+            .retain(|h, _| host_of.values().any(|x| x == h) || went.iter().any(|g| g.host == *h));
     }
 
-    /// Notes the peer in window `w`, which is going, to see whether it went
-    /// with its Windows Terminal. One asked to close is kept already, and one
-    /// whose agent ended before has nothing left to open again.
+    /// Notes the terminal in window `w`, which is going, to see whether it
+    /// went with its Windows Terminal. One asked to close is kept already, and
+    /// one whose agent ended before has nothing left to open again.
     fn note_went(&mut self, w: u64) {
-        let Some(peer) = self.peers.iter().find(|p| p.window == w) else {
+        let Some(host) = self.host_of.remove(&w) else {
             return;
         };
-        if let Some(host) = self.host_of.remove(&w)
-            && !self.asked.contains_key(&w)
-            && !self.left.contains_key(&w)
-            && self.restorable(&peer.spawn)
-        {
-            self.went.push((host, peer.spawn.clone(), false));
+        if self.asked.contains_key(&w) || self.left.contains_key(&w) {
+            return;
         }
+        let peer = self.peers.iter().find(|p| p.window == w);
+        let spawn = peer.map(|p| p.spawn.clone()).filter(|s| self.restorable(s));
+        self.went.push(Went {
+            host,
+            spawn,
+            looked: false,
+        });
     }
 
     /// Keeps the peers whose Windows Terminal ended under them, by a fault or
@@ -3679,23 +3720,65 @@ impl Daemon {
     /// hand: see [`died`]. The process outlives its last window for a moment,
     /// so each is looked at twice.
     fn settle_went(&mut self) {
+        self.look_at_went(true);
+    }
+
+    /// Decides what is sure by now, for a command that comes before the next
+    /// sweep and even before the events of the windows that went.
+    fn look_now(&mut self) {
+        let gone = |w: &u64| !window::exists(*w);
+        let gone: Vec<u64> = self.host_of.keys().copied().filter(gone).collect();
+        let mut agents = false;
+        for w in gone {
+            agents |= self.window_destroyed(w);
+        }
+        if agents {
+            self.refresh_borders();
+        }
+        self.look_at_went(false);
+    }
+
+    /// [`Daemon::settle_went`]; without `sweep` it counts as no look.
+    fn look_at_went(&mut self, sweep: bool) {
         let went = std::mem::take(&mut self.went);
         if went.is_empty() {
             return;
         }
-        for (host, spawn, looked) in &went {
-            let watch = self.hosts.get(host);
+        let of = |host: u32| went.iter().filter(|g| g.host == host).count();
+        let mut keep = Vec::new();
+        let mut later = Vec::new();
+        for g in &went {
+            let watch = self.hosts.get(&g.host);
             let ended = watch.is_some_and(process::Watch::ended);
             let code = watch.and_then(process::Watch::exit_code);
-            let others = went.iter().filter(|(h, ..)| h == host).count();
-            if died(ended, code, others) {
-                tracing::info!(host, code, session = ?spawn.resume, "a terminal went with its Windows Terminal, kept for restore");
-                self.keep_closed(spawn.clone());
-            } else if !ended && !looked {
-                self.went.push((*host, spawn.clone(), true));
+            if died(ended, code, of(g.host)) {
+                keep.extend(g.spawn.clone());
+            } else if !ended && !(sweep && g.looked) {
+                later.push(Went {
+                    host: g.host,
+                    spawn: g.spawn.clone(),
+                    looked: sweep || g.looked,
+                });
             }
         }
+        self.went = later;
+        for spawn in keep {
+            tracing::info!(session = ?spawn.resume, "a terminal went with its Windows Terminal, kept for restore");
+            self.keep_closed(spawn);
+        }
         self.save_peers();
+    }
+
+    /// The sessions of terminals that went together a moment ago and may have
+    /// gone with their Windows Terminal. One that went alone was closed by
+    /// hand, as far as anyone can tell.
+    fn undecided(&self) -> Vec<&Spawn> {
+        let of = |host: u32| self.went.iter().filter(|g| g.host == host).count();
+        self.went
+            .iter()
+            .filter(|g| of(g.host) > 1)
+            .filter_map(|g| g.spawn.as_ref())
+            .collect()
     }
 
     /// Whether a peer closed with its fleet is kept for `daifuku restore`:
@@ -4438,6 +4521,10 @@ fn same_process(mark: &str, now: Option<&str>, listed: bool) -> bool {
 const fn died(ended: bool, code: Option<u32>, gone: usize) -> bool {
     ended && (gone > 1 || matches!(code, Some(c) if c != 0))
 }
+
+/// What to say of terminals that went together a moment ago, while it is not
+/// known yet whether their Windows Terminal ended under them.
+const JUST_WENT: &str = "its terminals have only just closed, and whether to resume them is not known yet: try again in a few seconds";
 
 /// How long the daemon waits for `daifuku console-window`.
 const CONSOLE_HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -7371,6 +7458,119 @@ mod tests {
         d.settle_went();
         assert!(d.closed.is_empty(), "{:?}", d.closed);
         assert!(waiting_in_file(&d).is_empty());
+    }
+
+    // ---- cross ----
+    /// Fleet `crew` of three that resumes, its sessions a, b and c at work in
+    /// windows of one Windows Terminal, the process `host`.
+    fn crew_at_work(host: u32) -> (Daemon, Notes, tempfile::Folder) {
+        let (mut d, notes, folder) = waiting_crew(&[]);
+        d.hosts.insert(host, process::Watch::open(host).unwrap());
+        for (window, spawn) in (0x7fff_ff10..).zip(std::mem::take(&mut d.dormant)) {
+            d.host_of.insert(window, host);
+            d.peers.push(Peer { window, spawn });
+        }
+        (d, notes, folder)
+    }
+
+    /// Ends `host`, and tells the daemon that the windows went.
+    fn dies(d: &mut Daemon, host: &mut std::process::Child) {
+        let _ = host.kill();
+        let _ = host.wait();
+        let windows: Vec<u64> = d.peers.iter().map(|p| p.window).collect();
+        for w in windows {
+            d.window_destroyed(w);
+        }
+    }
+
+    #[test]
+    fn the_key_right_after_windows_terminal_died_opens_the_sessions_again() {
+        let mut host = sleeper();
+        let (mut d, notes, _folder) = crew_at_work(host.id());
+        dies(&mut d, &mut host);
+        // Before the next sweep, at most two seconds later.
+        let said = d.open(Some("crew"), true);
+        d.settle_went();
+        assert_eq!(
+            *notes.opened.borrow(),
+            ["a", "b", "c"],
+            "{said:?}, waiting: {:?}",
+            sessions(&d.closed)
+        );
+    }
+
+    #[test]
+    fn restore_right_after_windows_terminal_died_knows_the_sessions() {
+        let mut host = sleeper();
+        let (mut d, _notes, _folder) = crew_at_work(host.id());
+        dies(&mut d, &mut host);
+        let Response::Restored { peers } = d.restore_peers(true, false) else {
+            panic!("not restored");
+        };
+        assert_eq!(peers.len(), 3);
+        assert!(peers.iter().all(|p| p.error.is_none()), "{peers:?}");
+    }
+
+    #[test]
+    fn forget_right_after_windows_terminal_died_forgets_them() {
+        let mut host = sleeper();
+        let (mut d, _notes, _folder) = crew_at_work(host.id());
+        dies(&mut d, &mut host);
+        d.restore_peers(false, true);
+        d.settle_went();
+        assert!(d.closed.is_empty(), "{:?}", sessions(&d.closed));
+
+        // Nor when that is still open.
+        let mut host = sleeper();
+        let (mut d, _notes, _folder) = crew_at_work(host.id());
+        let windows: Vec<u64> = d.peers.iter().map(|p| p.window).collect();
+        for w in windows {
+            d.window_destroyed(w);
+        }
+        d.restore_peers(false, true);
+        let _ = host.kill();
+        let _ = host.wait();
+        d.settle_went();
+        assert!(d.closed.is_empty(), "{:?}", sessions(&d.closed));
+    }
+
+    #[test]
+    fn a_sweep_after_windows_terminal_died_the_key_opens_the_sessions() {
+        let mut host = sleeper();
+        let (mut d, notes, _folder) = crew_at_work(host.id());
+        dies(&mut d, &mut host);
+        d.settle_went();
+        d.open(Some("crew"), true);
+        assert_eq!(*notes.opened.borrow(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn nothing_starts_while_it_is_open_whether_windows_terminal_died() {
+        // Its windows went, and the process has yet to end.
+        let mut host = sleeper();
+        let (mut d, notes, _folder) = crew_at_work(host.id());
+        let windows: Vec<u64> = d.peers.iter().map(|p| p.window).collect();
+        for w in windows {
+            d.window_destroyed(w);
+        }
+        for _ in 0..3 {
+            let said = d.open(Some("crew"), true);
+            assert!(matches!(said, Response::Error { .. }), "{said:?}");
+            assert!(text(&said).contains("only just closed"), "{said:?}");
+        }
+        assert!(d.fleets.is_empty(), "no fresh agent in a cell");
+        let Response::Restored { peers } = d.restore_peers(false, false) else {
+            panic!("not a restore answer");
+        };
+        assert_eq!(peers.len(), 3);
+        assert!(peers.iter().all(|p| p.error.is_some()), "{peers:?}");
+        // Asking is no look: the sweep still has both of its own.
+        d.settle_went();
+        assert!(matches!(d.open(Some("crew"), true), Response::Error { .. }));
+        let _ = host.kill();
+        let _ = host.wait();
+        assert!(matches!(d.open(Some("crew"), true), Response::Ok { .. }));
+        assert_eq!(*notes.opened.borrow(), ["a", "b", "c"]);
     }
 
     #[test]

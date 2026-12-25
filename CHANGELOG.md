@@ -15,7 +15,9 @@
   stop-agents`, closed. After five seconds it counted as closed by hand.
 - `daifuku stop-agents` right after an update keeps the sessions of idle
   agents and ends what they left running. The new daemon knew an agent's
-  process only once its next hook ran.
+  process only once its next hook ran. This holds from the update after this
+  one on, as the older version saved no processes; `daifuku stop-agents
+  --dry-run` shows what would be kept.
 - A line in a backlog that starts with inline code in three backticks no
   longer hides every task below it.
 - An agent that runs another one in a tool, as with `claude -p` or `codex
@@ -42,8 +44,10 @@
 - A daemon that a hook or a command starts from inside `daifuku group` or
   `daifuku heavy` no longer ends with that terminal. Any program that asks
   Windows to leave such a group may now, and then does not end with it.
-- When Windows Terminal itself ends, by a fault or an update, the sessions in
-  its terminals are kept for `daifuku restore`.
+- When Windows Terminal itself ends, by a fault or an update, the sessions of
+  spawned terminals and of a fleet with `resume` are kept for `daifuku
+  restore`, and that fleet's key opens them again. For a few seconds after
+  such an end the key may answer that this is not known yet.
 - Saving the kept terminals or the tasks is tried again when it failed.
 - A terminal `daifuku spawn` opened without `--fleet` is opened again from the
   same fleet, and in a cell by that fleet's key.
