@@ -96,7 +96,7 @@ The program is an executable found on `PATH`, not a PowerShell line; for one, ru
 | `daifuku config --path` | Print the config file's path. | any terminal |
 | `daifuku schema` | Print the config file's JSON schema. | any terminal |
 
-Install and uninstall print one line per step, a label padded to 13 characters, then the detail, for example `installed    C:\Program Files\Daifuku`, `hooks        added 17 to C:\Users\<you>\.claude\settings.json`, `kept         C:\ProgramData\Daifuku (config, logs and saved state; --purge removes them)`. Errors go to standard error as `daifuku: <message>` with exit code 1.
+Install and uninstall print one line per step, a label padded to 13 characters, then the detail, for example `installed    C:\Program Files\Daifuku`, `hooks        added 17 to C:\Users\<you>\.claude\settings.json`, `kept         C:\ProgramData\Daifuku (config, logs and saved state; delete this folder to remove them)`. Errors go to standard error as `daifuku: <message>` with exit code 1.
 
 ## Hidden commands
 

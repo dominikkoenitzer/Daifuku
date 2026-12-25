@@ -80,7 +80,7 @@ path to check another file first.
 | `monitor` | `"portrait"` | `portrait`, `landscape`, `primary`, `secondary`, `cursor`, or a device name |
 | `area` | `"full"` | the part of the monitor it fills: `full`, `left`, `right`, `top`, `bottom`, or `{ "x", "y", "width", "height" }` in fractions |
 | `command` | `"claude"` | the PowerShell command each terminal runs; `{n}` is its number; `null` for a plain shell |
-| `directory` | your profile | where the terminals start; `{n}` is its number |
+| `directory` | your profile | where the terminals start, your profile too when the folder is not there; `{n}` is its number |
 | `admin` | `false` | open as administrator; needs `"elevated": true` |
 | `hotkey` | `"ctrl + alt + return"` | the key that opens this fleet; a second fleet needs its own, or `null` |
 | `shape` | automatic | force a grid, `{ "columns": 3, "rows": 2 }` |
@@ -179,7 +179,9 @@ stop with an error that names the command to run, except `status`, which
 says what it can tell without the daemon: installed or not, the daemon
 process, the logon task and the config. `doctor`, `config validate`, `schema`,
 `config --path` and the dry runs work from any terminal. The hotkeys work
-from anywhere.
+from anywhere while the daemon runs. Without `"elevated": true` it does not
+start with Windows: after you sign in, the first `daifuku open`, or the first
+event of an agent, starts it, and the keys work from then on.
 
 ## Use it from a script or an AI assistant
 
@@ -221,10 +223,11 @@ right half. A terminal whose agent ended closes by itself once nothing
 the agent started still runs in it; `close --terminal` closes one at any
 time, and ends what its agent left running.
 A fleet with `"resume": true` keeps every one of its terminals that way, so
-its key opens each back in its cell, resuming, after Windows restarts or
-the fleet was closed. With `daifuku status-line` as Claude Code's status
-line, `daifuku status` shows how much of its limits each account has used,
-and an account's `warn` colours its terminals' borders as it nears a cap
+its key opens each back in its cell, resuming, after the fleet was closed;
+after Windows restarts `daifuku open` with its name does, as the keys do not
+work yet. With `daifuku status-line` as Claude Code's status line, `daifuku
+status` shows how much of its limits each account has used, and an account's
+`warn` colours its terminals' borders as it nears a cap
 ([usage](docs/configuration.md#usage)).
 
 ```powershell

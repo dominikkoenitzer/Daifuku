@@ -460,13 +460,37 @@ pub fn open(
     }
 
     place_all(record, &cells, true);
-    outcome(
+    let said = outcome(
         &fleet.name,
         &m.device,
         cells.len() - kept.len(),
         !empty.is_empty(),
         record.windows().count(),
+    )?;
+    let numbers = empty.iter().map(|slot| slot + 1);
+    Ok(
+        match missing_folder(fleet, numbers, as_user(fleet, elevated)) {
+            Some(missing) => format!("{said}; {missing}"),
+            None => said,
+        },
     )
+}
+
+/// What to say when a folder `fleet` asks for is not there for one of its
+/// terminals `numbers`, which then started where [`directory`] says.
+fn missing_folder(
+    fleet: &Fleet,
+    mut numbers: impl Iterator<Item = usize>,
+    as_user: bool,
+) -> Option<String> {
+    let folder = fleet.directory.as_ref()?;
+    let n = numbers.find(|&n| !folder_exists(&numbered(folder, n), as_user))?;
+    Some(format!(
+        "there is no folder {}, so {} {n} started in {}",
+        numbered(folder, n).display(),
+        fleet.name,
+        directory(fleet, n, as_user).display()
+    ))
 }
 
 /// Why administrator fleet `fleet` cannot open from a daemon with the user's
@@ -1315,6 +1339,26 @@ mod tests {
         };
         assert!(directory(&fleet, 1, false).is_dir());
         assert!(directory(&fleet, 1, true).is_dir());
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_is_said_with_where_the_terminal_went() {
+        let fleet = Fleet {
+            directory: Some(r"C:\no\such\place-{n}".into()),
+            ..Fleet::default()
+        };
+        let said = missing_folder(&fleet, 2..=3, false).unwrap();
+        assert!(
+            said.starts_with(r"there is no folder C:\no\such\place-2, so agents 2 started in "),
+            "{said}"
+        );
+        assert_eq!(missing_folder(&fleet, 0..0, false), None, "none started");
+        let there = Fleet {
+            directory: Some(std::env::temp_dir()),
+            ..Fleet::default()
+        };
+        assert_eq!(missing_folder(&there, 1..=2, false), None);
+        assert_eq!(missing_folder(&Fleet::default(), 1..=2, false), None);
     }
 
     #[test]

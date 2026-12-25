@@ -22,7 +22,7 @@ Install, in order:
 6. Writes no logon task for an ordinary daemon, and removes one an earlier version wrote for this user; the daemon runs with the user's own rights, started on demand (step 7). Only when the config sets `"elevated": true` does it register the logon task `\Daifuku\Daemon-<user SID>`, which starts `daifukud.exe` elevated at this user's sign-in, at normal priority, with no time limit, since an elevated daemon needs a start without a prompt. It also removes the task `\Daifuku\Daemon` of earlier versions when that one runs for this user.
 7. Starts the daemon, unless `--no-start`: an ordinary one directly, with the signed-in user's own rights even though the install runs elevated; an elevated one through its logon task. When the start fails the install still succeeds and says so. After that the first command line or hook event of any later session starts an ordinary daemon on demand when none is listening.
 8. Adds the hooks, unless `--no-hooks` (below).
-9. Prints how to open the first fleet, for example `To open your first fleet, press ctrl + alt + return.`
+9. Prints how to open the first fleet, for example `To open your first fleet, press ctrl + alt + return.`, and that after the next sign-in to Windows the keys work once `daifuku open` has run.
 
 To update, run the new `daifuku.exe` the same way. Config and hooks are kept; hooks that call another copy of `daifuku.exe` get the new path.
 

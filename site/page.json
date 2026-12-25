@@ -164,9 +164,9 @@
     ]
   },
   "data": {
-    "title": "One folder for config and logs",
+    "title": "Where config and logs are",
     "body": [
-      "The config, the saved state and a log a day live in <code>C:\\ProgramData\\Daifuku</code>. The program itself is in <code>C:\\Program Files\\Daifuku</code>."
+      "The config is in <code>C:\\ProgramData\\Daifuku</code>, the saved state and the log in <code>%LocalAppData%\\Daifuku</code>. The program itself is in <code>C:\\Program Files\\Daifuku</code>."
     ]
   },
   "keys": [
@@ -194,7 +194,7 @@
       "steps": [
         "Download daifuku.exe.",
         "Double-click it, press Enter and allow it.",
-        "Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet."
+        "Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet. After Windows restarts, run <code>daifuku open</code> once; the keys work from then on."
       ]
     },
     {
@@ -206,7 +206,7 @@
     {
       "title": "Removing it",
       "body": [
-        "Settings, Apps, Installed apps, the three dots next to Daifuku, Uninstall. Config and logs stay; <code>daifuku uninstall --purge</code> from an administrator terminal removes those too."
+        "Settings, Apps, Installed apps, the three dots next to Daifuku, Uninstall. Config and logs stay; to remove those too, run <code>daifuku uninstall --purge</code> from an administrator terminal instead."
       ]
     }
   ],
@@ -238,7 +238,7 @@
     {
       "q": "Where does my data live?",
       "a": [
-        "In <code>C:\\ProgramData\\Daifuku</code>: the config, the saved state and the logs. Nothing leaves your PC."
+        "The config is in <code>C:\\ProgramData\\Daifuku</code>, the saved state and the log in <code>%LocalAppData%\\Daifuku</code>. Nothing leaves your PC."
       ]
     }
   ],

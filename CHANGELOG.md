@@ -68,6 +68,16 @@
   the folder to `Daifuku-set-aside` and copies your config into the new one,
   unless another account may have written it or it is behind a link. In the `install --dry-run
   --json` plan, `set_aside_folder` takes the place of `replace_folder`.
+- `daifuku open` and `close` say when the config file cannot be used and the
+  last good config or the defaults are. They named a fleet that is in
+  the file as missing, or opened the built-in one without a word.
+- A fleet whose `directory` is not there says so when it opens, and `daifuku
+  doctor` names the folder. Its terminals still start in your profile.
+- Install, the README and the site say that after a sign-in to Windows the
+  keys work once `daifuku open` or an agent has started the daemon.
+- `daifuku doctor` says what to do when no agent came up in a terminal, such as
+  when `claude` is not installed, and uninstall no longer names a command it
+  has just removed.
 
 ## 0.4.6, 2026-12-24
 

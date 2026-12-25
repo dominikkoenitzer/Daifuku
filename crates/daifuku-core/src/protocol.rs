@@ -599,6 +599,9 @@ pub struct Leftover {
     pub reason: Option<String>,
 }
 
+/// The [`TerminalStatus::problem`] of a terminal no agent ever reported from.
+pub const NEVER_REPORTED: &str = "no agent has reported from it";
+
 /// One terminal Daifuku opened, a fleet's or a peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalStatus {

@@ -578,6 +578,28 @@ impl Daemon {
         }
     }
 
+    /// That the config in use is not the one in the file, and why; `None` when
+    /// it is.
+    fn not_the_file(&self) -> Option<String> {
+        let e = self.config_error.as_ref()?;
+        let used = if self.on_defaults() {
+            "the defaults are"
+        } else {
+            "the last good config is"
+        };
+        Some(format!(
+            "the config file cannot be used, so {used} in use: {e} (`daifuku config validate` checks the file)"
+        ))
+    }
+
+    /// The error for a fleet the config in use does not have.
+    fn no_fleet(&self, name: &str) -> String {
+        match self.not_the_file() {
+            Some(why) => format!("no fleet called `{name}`: {why}"),
+            None => format!("no fleet called `{name}` in {}", self.config_path.display()),
+        }
+    }
+
     /// Whether the config in use is the built-in one, as it is when the
     /// daemon started with a config file it could not use.
     fn on_defaults(&self) -> bool {
@@ -1419,7 +1441,7 @@ impl Daemon {
         };
         let Some(fleet) = fleet else {
             return Response::error(match name {
-                Some(n) => format!("no fleet called `{n}` in {}", self.config_path.display()),
+                Some(n) => self.no_fleet(n),
                 None => "the config has no fleets".to_owned(),
             });
         };
@@ -1450,6 +1472,8 @@ impl Daemon {
         // Once for them all, leaving out the last only when it opened.
         self.snap_sharing(&before, &placed);
         if failed.is_empty() {
+            // What opened may not be what the file asks for.
+            said.extend(self.not_the_file());
             Response::said(said.join("; "))
         } else {
             Response::error(failed.join("; "))
@@ -1671,10 +1695,7 @@ impl Daemon {
         // a fleet it knows that is not open is already closed.
         let Some(index) = index else {
             return match name {
-                Some(n) if self.definition(n).is_none() => Response::error(format!(
-                    "no fleet called `{n}` in {}",
-                    self.config_path.display()
-                )),
+                Some(n) if self.definition(n).is_none() => Response::error(self.no_fleet(n)),
                 None if self.config.fleets.is_empty() => {
                     Response::error("the config has no fleets")
                 }
@@ -2135,7 +2156,7 @@ impl Daemon {
                         ),
                     }
                 } else if self.seen.get(&w).is_some_and(|t| t.elapsed() >= STARTING) {
-                    Some("no agent has reported from it".to_owned())
+                    Some(daifuku_core::protocol::NEVER_REPORTED.to_owned())
                 } else {
                     None
                 };
@@ -3868,10 +3889,7 @@ impl Daemon {
             Some(name) => match self.config.fleet(name).cloned() {
                 Some(f) => f,
                 None => {
-                    return Response::error(format!(
-                        "no fleet called `{name}` in {}",
-                        self.config_path.display()
-                    ));
+                    return Response::error(self.no_fleet(name));
                 }
             },
             None => self.config.fleets.first().cloned().unwrap_or_default(),
@@ -6249,11 +6267,25 @@ mod tests {
         let mut d = Daemon::new(path.clone(), false, events::Hooks::none());
         d.load_config();
         let started_invalid = d.status().config;
+        for said in [d.open(Some("site"), false), d.close(Some("site"))] {
+            let Response::Error { message } = said else {
+                panic!("{said:?}")
+            };
+            assert!(
+                message.starts_with("no fleet called `site`: the config file cannot be used, so the defaults are in use: "),
+                "{message}"
+            );
+            assert!(message.contains("`daifuku config validate`"), "{message}");
+        }
         std::fs::write(&path, r#"{"sound": true}"#).unwrap();
         d.load_config();
         std::fs::write(&path, "{ not json").unwrap();
         d.load_config();
         let broken_later = d.status().config;
+        assert!(
+            d.not_the_file()
+                .is_some_and(|m| m.contains("the last good config is in use"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             started_invalid.contains("(invalid, using the defaults: "),

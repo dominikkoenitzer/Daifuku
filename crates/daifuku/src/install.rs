@@ -1202,6 +1202,11 @@ fn first_fleet_line(
         Ok(Some(_)) if no_start || !started => {
             "Run `daifuku open` to start the daemon and your first fleet.".to_owned()
         }
+        // The ordinary daemon has no logon task, so no key works before
+        // something starts it.
+        Ok(Some(how)) if !elevated_kept && how.starts_with("press ") => format!(
+            "To open your first fleet, {how}.\nAfter you sign in to Windows again, run `daifuku open` once: the keys work from then on."
+        ),
         Ok(Some(how)) => format!("To open your first fleet, {how}."),
         Ok(None) => return None,
         Err(e) => format!("The config does not read, so the daemon runs on its defaults: {e}"),
@@ -1471,12 +1476,18 @@ fn run(step: &Step) -> anyhow::Result<bool> {
             })?;
             println!("removed      {}", dir.display());
         }
-        Step::KeepData { dir, what } => println!(
-            "kept         {} ({what}; --purge removes them)",
-            dir.display()
-        ),
+        Step::KeepData { dir, what } => println!("kept         {}", kept_data(dir, what)),
     }
     Ok(true)
+}
+
+/// What a finished uninstall says of a data folder it kept: `daifuku` is gone
+/// by then, so `--purge` is no way to remove it any more.
+fn kept_data(dir: &Path, what: &str) -> String {
+    format!(
+        "{} ({what}; delete this folder to remove them)",
+        dir.display()
+    )
 }
 
 /// How to open the first fleet in `config`: its key, or the command when it
@@ -1696,6 +1707,19 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                 "administrator fleets have an elevated daemon",
                 note.as_deref().unwrap_or_default(),
             );
+            // Asked as the user, whose drive letters an administrator
+            // terminal does not have.
+            let missing = missing_folders(c, |d| {
+                process::as_shell_user(|| d.is_dir()).unwrap_or_else(|_| d.is_dir())
+            });
+            doctor.check(
+                missing.is_empty(),
+                "the folder of every fleet is there",
+                &format!(
+                    "there is no folder {}: create it or change \"directory\" with `daifuku config`; until then its terminals start in your profile folder",
+                    missing.join(", nor ")
+                ),
+            );
             // Claims are kept by id: a second task with the same id is
             // never handed out, and nothing else would say so.
             let backlogs: Vec<_> = c
@@ -1834,7 +1858,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                 doctor.check(
                     lacking.is_empty(),
                     "every terminal Daifuku opened for an agent runs one",
-                    &lacking.join("; "),
+                    &lacking_fix(&s.terminals),
                 );
             }
             StatusReply::Busy | StatusReply::Stuck => doctor.check(
@@ -2032,6 +2056,37 @@ fn lacking_agents(terminals: &[daifuku_core::protocol::TerminalStatus]) -> Vec<S
                 "{name}: {problem}; close it with `daifuku close --terminal {}`",
                 crate::shell_word(&name)
             ))
+        })
+        .collect()
+}
+
+/// [`lacking_agents`] as one text, with what to try first when no agent ever
+/// came: closing and opening again would only give the same terminal.
+fn lacking_fix(terminals: &[daifuku_core::protocol::TerminalStatus]) -> String {
+    let mut fix = lacking_agents(terminals).join("; ");
+    if terminals
+        .iter()
+        .any(|t| t.problem.as_deref() == Some(daifuku_core::protocol::NEVER_REPORTED))
+    {
+        fix.push_str(". Look at the terminal first: if it says that its command was not found, install that agent or set the fleet's `command` with `daifuku config`; if it asks a question, answer it");
+    }
+    fix
+}
+
+/// Each fleet of `config` whose folder is not there, for doctor: its
+/// terminals start in the user's profile, which nothing else shows to someone
+/// who opens it with its key.
+fn missing_folders(config: &Config, exists: impl Fn(&Path) -> bool) -> Vec<String> {
+    config
+        .fleets
+        .iter()
+        .filter_map(|f| {
+            let folder = f.directory.as_ref()?.to_string_lossy();
+            let gone = (1..=f.count)
+                .map(|n| PathBuf::from(folder.replace("{n}", &n.to_string())))
+                // The daemon and doctor look for any other from different places.
+                .find(|d| !(d.is_absolute() && exists(d)))?;
+            Some(format!("{} of fleet `{}`", gone.display(), f.name))
         })
         .collect()
 }
@@ -4228,10 +4283,13 @@ mod tests {
     fn an_install_whose_daemon_did_not_start_says_to_run_open() {
         let open = "Run `daifuku open` to start the daemon and your first fleet.";
         let press = "To open your first fleet, press ctrl + alt + return.";
+        let again = format!(
+            "{press}\nAfter you sign in to Windows again, run `daifuku open` once: the keys work from then on."
+        );
         let ordinary = Ok(Config::default());
         assert_eq!(
             first_fleet_line(&ordinary, false, true).as_deref(),
-            Some(press)
+            Some(again.as_str())
         );
         // The key does nothing until the daemon that registers it runs.
         assert_eq!(
@@ -4425,6 +4483,51 @@ mod tests {
             ]
         );
         assert!(lacking_agents(&terminals[..1]).is_empty());
+    }
+
+    #[test]
+    fn doctor_says_what_to_try_when_no_agent_ever_came() {
+        use daifuku_core::protocol::{NEVER_REPORTED, TerminalStatus};
+        let mut terminals = [TerminalStatus {
+            window: 1,
+            label: Some("agents 1".into()),
+            agent: false,
+            problem: Some(NEVER_REPORTED.into()),
+        }];
+        let fix = lacking_fix(&terminals);
+        assert!(fix.contains("its command was not found"), "{fix}");
+        assert!(fix.contains("`command` with `daifuku config`"), "{fix}");
+        terminals[0].problem = Some("its agent ended".into());
+        assert_eq!(
+            lacking_fix(&terminals),
+            "agents 1: its agent ended; close it with `daifuku close --terminal \"agents 1\"`"
+        );
+    }
+
+    #[test]
+    fn doctor_names_the_folder_a_fleet_does_not_find() {
+        let mut c = Config::default();
+        assert!(missing_folders(&c, |_| false).is_empty(), "none asked for");
+        c.fleets[0].count = 3;
+        let folder = std::env::temp_dir();
+        c.fleets[0].directory = Some(folder.join("site-{n}"));
+        let second = folder.join("site-2");
+        assert_eq!(
+            missing_folders(&c, |d| d != second),
+            [format!("{} of fleet `agents`", second.display())]
+        );
+        assert!(missing_folders(&c, |_| true).is_empty());
+        c.fleets[0].directory = Some("site".into());
+        assert_eq!(missing_folders(&c, |_| true), ["site of fleet `agents`"]);
+    }
+
+    #[test]
+    fn a_finished_uninstall_names_no_command_it_removed() {
+        let said = kept_data(Path::new("data"), DATA);
+        assert_eq!(
+            said,
+            format!("data ({DATA}; delete this folder to remove them)")
+        );
     }
 
     #[test]
