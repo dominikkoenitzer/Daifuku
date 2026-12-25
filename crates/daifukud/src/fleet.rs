@@ -1,6 +1,6 @@
 //! Opening fleets and keeping their terminals in their cells.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -470,6 +470,10 @@ fn start_one(
     record: &OpenFleet,
 ) -> anyhow::Result<Option<u64>> {
     let before = terminals();
+    let shells = launch
+        .group
+        .is_some()
+        .then(|| crate::daemon::shells_in(&daifuku_win::process::snapshot()));
     let r = if admin || !elevated {
         terminal::open(wt, launch)
     } else {
@@ -484,7 +488,7 @@ fn start_one(
     } else {
         daifuku_win::process::shell_is_elevated().unwrap_or(false)
     };
-    Ok(wait_for_new(&before, record, expect))
+    Ok(wait_for_new(&before, record, expect, shells))
 }
 
 /// Opens one peer as `spawn` asks, from the fleet `base`: its command,
@@ -854,15 +858,107 @@ fn settle(fleet: &Fleet, record: &mut OpenFleet, m: &MonitorInfo, count: usize) 
 
 /// Waits for the terminal window a launch `elevated` or not opens, as
 /// [`launched`] tells it, until it takes messages, so it is placed and
-/// measured like any other window rather than by a queued move.
-fn wait_for_new(before: &BTreeSet<u64>, record: &OpenFleet, elevated: bool) -> Option<u64> {
-    wait_among(terminals, before, record, elevated, window::is_shown, |w| {
-        daifuku_win::process::is_elevated(window::pid(w))
-    })
+/// measured like any other window rather than by a queued move. One that runs
+/// its shell in a group is told from a window a person opens meanwhile, by the
+/// shells `group` that ran before it: see [`Whose`].
+fn wait_for_new(
+    before: &BTreeSet<u64>,
+    record: &OpenFleet,
+    elevated: bool,
+    group: Option<Vec<u32>>,
+) -> Option<u64> {
+    let elevation = |w| daifuku_win::process::is_elevated(window::pid(w));
+    let shown = window::is_shown;
+    match group {
+        None => wait_among(
+            terminals,
+            before,
+            record,
+            elevated,
+            shown,
+            elevation,
+            Duration::ZERO,
+            |_| Whose::Unknown,
+        ),
+        Some(before_it) => wait_among(
+            terminals,
+            before,
+            record,
+            elevated,
+            shown,
+            elevation,
+            PROOF_WAIT,
+            whose_since(before_it),
+        ),
+    }
+}
+
+/// How long a new window may stay unproven before it is taken as the one
+/// waited for, as every new one is where nothing can be proven.
+const PROOF_WAIT: Duration = Duration::from_secs(1);
+
+/// Whose a new terminal window is, as the shell in it says: a launch that runs
+/// its shell in a group starts `daifuku.exe` in the window, and no window a
+/// person opens does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// The launch's.
+    Ours,
+    /// Someone else's.
+    Other,
+    /// No shell runs in it yet, or it does not say.
+    Unknown,
+}
+
+impl Whose {
+    /// Told by the names of the shells that run in the window.
+    fn of(shells: &[String]) -> Self {
+        if shells.is_empty() {
+            Self::Unknown
+        } else if shells.iter().any(|s| s.eq_ignore_ascii_case(GROUP)) {
+            Self::Ours
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The program that runs a terminal's shell in a group.
+const GROUP: &str = "daifuku.exe";
+
+/// Asks whose a window is, for a launch when the shells `before` ran. Which
+/// window a shell is in takes a helper program to find out, so that is asked
+/// once for each shell and window.
+fn whose_since(before: Vec<u32>) -> impl FnMut(u64) -> Whose {
+    let mut asked: BTreeMap<(u32, u64), bool> = BTreeMap::new();
+    move |w| {
+        let all = daifuku_win::process::snapshot();
+        let shells: Vec<String> = crate::daemon::shells_in(&all)
+            .into_iter()
+            .filter(|pid| !before.contains(pid))
+            .filter(|&pid| {
+                *asked
+                    .entry((pid, w))
+                    .or_insert_with(|| crate::daemon::in_terminal(pid, w))
+            })
+            .map(|pid| all[&pid].name.clone())
+            .collect();
+        Whose::of(&shells)
+    }
+}
+
+/// Of new windows, each with whose it is and how long it has been there, the
+/// one to take: the launch's own, else the first that is unproven for
+/// `patience`, and never someone else's.
+fn ours_of(new: &[(u64, Whose, Duration)], patience: Duration) -> Option<u64> {
+    let first =
+        |f: &dyn Fn(&(u64, Whose, Duration)) -> bool| new.iter().find(|n| f(n)).map(|&(w, _, _)| w);
+    first(&|n| n.1 == Whose::Ours).or_else(|| first(&|n| n.1 == Whose::Unknown && n.2 >= patience))
 }
 
 /// [`wait_for_new`] over the windows `list` gives. The window it finds is
 /// marked at once, before a window manager can take it.
+#[allow(clippy::too_many_arguments)]
 fn wait_among(
     list: impl Fn() -> BTreeSet<u64>,
     before: &BTreeSet<u64>,
@@ -870,13 +966,24 @@ fn wait_among(
     elevated: bool,
     shown: impl Fn(u64) -> bool,
     elevation: impl Fn(u64) -> Option<bool>,
+    patience: Duration,
+    mut whose: impl FnMut(u64) -> Whose,
 ) -> Option<u64> {
     let start = Instant::now();
+    let mut seen: BTreeMap<u64, Instant> = BTreeMap::new();
     while start.elapsed() < SHOW_TIMEOUT {
-        if let Some(w) = list()
+        let new: Vec<(u64, Whose, Duration)> = list()
             .into_iter()
-            .find(|&w| launched(w, before, record, elevated, &shown, &elevation))
-        {
+            .filter(|&w| launched(w, before, record, elevated, &shown, &elevation))
+            .map(|w| {
+                (
+                    w,
+                    whose(w),
+                    seen.entry(w).or_insert_with(Instant::now).elapsed(),
+                )
+            })
+            .collect();
+        if let Some(w) = ours_of(&new, patience) {
             Live.mark(w, true);
             while !window::answers(w) && start.elapsed() < SHOW_TIMEOUT {
                 std::thread::sleep(Duration::from_millis(25));
@@ -1044,6 +1151,8 @@ mod tests {
             false,
             |_| true,
             |_| Some(false),
+            Duration::ZERO,
+            |_| Whose::Unknown,
         );
         assert_eq!(found, Some(new.0));
         assert!(window::is_marked(new.0));
@@ -1068,6 +1177,77 @@ mod tests {
             outcome("agents", d, 1, false, 1).unwrap(),
             "brought back agents (1 terminal)"
         );
+    }
+
+    #[test]
+    fn a_window_a_person_opens_meanwhile_is_not_taken_for_the_launch_s() {
+        use Whose::{Other, Ours, Unknown};
+        let now = Duration::ZERO;
+        let later = PROOF_WAIT;
+        // Theirs before, after and on both sides of ours.
+        for new in [
+            vec![(3, Other, later), (4, Ours, now)],
+            vec![(4, Ours, now), (5, Other, now)],
+            vec![(3, Other, later), (4, Ours, now), (5, Other, now)],
+            vec![(3, Unknown, later), (4, Ours, now)],
+        ] {
+            assert_eq!(ours_of(&new, PROOF_WAIT), Some(4), "{new:?}");
+        }
+        // Ours is late: theirs is not taken in its place, however long it is
+        // there.
+        let theirs = [(3, Other, SHOW_TIMEOUT), (5, Other, SHOW_TIMEOUT)];
+        assert_eq!(ours_of(&theirs, PROOF_WAIT), None);
+        // One that says nothing is taken after a second, and at once where
+        // no window can say anything.
+        let silent = [(3, Unknown, now)];
+        assert_eq!(ours_of(&silent, PROOF_WAIT), None);
+        assert_eq!(ours_of(&[(3, Unknown, later)], PROOF_WAIT), Some(3));
+        assert_eq!(ours_of(&silent, Duration::ZERO), Some(3));
+    }
+
+    #[test]
+    fn a_window_is_the_launch_s_when_its_shell_runs_in_a_group() {
+        let of = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|&n| n.to_owned()).collect();
+            Whose::of(&names)
+        };
+        assert_eq!(of(&["Daifuku.exe"]), Whose::Ours);
+        assert_eq!(of(&["pwsh.exe"]), Whose::Other);
+        assert_eq!(of(&["pwsh.exe", "daifuku.exe"]), Whose::Ours);
+        assert_eq!(of(&[]), Whose::Unknown);
+    }
+
+    #[test]
+    fn the_wait_goes_on_past_a_window_that_is_not_the_launch_s() {
+        use crate::test_support::OwnWindow;
+        let (theirs, ours) = (OwnWindow::new(), OwnWindow::new());
+        let rounds = std::cell::Cell::new(0);
+        let found = wait_among(
+            || {
+                rounds.set(rounds.get() + 1);
+                let mut all = BTreeSet::from([theirs.0]);
+                if rounds.get() > 3 {
+                    all.insert(ours.0);
+                }
+                all
+            },
+            &BTreeSet::new(),
+            &OpenFleet::new("crew"),
+            false,
+            |_| true,
+            |_| Some(false),
+            PROOF_WAIT,
+            |w| {
+                if w == ours.0 {
+                    Whose::Ours
+                } else {
+                    Whose::Other
+                }
+            },
+        );
+        assert_eq!(found, Some(ours.0));
+        assert!(!window::is_marked(theirs.0), "left alone");
+        Live.mark(ours.0, false);
     }
 
     #[test]

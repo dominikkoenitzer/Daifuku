@@ -21,6 +21,8 @@
 - An agent that runs another one in a tool, as with `claude -p` or `codex
   exec`, no longer loses its next task, its state, its label or its place in
   `daifuku restore` to it.
+- A window you open while a fleet with a `priority` opens is no longer taken
+  for one of its terminals, put into a cell and closed with them.
 
 ## 0.4.6, 2026-12-24
 

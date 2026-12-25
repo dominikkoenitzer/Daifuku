@@ -4792,6 +4792,13 @@ mod tests {
         c.inner(true, "PreToolUse", "");
         assert_eq!(c.state(), Some(AgentState::Working));
         assert_eq!(c.kept(), Some("inner"));
+        // The same before a sweep saw the outer one end.
+        let mut c = Crew::new();
+        c.outer("PreToolUse", "");
+        c.outer.kill().unwrap();
+        c.outer.wait().unwrap();
+        c.inner(true, "PreToolUse", "");
+        assert_eq!(c.kept(), Some("inner"));
     }
 
     #[test]
