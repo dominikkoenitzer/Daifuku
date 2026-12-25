@@ -49,6 +49,9 @@
   same fleet, and in a cell by that fleet's key.
 - Closing a fleet with `resume` keeps its sessions also while the config has a
   mistake.
+- `daifuku restore` and a fleet with `resume` leave `--continue`, or a session
+  named in the fleet's `command`, out of the line they start. It opened every
+  terminal on the newest session, and Codex on a line it does not read.
 
 ## 0.4.6, 2026-12-24
 

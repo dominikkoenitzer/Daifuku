@@ -195,19 +195,101 @@ pub fn session_id_ok(id: &str) -> bool {
 /// sets a variable or changes folder, stay as they are. The agent is
 /// `claude` or `codex` by any path, or a package of theirs a package runner
 /// such as `npx` starts. Codex takes `codex resume <id>`, Claude Code
-/// `--resume <id>`. A command with no agent in it gets `--resume <id>` at
-/// its end.
+/// `--resume <id>`. What resumed another session there goes: Claude Code's
+/// `--continue` and `--resume`, Codex's `resume`. A command with no agent in
+/// it gets `--resume <id>` at its end.
 #[must_use]
 pub fn resume_command(command: &str, id: &str) -> String {
-    match agent_in(command) {
-        Some((end, Agent::Codex)) => {
-            format!("{} resume {id}{}", &command[..end], &command[end..])
-        }
-        Some((end, Agent::Claude)) => {
-            format!("{} --resume {id}{}", &command[..end], &command[end..])
-        }
-        None => format!("{command} --resume {id}"),
+    let Some((end, agent, rest)) = agent_in(command) else {
+        return format!("{command} --resume {id}");
+    };
+    let (resume, gone) = match agent {
+        Agent::Codex => (format!(" resume {id}"), codex_resumes(&rest)),
+        Agent::Claude => (format!(" --resume {id}"), claude_resumes(&rest)),
+    };
+    let mut out = format!("{}{resume}", &command[..end]);
+    let mut at = end;
+    for i in gone {
+        // With the space before it.
+        out.push_str(command[at..rest[i].start].trim_end());
+        at = rest[i].end;
     }
+    out.push_str(&command[at..]);
+    out
+}
+
+/// Which of `words`, the ones after `claude`, resume a session, in order:
+/// `--continue` or `-c`, and `--resume` or `-r` with the session it names.
+fn claude_resumes(words: &[Word]) -> Vec<usize> {
+    let mut gone = Vec::new();
+    let mut i = 0;
+    while i < words.len() && words[i].text != "--" {
+        match words[i].text.as_str() {
+            "--continue" | "-c" => gone.push(i),
+            "--resume" | "-r" => {
+                gone.push(i);
+                if words.get(i + 1).is_some_and(|w| !w.text.starts_with('-')) {
+                    i += 1;
+                    gone.push(i);
+                }
+            }
+            w if w.starts_with("--resume=") => gone.push(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    gone
+}
+
+/// Which of `words`, the ones after `codex`, resume a session, in order: the
+/// command `resume` with `--last` or the session it names. There `-c` sets a
+/// value of the config, and stays.
+fn codex_resumes(words: &[Word]) -> Vec<usize> {
+    /// The options before the command that take the word after them.
+    const WITH_VALUE: [&str; 20] = [
+        "-c",
+        "--config",
+        "-m",
+        "--model",
+        "-p",
+        "--profile",
+        "-s",
+        "--sandbox",
+        "-a",
+        "--ask-for-approval",
+        "-C",
+        "--cd",
+        "-i",
+        "--image",
+        "--add-dir",
+        "--enable",
+        "--disable",
+        "--local-provider",
+        "--remote",
+        "--remote-auth-token-env",
+    ];
+    // The next word that is no option and no value of one.
+    let next = |from: usize| {
+        let mut i = from;
+        while let Some(w) = words.get(i) {
+            if !w.text.starts_with('-') {
+                return Some(i);
+            }
+            i += if WITH_VALUE.contains(&w.text.as_str()) {
+                2
+            } else {
+                1
+            };
+        }
+        None
+    };
+    let Some(command) = next(0).filter(|&i| words[i].text == "resume") else {
+        return Vec::new();
+    };
+    let last = (command + 1..words.len()).find(|&i| words[i].text == "--last");
+    // With --last, a word after it is a prompt.
+    let session = last.or_else(|| next(command + 1).filter(|&i| session_id_ok(&words[i].text)));
+    std::iter::once(command).chain(session).collect()
 }
 
 /// The agents a command can resume.
@@ -217,26 +299,30 @@ enum Agent {
     Codex,
 }
 
-/// Where the agent's program ends in `line`, and which agent it is: the
-/// first statement whose program is an agent, or a package runner that
-/// starts one.
-fn agent_in(line: &str) -> Option<(usize, Agent)> {
+/// Where the agent's program ends in `line`, which agent it is, and the words
+/// after it in its statement: the first statement whose program is an agent,
+/// or a package runner that starts one.
+fn agent_in(line: &str) -> Option<(usize, Agent, Vec<Word>)> {
     for statement in statements(line) {
-        let mut words = statement.iter();
-        let Some((first, end)) = words.next() else {
+        let Some(first) = statement.first() else {
             continue;
         };
-        if let Some(agent) = agent_named(first) {
-            return Some((*end, agent));
+        let found = |i: usize| {
+            let agent = agent_named(&statement[i].text)?;
+            Some((statement[i].end, agent, statement[i + 1..].to_vec()))
+        };
+        if let Some(agent) = found(0) {
+            return Some(agent);
         }
-        if is_package_runner(first) {
+        if is_package_runner(&first.text) {
             // `npx -y pkg`, `pnpm dlx pkg`, `bun x pkg`: the package is the
             // first word that is no option and no subcommand.
-            if let Some((package, end)) = words
-                .find(|(w, _)| !w.starts_with('-') && !matches!(w.as_str(), "x" | "dlx" | "exec"))
-                && let Some(agent) = agent_named(package)
-            {
-                return Some((*end, agent));
+            let package = (1..statement.len()).find(|&i| {
+                let w = statement[i].text.as_str();
+                !w.starts_with('-') && !matches!(w, "x" | "dlx" | "exec")
+            });
+            if let Some(agent) = package.and_then(found) {
+                return Some(agent);
             }
         }
     }
@@ -273,38 +359,51 @@ fn is_package_runner(word: &str) -> bool {
     )
 }
 
+/// One word of a line: its text without quotes, and where it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Word {
+    text: String,
+    start: usize,
+    end: usize,
+}
+
 /// The statements of a PowerShell line, each as its words with where each
-/// word ends in the line. Quotes hold a word together and are not part of
+/// word stands in the line. Quotes hold a word together and are not part of
 /// it; `;`, `|`, `&&` and `||` outside them end a statement, and `&` alone
 /// is the call operator, no word.
-fn statements(line: &str) -> Vec<Vec<(String, usize)>> {
-    let mut all: Vec<Vec<(String, usize)>> = vec![Vec::new()];
-    let mut word: Option<(String, usize)> = None;
+fn statements(line: &str) -> Vec<Vec<Word>> {
+    let mut all: Vec<Vec<Word>> = vec![Vec::new()];
+    let mut word: Option<Word> = None;
     let mut quote: Option<char> = None;
     let mut chars = line.char_indices().peekable();
-    let finish = |all: &mut Vec<Vec<(String, usize)>>, word: &mut Option<(String, usize)>| {
+    let finish = |all: &mut Vec<Vec<Word>>, word: &mut Option<Word>| {
         if let Some(w) = word.take()
             && let Some(statement) = all.last_mut()
         {
             statement.push(w);
         }
     };
+    let at = |start: usize| Word {
+        text: String::new(),
+        start,
+        end: start,
+    };
     while let Some((i, c)) = chars.next() {
         let after = i + c.len_utf8();
         if let Some(q) = quote {
-            let (text, end) = word.get_or_insert_with(|| (String::new(), after));
+            let w = word.get_or_insert_with(|| at(i));
             if c == q {
                 quote = None;
             } else {
-                text.push(c);
+                w.text.push(c);
             }
-            *end = after;
+            w.end = after;
             continue;
         }
         match c {
             '\'' | '"' => {
                 quote = Some(c);
-                word.get_or_insert_with(|| (String::new(), after)).1 = after;
+                word.get_or_insert_with(|| at(i)).end = after;
             }
             ';' | '|' => {
                 finish(&mut all, &mut word);
@@ -318,9 +417,9 @@ fn statements(line: &str) -> Vec<Vec<(String, usize)>> {
             }
             c if c.is_whitespace() => finish(&mut all, &mut word),
             c => {
-                let (text, end) = word.get_or_insert_with(|| (String::new(), after));
-                text.push(c);
-                *end = after;
+                let w = word.get_or_insert_with(|| at(i));
+                w.text.push(c);
+                w.end = after;
             }
         }
     }
@@ -513,6 +612,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_resumed_another_session_goes_and_nothing_else() {
+        for (command, resumed) in [
+            ("claude --continue", "claude --resume ID"),
+            ("claude -c --model opus", "claude --resume ID --model opus"),
+            ("claude --resume old-id", "claude --resume ID"),
+            (
+                "claude --model opus -r old-id 'go on'",
+                "claude --resume ID --model opus 'go on'",
+            ),
+            (
+                "claude --resume --model opus",
+                "claude --resume ID --model opus",
+            ),
+            ("claude --resume=old-id -p", "claude --resume ID -p"),
+            (
+                "claude 'talk about --continue'",
+                "claude --resume ID 'talk about --continue'",
+            ),
+            ("claude \"-c\"  -- -c", "claude --resume ID  -- -c"),
+            (
+                "claude; other --continue",
+                "claude --resume ID; other --continue",
+            ),
+            (
+                "$env:A='-c'; npx -y claude-code --continue | tee log",
+                "$env:A='-c'; npx -y claude-code --resume ID | tee log",
+            ),
+            ("codex resume --last", "codex resume ID"),
+            ("codex resume old-id --search", "codex resume ID --search"),
+            ("codex resume --last 'go on'", "codex resume ID 'go on'"),
+            (
+                "codex -c model=x resume --last",
+                "codex resume ID -c model=x",
+            ),
+            (
+                "codex -c resume=1 --search",
+                "codex resume ID -c resume=1 --search",
+            ),
+            (
+                "codex --continue 'resume it'",
+                "codex resume ID --continue 'resume it'",
+            ),
+        ] {
+            assert_eq!(resume_command(command, "ID"), resumed, "{command}");
+        }
+    }
+
     fn kept(resume: Option<&str>, window: u64, boot_id: u64) -> Kept {
         Kept {
             spawn: Spawn {
@@ -679,7 +826,7 @@ mod tests {
         let words = |line: &str| -> Vec<Vec<String>> {
             statements(line)
                 .into_iter()
-                .map(|s| s.into_iter().map(|(w, _)| w).collect())
+                .map(|s| s.into_iter().map(|w| w.text).collect())
                 .collect()
         };
         assert_eq!(
@@ -692,7 +839,7 @@ mod tests {
             ]
         );
         let line = r#"a "b c" d"#;
-        let ends: Vec<usize> = statements(line)[0].iter().map(|&(_, e)| e).collect();
+        let ends: Vec<usize> = statements(line)[0].iter().map(|w| w.end).collect();
         assert_eq!(ends, [1, 7, 9]);
     }
 
