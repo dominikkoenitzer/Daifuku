@@ -229,12 +229,22 @@ struct Daemon {
     /// that are still open, and what `daifuku restore` opens for each once it
     /// went, as after an answer to Windows Terminal's question.
     asked: std::collections::BTreeMap<u64, Spawn>,
+    /// The Windows Terminal process of each peer's window, and a watch on
+    /// each such process.
+    host_of: HashMap<u64, u32>,
+    hosts: HashMap<u32, process::Watch>,
+    /// The peers whose window just went, until it is known whether it was
+    /// closed or went with its Windows Terminal: that process, what `restore`
+    /// opens, and whether a sweep looked already.
+    went: Vec<(u32, Spawn, bool)>,
     /// The sessions of those two whose terminal has yet to show.
     openings: Vec<Opening>,
     /// Where the peers are kept across a restart of Windows, `None` when
     /// they are not: only the installed daemon keeps them, as with
     /// [`Daemon::state_file`].
     peers_file: Option<PathBuf>,
+    /// The last save of the peers failed, so the next sweep tries it again.
+    peers_unsaved: std::cell::Cell<bool>,
     borders: Option<BorderManager>,
     hotkeys: Hotkeys,
     elevated: bool,
@@ -419,6 +429,7 @@ pub fn run(config_override: Option<PathBuf>, state_dir: Option<PathBuf>) -> anyh
     // An install stops the daemon to replace it: the next one takes up its
     // fleets and agents from here.
     d.save(true);
+    d.save_again();
     d.unmark_all();
     if let Some(borders) = d.borders.take() {
         borders.stop();
@@ -453,8 +464,12 @@ impl Daemon {
             dormant_boot_id: 0,
             closed: Vec::new(),
             asked: std::collections::BTreeMap::new(),
+            host_of: HashMap::new(),
+            hosts: HashMap::new(),
+            went: Vec::new(),
             openings: Vec::new(),
             peers_file: None,
+            peers_unsaved: std::cell::Cell::new(false),
             borders: None,
             hotkeys: Hotkeys::default(),
             elevated,
@@ -1816,9 +1831,7 @@ impl Daemon {
         if let Some(p) = self.peers.iter().find(|p| p.window == w) {
             t.session_id.clone_from(&p.spawn.resume);
             t.directory = Some(p.spawn.directory.display().to_string());
-            // As keep_closed_peers keeps it: one a fleet kept only while that fleet resumes.
-            t.kept = p.spawn.resume.as_deref().is_some_and(peer::session_id_ok)
-                && (!p.spawn.adopted || self.resumes(p.spawn.fleet.as_deref()));
+            t.kept = self.restorable(&p.spawn);
             return (t, None);
         }
         let Some(session) = self
@@ -2331,6 +2344,8 @@ impl Daemon {
         );
         self.note_seen();
         self.note_shells(false);
+        self.note_hosts();
+        self.settle_went();
         // The config changed on disk: take it, as `daifuku reload` would.
         if stamp(&self.config_path) != self.config_stamp {
             tracing::info!("config file changed, reloading");
@@ -2393,6 +2408,7 @@ impl Daemon {
         }
         self.watch_idle();
         self.watch_saver();
+        self.save_again();
         self.save(false);
     }
 
@@ -2697,6 +2713,10 @@ impl Daemon {
         }
         let before = self.peers.len();
         let open = |w: u64| window::exists(w) && window::class(w) == WINDOW_CLASS;
+        let gone: Vec<u64> = self.peers.iter().map(|p| p.window).collect();
+        for w in gone.into_iter().filter(|&w| !open(w)) {
+            self.note_went(w);
+        }
         self.peers.retain(|p| open(p.window));
         let went: Vec<u64> = self.asked.keys().copied().filter(|&w| !open(w)).collect();
         for w in &went {
@@ -2721,6 +2741,7 @@ impl Daemon {
             f.forget(w);
         }
         let peers = self.peers.len();
+        self.note_went(w);
         self.peers.retain(|p| p.window != w);
         if self.keep_asked(w) || self.peers.len() != peers {
             self.save_peers();
@@ -3294,9 +3315,22 @@ impl Daemon {
         let written = serde_json::to_string_pretty(&kept)
             .map_err(std::io::Error::other)
             .and_then(|text| replace_file(file, &text, &self.saved_access));
-        if let Err(e) = written {
-            tracing::warn!(path = %file.display(), error = %e, "could not save the peers");
+        let failed = written.is_err();
+        if let Err(e) = written
+            && !self.peers_unsaved.get()
+        {
+            tracing::warn!(path = %file.display(), error = %e, "could not save the peers, trying again");
         }
+        self.peers_unsaved.set(failed);
+    }
+
+    /// Saves the peers and the tasks again where the last save failed, as
+    /// while a scanner or a backup tool held the file.
+    fn save_again(&self) {
+        if self.peers_unsaved.get() {
+            self.save_peers();
+        }
+        self.queue.save_again(&self.saved_access);
     }
 
     /// The fleet and the cell terminal `w` is in, if it is in one.
@@ -3523,12 +3557,78 @@ impl Daemon {
         }
     }
 
+    /// Watches the Windows Terminal process of every peer's window, so that
+    /// its end is known once the windows went.
+    fn note_hosts(&mut self) {
+        let peers = &self.peers;
+        self.host_of
+            .retain(|w, _| peers.iter().any(|p| p.window == *w));
+        for p in &self.peers {
+            let host = window::pid(p.window);
+            if host != 0
+                && self
+                    .host_of
+                    .insert(p.window, host)
+                    .is_none_or(|h| h != host)
+            {
+                if let std::collections::hash_map::Entry::Vacant(e) = self.hosts.entry(host)
+                    && let Some(watch) = process::Watch::open(host)
+                {
+                    e.insert(watch);
+                }
+            }
+        }
+        let (host_of, went) = (&self.host_of, &self.went);
+        self.hosts
+            .retain(|h, _| host_of.values().any(|x| x == h) || went.iter().any(|(x, ..)| x == h));
+    }
+
+    /// Notes the peer in window `w`, which is going, to see whether it went
+    /// with its Windows Terminal. One asked to close is kept already.
+    fn note_went(&mut self, w: u64) {
+        let Some(peer) = self.peers.iter().find(|p| p.window == w) else {
+            return;
+        };
+        if let Some(host) = self.host_of.remove(&w)
+            && !self.asked.contains_key(&w)
+            && self.restorable(&peer.spawn)
+        {
+            self.went.push((host, peer.spawn.clone(), false));
+        }
+    }
+
+    /// Keeps the peers whose Windows Terminal ended under them, by a fault or
+    /// an update, for `daifuku restore`, and lets go of the ones closed by
+    /// hand: see [`died`]. The process outlives its last window for a moment,
+    /// so each is looked at twice.
+    fn settle_went(&mut self) {
+        let went = std::mem::take(&mut self.went);
+        let mut kept = false;
+        for (host, spawn, looked) in &went {
+            let watch = self.hosts.get(host);
+            let ended = watch.is_some_and(process::Watch::ended);
+            let code = watch.and_then(process::Watch::exit_code);
+            let others = went.iter().filter(|(h, ..)| h == host).count();
+            if died(ended, code, others) {
+                tracing::info!(host, code, session = ?spawn.resume, "a terminal went with its Windows Terminal, kept for restore");
+                self.keep_closed(spawn.clone());
+                kept = true;
+            } else if !ended && !looked {
+                self.went.push((*host, spawn.clone(), true));
+            }
+        }
+        if kept {
+            self.save_peers();
+        }
+    }
+
     /// Whether a peer closed with its fleet is kept for `daifuku restore`:
     /// one with a session to resume, and one a fleet kept only while that
-    /// fleet resumes.
+    /// fleet resumes. Not known while the daemon runs on the built-in config,
+    /// so it is kept then, as [`Daemon::drop_unresumed`] does.
     fn restorable(&self, spawn: &Spawn) -> bool {
         spawn.resume.as_deref().is_some_and(peer::session_id_ok)
-            && (!spawn.adopted || self.resumes(spawn.fleet.as_deref()))
+            && (!spawn.adopted || self.on_defaults() || self.resumes(spawn.fleet.as_deref()))
     }
 
     /// Notes the peers among `asked`, terminals just asked to close with
@@ -3597,7 +3697,12 @@ impl Daemon {
                 .and_then(|w| self.fleet_of(w))
                 .filter(|name| self.config.fleet(name).is_some())
         });
-        let base = match &named {
+        // Opened again: from the one it took then, while there is one.
+        let took = spawn
+            .took
+            .as_ref()
+            .filter(|name| named.is_none() && self.config.fleet(name).is_some());
+        let base = match named.as_ref().or(took) {
             Some(name) => match self.config.fleet(name).cloned() {
                 Some(f) => f,
                 None => {
@@ -3664,7 +3769,9 @@ impl Daemon {
             .desk
             .spawn(&base, &self.config, spawn, self.elevated, &taken, &spot);
         // Kept with the fleet it took, so `restore` opens it in the same one.
+        // Unnamed, it is no terminal of that fleet but in a cell of it.
         let mut kept = Spawn {
+            took: (named.is_none() && !self.config.fleets.is_empty()).then(|| base.name.clone()),
             fleet: named,
             from: None,
             ..spawn.clone()
@@ -3674,6 +3781,8 @@ impl Daemon {
             record.slots[*slot] = Some(*window);
             let number = u32::try_from(slot + 1).unwrap_or(u32::MAX);
             kept.cell = Some(peer::Cell::At(number));
+            kept.fleet = Some(record.name.clone());
+            kept.took = None;
             in_fleet = Some((record.name.clone(), number));
         }
         self.keep_fleet(record, &before);
@@ -4244,6 +4353,13 @@ pub(crate) fn shells_in(all: &HashMap<u32, process::Proc>) -> Vec<u32> {
 /// holds on to it, and is no longer listed.
 fn same_process(mark: &str, now: Option<&str>, listed: bool) -> bool {
     listed && now.is_none_or(|m| m == mark)
+}
+
+/// Whether the windows of a Windows Terminal that `gone` at the same moment
+/// went because it did: it `ended`, with an error, or with two windows and
+/// more. One window that went and took it along was its last, closed by hand.
+const fn died(ended: bool, code: Option<u32>, gone: usize) -> bool {
+    ended && (gone > 1 || matches!(code, Some(c) if c != 0))
 }
 
 /// How long the daemon waits for `daifuku console-window`.
@@ -6967,6 +7083,150 @@ mod tests {
         assert!(still.closed.is_empty());
         let went = read(&[]);
         assert_eq!(sessions(&went.closed), ["asked", "stopped"]);
+    }
+
+    /// A daemon with a peer in each of `n` windows of one Windows Terminal,
+    /// the process `host`.
+    fn hosted(n: u64, host: u32) -> (Daemon, Vec<u64>, tempfile::Folder) {
+        let folder = tempfile::Folder::new();
+        let mut d = daemon();
+        d.peers_file = Some(folder.0.join("peers.json"));
+        d.hosts.insert(host, process::Watch::open(host).unwrap());
+        let windows: Vec<u64> = (0..n).map(|i| 0x7fff_ff10 + i).collect();
+        for &window in &windows {
+            d.host_of.insert(window, host);
+            d.peers.push(Peer {
+                window,
+                spawn: kept(Some(&format!("s{window:x}")), window, 0).spawn,
+            });
+        }
+        (d, windows, folder)
+    }
+
+    #[test]
+    fn terminals_that_went_with_their_windows_terminal_are_kept() {
+        let mut host = sleeper();
+        let (mut d, windows, _folder) = hosted(3, host.id());
+        for &w in &windows {
+            d.window_destroyed(w);
+        }
+        assert!(d.peers.is_empty() && d.closed.is_empty());
+        // The process outlives its windows by a moment.
+        d.settle_went();
+        assert!(d.closed.is_empty());
+        let _ = host.kill();
+        let _ = host.wait();
+        d.settle_went();
+        assert_eq!(d.closed.len(), 3);
+        assert_eq!(waiting_in_file(&d).len(), 3);
+    }
+
+    #[test]
+    fn a_terminal_closed_by_hand_is_let_go_also_as_the_last_one() {
+        // One of three: the process runs on.
+        let mut host = sleeper();
+        let (mut d, windows, _folder) = hosted(3, host.id());
+        d.window_destroyed(windows[0]);
+        d.settle_went();
+        d.settle_went();
+        assert!(d.closed.is_empty() && d.went.is_empty());
+        let _ = host.kill();
+        let _ = host.wait();
+        // The last one takes the process along, which ends well; one that
+        // ends with an error took the window along.
+        assert!(!died(true, Some(0), 1) && !died(true, None, 1));
+        assert!(died(true, Some(0xc000_0005), 1));
+        assert!(died(true, Some(0), 2));
+        assert!(!died(false, None, 3));
+    }
+
+    #[test]
+    fn a_save_that_failed_is_tried_again_and_a_file_to_leave_alone_is_not() {
+        let folder = tempfile::Folder::new();
+        let mut d = daemon();
+        // A folder that is not there yet, as a file that is held.
+        let dir = folder.0.join("later");
+        d.peers_file = Some(dir.join("peers.json"));
+        d.queue.file = Some(dir.join("tasks.json"));
+        d.peers.push(Peer {
+            window: 9,
+            spawn: kept(Some("s"), 9, 0).spawn,
+        });
+        d.save_peers();
+        d.queue.save(&d.saved_access);
+        std::fs::create_dir(&dir).unwrap();
+        d.save_again();
+        assert!(dir.join("peers.json").is_file());
+        assert!(dir.join("tasks.json").is_file());
+        std::fs::remove_file(dir.join("peers.json")).unwrap();
+        d.save_again();
+        assert!(!dir.join("peers.json").exists(), "written, so left alone");
+        // One that did not read is not written over by a later try either.
+        d.peers_unsaved.set(true);
+        d.peers_file = None;
+        d.save_again();
+        assert!(!dir.join("peers.json").exists());
+    }
+
+    #[test]
+    fn a_terminal_opened_without_a_fleet_named_is_opened_as_the_same_one_again() {
+        let config = r#"{"fleets":[{"name":"crew","count":2,"hotkey":null}]}"#;
+        let fresh = |cell| Spawn {
+            directory: std::env::temp_dir(),
+            resume: Some("s".into()),
+            cell,
+            ..Spawn::default()
+        };
+        // In a cell, it is one of the fleet's, whose key opens it again.
+        let (mut d, _) = with_snaps(config);
+        d.spawn(&fresh(Some(peer::Cell::Free)), false);
+        let crew = &d.peers[0].spawn;
+        assert_eq!((crew.fleet.as_deref(), &crew.took), (Some("crew"), &None));
+        // Beside it, it is not, and gets none of its tasks.
+        let (mut d, _) = with_snaps(config);
+        let area = Some(daifuku_core::config::Area::Left);
+        d.spawn(
+            &Spawn {
+                area,
+                ..fresh(None)
+            },
+            false,
+        );
+        let loose = d.peers[0].spawn.clone();
+        assert_eq!((&loose.fleet, loose.took.as_deref()), (&None, Some("crew")));
+        assert_eq!(d.fleet_of(d.peers[0].window), None);
+        // With another fleet first by then, it still opens as `crew`, and
+        // once that is gone as the first one.
+        for (fleets, takes) in [
+            (
+                r#"{"name":"lead","hotkey":null},{"name":"crew","hotkey":null}"#,
+                "crew",
+            ),
+            (r#"{"name":"lead"}"#, "lead"),
+        ] {
+            let (mut d, _) = with_snaps(&format!(r#"{{"fleets":[{fleets}]}}"#));
+            d.spawn(&loose, true);
+            assert_eq!(d.peers[0].spawn.took.as_deref(), Some(takes));
+        }
+    }
+
+    #[test]
+    fn what_a_fleet_kept_stays_when_it_closes_on_the_built_in_config() {
+        let mut d = daemon();
+        assert!(
+            d.on_defaults(),
+            "as after a start with a mistake in the file"
+        );
+        let spawn = Spawn {
+            fleet: Some("crew".into()),
+            adopted: true,
+            ..kept(Some("s"), 9, 0).spawn
+        };
+        let window = 0x7fff_fff1;
+        d.peers.push(Peer { window, spawn });
+        assert!(d.stop_plan(window).0.kept);
+        d.keep_closed_peers(&[window]);
+        assert_eq!(sessions(&d.closed), ["s"]);
     }
 
     #[test]

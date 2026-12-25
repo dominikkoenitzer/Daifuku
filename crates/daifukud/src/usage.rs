@@ -251,12 +251,19 @@ impl Book {
     }
 }
 
+/// How far apart two reports may put the reset of one window, in seconds.
+const SAME: u64 = 60;
+
 /// What a report says of a window `length` seconds long, else what was
 /// known: a terminal that still shows the window before the one known keeps
-/// the newer numbers.
+/// the newer numbers. Within one window use only rises, so a lower number is
+/// an old one that an idle terminal shows again.
 fn newer(reported: Option<Window>, known: Option<Window>, length: u64) -> Option<Window> {
     match (reported, known) {
         (Some(r), Some(k)) if k.resets_at > r.resets_at.saturating_add(length / 2) => Some(k),
+        (Some(r), Some(k)) if k.resets_at.abs_diff(r.resets_at) < SAME && k.used > r.used => {
+            Some(k)
+        }
         (r, k) => r.or(k),
     }
 }
@@ -336,6 +343,39 @@ mod tests {
         assert_eq!(work.seven_day.unwrap().used, 20);
         assert!(work.warning);
         assert_eq!(b.folder_of(7), Some(r"C:\Users\me\.claude-work"));
+    }
+
+    #[test]
+    fn an_old_number_shown_again_lifts_no_stop_and_repeats_no_event() {
+        let config = Config::from_json(
+            r#"{"accounts":{"work":{"claude":"C:\\Users\\me\\.claude-work",
+                "stop_at":[{"share":75}]}}}"#,
+        )
+        .unwrap();
+        let folder = r"C:\Users\me\.claude-work";
+        let time = LocalTime {
+            now: NOW + 20,
+            weekday: 0,
+            minute: 600,
+        };
+        let mut b = Book::default();
+        let mut events = Vec::new();
+        let mut used = Vec::new();
+        for n in [60, 80, 30, 81, 30, 82] {
+            b.note(&report(folder, Some(n), None), None, stamp(NOW));
+            events.extend(b.watch(&config, time));
+            used.push(b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used);
+        }
+        assert_eq!(used, [60, 80, 80, 81, 81, 82]);
+        assert_eq!(events.len(), 1, "the stop is told once: {events:?}");
+        // The next window starts low again.
+        let mut next = report(folder, Some(3), None);
+        next.usage.five_hour.as_mut().unwrap().resets_at += FIVE_HOURS;
+        assert!(b.note(&next, None, stamp(NOW)));
+        assert_eq!(
+            b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used,
+            3
+        );
     }
 
     #[test]

@@ -1709,6 +1709,7 @@ fn spawn_request(
         .transpose()
         .map_err(|e| e.to_string())?;
     let spawn = daifuku_core::peer::Spawn {
+        took: None,
         directory,
         label,
         resume,

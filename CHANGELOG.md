@@ -37,6 +37,18 @@
 - On a PC with several users, Daifuku no longer runs a config that another
   account may change: that person could choose what it starts as you. It runs
   on the defaults and says why; `daifuku install` makes the config yours.
+- An idle terminal that shows an old usage number again no longer lifts a
+  `stop_at` stop or a warning, nor repeats its event.
+- A daemon that a hook or a command starts from inside `daifuku group` or
+  `daifuku heavy` no longer ends with that terminal. Any program that asks
+  Windows to leave such a group may now, and then does not end with it.
+- When Windows Terminal itself ends, by a fault or an update, the sessions in
+  its terminals are kept for `daifuku restore`.
+- Saving the kept terminals or the tasks is tried again when it failed.
+- A terminal `daifuku spawn` opened without `--fleet` is opened again from the
+  same fleet, and in a cell by that fleet's key.
+- Closing a fleet with `resume` keeps its sessions also while the config has a
+  mistake.
 
 ## 0.4.6, 2026-12-24
 

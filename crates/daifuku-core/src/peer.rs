@@ -111,6 +111,10 @@ pub struct Spawn {
     /// [`from`]: Spawn::from
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet: Option<String>,
+    /// With no fleet named, the one it took when it was opened, so it takes
+    /// the same account again when the config lists another one first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took: Option<String>,
     /// The terminal window `daifuku spawn` ran in, so a peer an agent opens
     /// without naming a fleet takes the agent's own, and with it the
     /// agent's account.

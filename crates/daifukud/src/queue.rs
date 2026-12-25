@@ -91,6 +91,8 @@ pub struct Queue {
     /// Where the claims are kept across a restart, `None` when they are not,
     /// as for the daemon's other state.
     pub file: Option<PathBuf>,
+    /// The last save failed, so the next look tries it again.
+    unsaved: std::cell::Cell<bool>,
     /// Claims, as backlog key and task id, whose task the last read of its
     /// backlog did not list. One such read may be a file caught halfway
     /// through a rewrite; a claim goes only when the next read agrees.
@@ -269,16 +271,27 @@ impl Queue {
         }
     }
 
+    /// [`Queue::save`] again when the last one failed.
+    pub fn save_again(&self, sddl: &str) {
+        if self.unsaved.get() {
+            self.save(sddl);
+        }
+    }
+
     /// Writes [`Queue::file`], made with the access list `sddl` as the saved
-    /// state is.
+    /// state is. A failure is logged once, until one works again.
     pub fn save(&self, sddl: &str) {
         let Some(file) = &self.file else { return };
         let written = serde_json::to_string_pretty(&self.claims)
             .map_err(std::io::Error::other)
             .and_then(|text| crate::daemon::replace_file(file, &text, sddl));
-        if let Err(e) = written {
-            tracing::warn!(path = %file.display(), error = %e, "could not save the tasks");
+        let failed = written.is_err();
+        if let Err(e) = written
+            && !self.unsaved.get()
+        {
+            tracing::warn!(path = %file.display(), error = %e, "could not save the tasks, trying again");
         }
+        self.unsaved.set(failed);
     }
 }
 
