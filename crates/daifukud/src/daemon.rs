@@ -1131,6 +1131,11 @@ impl Daemon {
     /// agent, which got nothing at its stop, told as idle.
     fn settle_backlogs(&mut self) {
         self.queue.next_look();
+        // Another file is named only by a config read anew, which says so; to
+        // look on every sweep would read both files each time.
+        if self.idle_stale {
+            self.follow_backlogs();
+        }
         let files = self.queue.files();
         self.claim_stamps.retain(|f, _| files.contains(f));
         let mut read = self.queue.in_doubt();
@@ -3654,13 +3659,15 @@ impl Daemon {
     }
 
     /// Notes the peer in window `w`, which is going, to see whether it went
-    /// with its Windows Terminal. One asked to close is kept already.
+    /// with its Windows Terminal. One asked to close is kept already, and one
+    /// whose agent ended before has nothing left to open again.
     fn note_went(&mut self, w: u64) {
         let Some(peer) = self.peers.iter().find(|p| p.window == w) else {
             return;
         };
         if let Some(host) = self.host_of.remove(&w)
             && !self.asked.contains_key(&w)
+            && !self.left.contains_key(&w)
             && self.restorable(&peer.spawn)
         {
             self.went.push((host, peer.spawn.clone(), false));
@@ -5238,6 +5245,13 @@ mod tests {
         let new = old.with_file_name("TASKS.md");
         std::fs::rename(&old, &new).unwrap();
         c.d.config.fleets[0].backlog = Some(new.clone());
+        c.d.idle_stale = false;
+        c.d.settle_backlogs();
+        assert_eq!(c.d.queue.claims_in(&new).count(), 0);
+        // The config says so as it is read, and no agent has to stop.
+        c.d.idle_stale = true;
+        c.d.settle_backlogs();
+        assert_eq!(c.d.queue.claims_in(&new).count(), 1);
         assert_eq!(c.d.queues()[0].next.as_deref(), Some("A2"));
         assert_eq!(c.d.queue.claims_in(&new).count(), 1);
         // Marked done there, its agent gets the next one.
@@ -7304,6 +7318,31 @@ mod tests {
         d.settle_went();
         assert_eq!(d.closed.len(), 3);
         assert_eq!(waiting_in_file(&d).len(), 3);
+    }
+
+    #[test]
+    fn terminals_that_closed_because_their_agents_ended_are_not_kept() {
+        let mut host = sleeper();
+        let (mut d, windows, _folder) = hosted(2, host.id());
+        for &w in &windows {
+            d.left.insert(
+                w,
+                Left {
+                    chain: Vec::new(),
+                    wait: Leaving::Asked(std::time::Instant::now()),
+                },
+            );
+        }
+        // The last two of their Windows Terminal, which ends with them.
+        d.window_destroyed(windows[0]);
+        d.settle_went();
+        d.window_destroyed(windows[1]);
+        let _ = host.kill();
+        let _ = host.wait();
+        d.settle_went();
+        d.settle_went();
+        assert!(d.closed.is_empty(), "{:?}", d.closed);
+        assert!(waiting_in_file(&d).is_empty());
     }
 
     #[test]

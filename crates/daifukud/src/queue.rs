@@ -189,12 +189,14 @@ impl Queue {
     pub fn in_doubt(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = Vec::new();
         for c in &self.claims {
-            let key = folder_key(&c.backlog);
-            let due = |(k, id, look): &(Vec<String>, String, u64)| {
-                *k == key && *id == c.id && look + 2 == self.look
-            };
-            if self.missing.iter().any(due) && !paths.contains(&c.backlog) {
-                paths.push(c.backlog.clone());
+            for file in std::iter::once(&c.backlog).chain(&c.was) {
+                let key = folder_key(file);
+                let due = |(k, id, look): &(Vec<String>, String, u64)| {
+                    *k == key && *id == c.id && look + 2 == self.look
+                };
+                if self.missing.iter().any(due) && !paths.contains(file) {
+                    paths.push(file.clone());
+                }
             }
         }
         paths
@@ -216,17 +218,35 @@ impl Queue {
     }
 
     /// Takes over what the backlog at `path`, which claims moved away from,
-    /// says is finished. True when anything is.
+    /// says is finished, or does not list on two reads as [`Queue::settle`]
+    /// counts them. True when anything is.
     pub fn finish(&mut self, path: &Path, backlog: &Backlog) -> bool {
+        if backlog.tasks.is_empty() {
+            return false;
+        }
         let key = folder_key(path);
         let mut changed = false;
         for c in &mut self.claims {
             let told = c.was.as_ref().is_some_and(|w| folder_key(w) == key);
-            let done = |t: &&Task| t.id == c.id && t.is_finished();
-            if told && !c.over && backlog.tasks.iter().any(|t| done(&t)) {
-                c.over = true;
-                changed = true;
+            if !told || c.over {
+                continue;
             }
+            let seen = |(k, id, _): &(Vec<String>, String, u64)| *k == key && *id == c.id;
+            let first = self.missing.iter().position(seen);
+            let over = match backlog.tasks.iter().find(|t| t.id == c.id) {
+                Some(task) => task.is_finished(),
+                None => first.is_some_and(|i| self.missing[i].2 + 1 < self.look),
+            };
+            let listed = backlog.tasks.iter().any(|t| t.id == c.id);
+            match first {
+                Some(i) if over || listed => {
+                    self.missing.swap_remove(i);
+                }
+                None if !listed => self.missing.push((key.clone(), c.id.clone(), self.look)),
+                _ => {}
+            }
+            c.over = over;
+            changed |= over;
         }
         changed
     }
@@ -281,7 +301,11 @@ impl Queue {
                         before.is_some() && before == line(&read(to), &c.id)
                     };
                     if (there.is_none() || same()) && !taken(&all, to, &c.id) {
-                        c.was = there.is_some().then(|| c.backlog.clone());
+                        // The one its agent was told of, however often it
+                        // moves on.
+                        if c.was.is_none() && there.is_some() {
+                            c.was = Some(c.backlog.clone());
+                        }
                         c.backlog.clone_from(to);
                         changed = true;
                     }
@@ -677,6 +701,38 @@ mod tests {
         let next = backlog(TEXT);
         assert_eq!(q.next(Path::new(NEW), &next).unwrap().id, "A2");
         assert!(!q.finish(Path::new(FILE), &backlog(&done)), "said once");
+
+        // Taken out there instead, and after a second move.
+        let mut q = Queue::default();
+        q.claim(Claim {
+            fleet: Some("crew".into()),
+            ..claim("A1", 7, "s1")
+        });
+        q.follow(&fleets, |_| Some(Ok(backlog(TEXT))));
+        let third = [("crew".to_owned(), PathBuf::from(r"D:\third\BACKLOG.md"))];
+        q.follow(&third, |_| Some(Ok(backlog(TEXT))));
+        assert_eq!(q.claims[0].was.as_deref(), Some(Path::new(FILE)));
+        let out = TEXT.replace("A1", "Z9");
+        assert!(!q.finish(Path::new(FILE), &backlog(&out)), "one read");
+        q.next_look();
+        assert!(!q.finish(Path::new(FILE), &backlog(&out)), "right after");
+        q.next_look();
+        assert_eq!(q.in_doubt(), [PathBuf::from(FILE)]);
+        assert!(!q.finish(Path::new(FILE), &backlog("")), "cut short");
+        assert!(q.finish(Path::new(FILE), &backlog(&out)));
+        assert!(q.held(7, "s1", |_| true).is_none());
+        // Back in between: it starts over.
+        let mut q = Queue::default();
+        q.claim(Claim {
+            was: Some(PathBuf::from(FILE)),
+            backlog: PathBuf::from(NEW),
+            ..claim("A1", 7, "s1")
+        });
+        assert!(!q.finish(Path::new(FILE), &backlog(&out)));
+        assert!(!q.finish(Path::new(FILE), &backlog(TEXT)));
+        q.next_look();
+        q.next_look();
+        assert!(!q.finish(Path::new(FILE), &backlog(&out)));
     }
 
     #[test]

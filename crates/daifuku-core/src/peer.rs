@@ -210,8 +210,14 @@ pub fn resume_command(command: &str, id: &str) -> String {
     let mut out = format!("{}{resume}", &command[..end]);
     let mut at = end;
     for i in gone {
-        // With the space before it.
-        out.push_str(command[at..rest[i].start].trim_end());
+        // With the space before it, and the backtick that carried the line on
+        // to it.
+        let kept = &command[at..rest[i].start];
+        let mut text = kept.trim_end();
+        if kept[text.len()..].contains('\n') {
+            text = text.strip_suffix('`').unwrap_or(text).trim_end();
+        }
+        out.push_str(text);
         at = rest[i].end;
     }
     out.push_str(&command[at..]);
@@ -695,7 +701,11 @@ mod tests {
                 "claude --resume ID --verbose",
             ),
             ("claude\nother -c", "claude --resume ID\nother -c"),
-            ("claude `\n  -c", "claude --resume ID `"),
+            ("claude `\n  -c", "claude --resume ID"),
+            (
+                "claude `\n  -c `\n  --model x",
+                "claude --resume ID `\n  --model x",
+            ),
             (
                 "codex -c resume=1 --search",
                 "codex resume ID -c resume=1 --search",
