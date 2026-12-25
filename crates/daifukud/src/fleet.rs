@@ -470,10 +470,10 @@ fn start_one(
     record: &OpenFleet,
 ) -> anyhow::Result<Option<u64>> {
     let before = terminals();
-    let shells = launch
-        .group
-        .is_some()
-        .then(|| crate::daemon::shells_in(&daifuku_win::process::snapshot()));
+    // A plain shell without variables runs in no group, whatever was asked.
+    let grouped =
+        launch.group.is_some() && (launch.command.is_some() || !launch.environment.is_empty());
+    let shells = grouped.then(|| crate::daemon::shells_in(&daifuku_win::process::snapshot()));
     let r = if admin || !elevated {
         terminal::open(wt, launch)
     } else {
@@ -878,7 +878,7 @@ fn wait_for_new(
             shown,
             elevation,
             Duration::ZERO,
-            |_| Whose::Unknown,
+            |_, _| Whose::Unknown,
         ),
         Some(before_it) => wait_among(
             terminals,
@@ -911,10 +911,11 @@ enum Whose {
 }
 
 impl Whose {
-    /// Told by the names of the shells that run in the window.
-    fn of(shells: &[String]) -> Self {
+    /// Told by the names of the shells that run in the window and came with
+    /// the launch or after it, and by whether an `old` one does.
+    fn of(shells: &[String], old: bool) -> Self {
         if shells.is_empty() {
-            Self::Unknown
+            if old { Self::Other } else { Self::Unknown }
         } else if shells.iter().any(|s| s.eq_ignore_ascii_case(GROUP)) {
             Self::Ours
         } else {
@@ -928,22 +929,27 @@ const GROUP: &str = "daifuku.exe";
 
 /// Asks whose a window is, for a launch when the shells `before` ran. Which
 /// window a shell is in takes a helper program to find out, so that is asked
-/// once for each shell and window.
-fn whose_since(before: Vec<u32>) -> impl FnMut(u64) -> Whose {
+/// once for each shell and window. A window still without a new shell after
+/// [`PROOF_WAIT`] may hold an old one, as a tab a person dragged out does.
+fn whose_since(before: Vec<u32>) -> impl FnMut(u64, Duration) -> Whose {
     let mut asked: BTreeMap<(u32, u64), bool> = BTreeMap::new();
-    move |w| {
+    move |w, waited| {
         let all = daifuku_win::process::snapshot();
-        let shells: Vec<String> = crate::daemon::shells_in(&all)
+        let mut here = |pid: u32| {
+            *asked
+                .entry((pid, w))
+                .or_insert_with(|| crate::daemon::in_terminal(pid, w))
+        };
+        let (old, new): (Vec<u32>, Vec<u32>) = crate::daemon::shells_in(&all)
             .into_iter()
-            .filter(|pid| !before.contains(pid))
-            .filter(|&pid| {
-                *asked
-                    .entry((pid, w))
-                    .or_insert_with(|| crate::daemon::in_terminal(pid, w))
-            })
+            .partition(|pid| before.contains(pid));
+        let new: Vec<String> = new
+            .into_iter()
+            .filter(|&pid| here(pid))
             .map(|pid| all[&pid].name.clone())
             .collect();
-        Whose::of(&shells)
+        let old = new.is_empty() && waited >= PROOF_WAIT && old.into_iter().any(here);
+        Whose::of(&new, old)
     }
 }
 
@@ -967,7 +973,7 @@ fn wait_among(
     shown: impl Fn(u64) -> bool,
     elevation: impl Fn(u64) -> Option<bool>,
     patience: Duration,
-    mut whose: impl FnMut(u64) -> Whose,
+    mut whose: impl FnMut(u64, Duration) -> Whose,
 ) -> Option<u64> {
     let start = Instant::now();
     let mut seen: BTreeMap<u64, Instant> = BTreeMap::new();
@@ -976,11 +982,8 @@ fn wait_among(
             .into_iter()
             .filter(|&w| launched(w, before, record, elevated, &shown, &elevation))
             .map(|w| {
-                (
-                    w,
-                    whose(w),
-                    seen.entry(w).or_insert_with(Instant::now).elapsed(),
-                )
+                let waited = seen.entry(w).or_insert_with(Instant::now).elapsed();
+                (w, whose(w, waited), waited)
             })
             .collect();
         if let Some(w) = ours_of(&new, patience) {
@@ -1152,7 +1155,7 @@ mod tests {
             |_| true,
             |_| Some(false),
             Duration::ZERO,
-            |_| Whose::Unknown,
+            |_, _| Whose::Unknown,
         );
         assert_eq!(found, Some(new.0));
         assert!(window::is_marked(new.0));
@@ -1209,12 +1212,13 @@ mod tests {
     fn a_window_is_the_launch_s_when_its_shell_runs_in_a_group() {
         let of = |names: &[&str]| {
             let names: Vec<String> = names.iter().map(|&n| n.to_owned()).collect();
-            Whose::of(&names)
+            Whose::of(&names, false)
         };
         assert_eq!(of(&["Daifuku.exe"]), Whose::Ours);
         assert_eq!(of(&["pwsh.exe"]), Whose::Other);
         assert_eq!(of(&["pwsh.exe", "daifuku.exe"]), Whose::Ours);
         assert_eq!(of(&[]), Whose::Unknown);
+        assert_eq!(Whose::of(&[], true), Whose::Other, "a tab dragged out");
     }
 
     #[test]
@@ -1237,7 +1241,7 @@ mod tests {
             |_| true,
             |_| Some(false),
             PROOF_WAIT,
-            |w| {
+            |w, _| {
                 if w == ours.0 {
                     Whose::Ours
                 } else {

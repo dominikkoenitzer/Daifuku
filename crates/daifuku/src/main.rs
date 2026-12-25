@@ -1436,7 +1436,7 @@ fn read_reply(reply: &str) -> Result<daifuku_core::protocol::Response, String> {
 /// is busy with another command is asked again for a few seconds.
 #[cfg(windows)]
 fn status_cmd(json: bool) -> ExitCode {
-    use daifuku_core::protocol::to_line;
+    use daifuku_core::protocol::{Response, WAS_BUSY, to_line};
     use daifuku_win::pipe::{Pipe, send};
 
     /// How often a busy daemon is asked, two seconds each.
@@ -1451,6 +1451,15 @@ fn status_cmd(json: bool) -> ExitCode {
     let mut asked = 1;
     loop {
         let e = match send(Pipe::Control, &line, std::time::Duration::from_secs(2)) {
+            // Taken up too late: busy as well, only said by the daemon.
+            Ok(Some(reply))
+                if matches!(
+                    read_reply(&reply),
+                    Ok(Response::Error { message }) if message == WAS_BUSY
+                ) =>
+            {
+                return control_failed(json, ErrorCode::Ipc, WAS_BUSY);
+            }
             Ok(Some(reply)) => return answer(&reply, &request, json),
             Ok(None) => {
                 return control_failed(json, ErrorCode::Ipc, "the daemon did not answer");

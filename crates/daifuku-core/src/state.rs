@@ -500,7 +500,8 @@ impl<W: Ord + Copy> Agents<W> {
 
     /// Whether an event was sent before one already applied for its session,
     /// or before its session ended: it arrived late and is old news.
-    fn is_late(&self, event: &HookEvent) -> bool {
+    #[must_use]
+    pub fn is_late(&self, event: &HookEvent) -> bool {
         let Some(at) = event.daifuku_at else {
             return false;
         };

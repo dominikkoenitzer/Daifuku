@@ -34,6 +34,10 @@ use crate::{queue, usage};
 /// likes; past this, new ones are ignored instead of growing the map forever.
 const MAX_SESSIONS: usize = 512;
 
+/// The most sessions of one agent process kept as displaced. More than a
+/// person leaves behind in one terminal without a word.
+const MAX_DISPLACED: usize = 8;
+
 /// The built-in demo fleet's name.
 const DEMO: &str = "demo";
 
@@ -180,12 +184,13 @@ struct Daemon {
     /// killed: nothing else would tell the daemon.
     agent_processes: std::collections::HashMap<u32, AgentProcess>,
     /// The sessions taken for ones an agent runs inside its own, as `claude
-    /// -p` in a tool, whose hooks named the outer agent's process, and that
-    /// process. See [`Daemon::is_inner`].
-    inner: std::collections::BTreeMap<String, u32>,
-    /// By agent process, the session that another one took the place of
-    /// without a word that it ended: it has the place back once it reports.
-    displaced: std::collections::HashMap<u32, String>,
+    /// -p` in a tool, whose hooks named the outer agent's process: that
+    /// process, and whether it reported a prompt. See [`Daemon::is_inner`].
+    inner: std::collections::BTreeMap<String, (u32, bool)>,
+    /// By agent process, the sessions that another one took the place of
+    /// without a word that they ended, at most [`MAX_DISPLACED`]: each has
+    /// the place back once it reports.
+    displaced: std::collections::HashMap<u32, Vec<String>>,
     /// The agents of the terminals Daifuku opened to run one, by process.
     residents: std::collections::HashMap<u32, Resident>,
     /// The terminals Daifuku opened whose agent ended, by window, until
@@ -760,13 +765,14 @@ impl Daemon {
     /// and neither the terminal's state nor its kept session is its own.
     ///
     /// Told by the processes above `agent`: one that is an agent of this
-    /// terminal, still running, at work or not. An inner agent without a
+    /// terminal, still running, at work or not. The terminal's own shell is
+    /// none, though an agent's very first hook can name it. An inner agent without a
     /// console of its own to show has hooks that name the outer one's process
     /// instead. An agent that starts over in its process says so (`clear`,
     /// `resume`), and any other new session there may be an inner one. That
-    /// one takes the place only with a prompt while the other rests, and the
-    /// other has it back with its next report: `claude -p` reports a prompt
-    /// too, so a prompt alone tells nothing.
+    /// one takes the place only with a prompt while the other rests, or with
+    /// its second one, and the other has it back with its next report:
+    /// `claude -p` reports a prompt too, but only one.
     fn is_inner(
         &mut self,
         w: u64,
@@ -788,8 +794,13 @@ impl Daemon {
                 .find(|s| *s != session && self.agents.session_window(s) == Some(w))
                 .cloned()
         };
-        let above = sender.iter().skip_while(|&&p| p != pid).skip(1);
-        if above.filter(|&&p| p != pid).any(|&p| other(p).is_some()) {
+        let terminal = window::pid(w);
+        let above = sender.iter().position(|&p| p == pid).map_or(0, |i| i + 1);
+        let outside = (above..sender.len()).any(|i| {
+            let shell = sender.get(i + 1) == Some(&terminal);
+            sender[i] != pid && !shell && other(sender[i]).is_some()
+        });
+        if outside {
             if event.hook_event_name == "SessionEnd" {
                 self.inner.remove(session);
             }
@@ -803,6 +814,10 @@ impl Daemon {
         if self.agents.knows(session) {
             return false;
         }
+        // Old news of a session that ended.
+        if self.agents.is_late(event) {
+            return true;
+        }
         let Some(outer) = other(pid) else {
             self.inner.remove(session);
             return false;
@@ -813,26 +828,35 @@ impl Daemon {
             self.inner.remove(session);
             return false;
         }
-        if self.displaced.get(&pid).is_some_and(|s| s == session) {
-            self.displaced.remove(&pid);
+        if let Some(left) = self.displaced.get_mut(&pid)
+            && let Some(i) = left.iter().position(|s| s == session)
+        {
+            left.remove(i);
             self.agents.forget_session(&outer);
-            self.inner.insert(outer, pid);
+            self.inner.insert(outer, (pid, true));
             return false;
         }
         let rests = matches!(
             self.agents.session_state(&outer),
             Some(AgentState::Done | AgentState::Failed)
         );
-        if rests && event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none() {
+        let prompt = event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none();
+        let prompted = self.inner.get(session).is_some_and(|&(_, p)| p);
+        if prompt && (rests || prompted) {
             self.inner.remove(session);
             self.agents.forget_session(&outer);
-            self.displaced.insert(pid, outer);
+            let left = self.displaced.entry(pid).or_default();
+            if left.len() == MAX_DISPLACED {
+                left.remove(0);
+            }
+            left.push(outer);
             return false;
         }
         if event.hook_event_name == "SessionEnd" {
             self.inner.remove(session);
         } else if self.inner.len() < MAX_SESSIONS {
-            self.inner.insert(session.to_owned(), pid);
+            self.inner
+                .insert(session.to_owned(), (pid, prompt || prompted));
         }
         true
     }
@@ -2049,7 +2073,7 @@ impl Daemon {
         self.agent_processes
             .retain(|_, a| a.sessions.iter().any(|s| agents.knows(s)));
         let known = &self.agent_processes;
-        self.inner.retain(|_, pid| known.contains_key(pid));
+        self.inner.retain(|_, (pid, _)| known.contains_key(pid));
         self.displaced.retain(|pid, _| known.contains_key(pid));
         if forgot {
             self.note_states();
@@ -2402,6 +2426,7 @@ impl Daemon {
                     pid,
                     mark: a.mark.clone()?,
                     sessions: a.sessions.iter().cloned().collect(),
+                    displaced: self.displaced.get(&pid).cloned().unwrap_or_default(),
                 })
             })
             .collect();
@@ -2497,6 +2522,9 @@ impl Daemon {
                 Some(mut a) if !known.is_empty() => {
                     a.sessions.extend(known);
                     self.agent_processes.insert(p.pid, a);
+                    if !p.displaced.is_empty() {
+                        self.displaced.insert(p.pid, p.displaced);
+                    }
                 }
                 Some(_) => {}
                 // Running, but not this daemon's to watch.
@@ -4781,6 +4809,91 @@ mod tests {
         assert_eq!(c.state(), Some(AgentState::Working));
         assert!(!c.d.agents.knows("inner"));
         assert_eq!(c.d.label_of(7).as_deref(), Some("site"));
+    }
+
+    #[test]
+    fn each_session_left_without_a_word_has_the_place_back_when_it_reports() {
+        let mut c = Crew::new();
+        let pid = c.outer.id();
+        c.outer("Stop", "");
+        c.inner(false, "UserPromptSubmit", "");
+        c.inner(false, "Stop", "");
+        c.report("third", "UserPromptSubmit", "", &[pid]);
+        assert_eq!(c.kept(), Some("third"));
+        // Also for the next daemon.
+        let saved = c.d.to_saved(clock::ticks());
+        let (mut next, _) = with_snaps("{}");
+        next.take_back(saved, clock::ticks(), |w| w == 7);
+        assert_eq!(next.displaced[&pid], ["outer", "inner"]);
+        c.outer("PreToolUse", "");
+        assert_eq!(c.kept(), Some("outer"));
+        assert_eq!(c.state(), Some(AgentState::Working));
+    }
+
+    #[test]
+    fn an_agent_whose_start_over_was_lost_has_the_place_with_its_second_prompt() {
+        let mut c = Crew::new();
+        // Interrupted, and the hook of the `/clear` did not get through.
+        c.outer("PreToolUse", "");
+        c.inner(false, "UserPromptSubmit", "");
+        assert_eq!(c.kept(), Some("outer"), "as `claude -p` would report");
+        c.inner(false, "Stop", "");
+        c.inner(false, "UserPromptSubmit", "");
+        assert_eq!(c.kept(), Some("inner"));
+        assert_eq!(c.state(), Some(AgentState::Working));
+    }
+
+    #[test]
+    fn a_late_prompt_of_the_session_before_a_clear_takes_nothing() {
+        let mut c = Crew::new();
+        let pid = c.outer.id();
+        let mut at = |session: &str, name: &str, source: &str, at: u64| {
+            let mut m = session_start(7, pid, session, source);
+            m.event.hook_event_name = name.into();
+            m.event.daifuku_at = Some(at);
+            c.d.report(7, &m, &[1, pid], None);
+        };
+        at("outer", "SessionEnd", "", 30);
+        at("next", "SessionStart", "clear", 40);
+        at("outer", "UserPromptSubmit", "", 20);
+        assert_eq!(c.kept(), Some("next"));
+        assert_eq!(c.state(), Some(AgentState::Done));
+    }
+
+    #[test]
+    fn the_terminal_s_shell_is_no_agent_above_the_next_one() {
+        let mut c = Crew::new();
+        // An agent whose only hook came so early that it named the shell, and
+        // that was then killed. The window's process is the shell's parent.
+        let (shell, terminal) = (c.outer.id(), window::pid(7));
+        c.d.agents.forget_session("outer");
+        c.report("killed", "SessionStart", "startup", &[shell, terminal]);
+        let next = c.inner.id();
+        let chain = [next, shell, terminal];
+        c.report("inner", "SessionStart", "startup", &chain);
+        assert!(c.d.agents.knows("inner"), "a normal agent of the terminal");
+        assert_eq!(c.kept(), Some("inner"));
+        assert!(c.report("inner", "Stop", "", &chain), "it gets the task");
+    }
+
+    #[test]
+    fn an_inner_agent_taken_for_the_terminal_s_is_let_go_and_keeps_it_open() {
+        let mut c = Crew::new();
+        // It reported before the outer one was known.
+        c.d.agents.forget_session("outer");
+        c.d.agent_processes.clear();
+        c.inner(true, "PreToolUse", "");
+        assert!(c.d.agents.knows("inner"));
+        c.outer("PreToolUse", "");
+        c.inner(true, "PreToolUse", "");
+        assert!(!c.d.agents.knows("inner"));
+        // One that names no process stays what it was taken for.
+        c.inner(false, "SessionStart", "startup");
+        let mut m = session_start(7, 0, "inner", "");
+        m.event.hook_event_name = "Stop".into();
+        m.pid = None;
+        c.d.report(7, &m, &[1], None);
+        assert!(!c.d.agents.knows("inner"));
     }
 
     #[test]

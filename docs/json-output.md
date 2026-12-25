@@ -521,7 +521,7 @@ with a non-zero exit code:
 | `usage` | 2 | The command line did not parse and had `--json` in it, such as `--json` before the command's name or on `install` without `--dry-run`. `--help` and `--version` print their text as always. |
 | `daemon_not_running` | 1 | No daemon answers in this session. `status` says so only from an administrator terminal; from any other it prints the local status. |
 | `not_elevated` | 1 | The terminal is not elevated, and the daemon runs elevated, so only an elevated process may talk to it. The message ends with `run: ` and the command to run in an administrator terminal, such as `daifuku open --json`. Not from `status`, which prints the local status instead. |
-| `ipc` | 1 | The pipe to the daemon failed, it was busy with another command, or its answer was missing or did not read. `wait` goes on while the daemon is busy, and `status` asks it for six seconds. |
+| `ipc` | 1 | The pipe to the daemon failed, it was busy with another command, or its answer was missing or did not read. `wait` goes on while the daemon is busy, and `status` waits for it up to half a minute. |
 | `daemon` | 1 | The daemon answered that the request did not work, such as a fleet name the config does not have. |
 | `timeout` | 1 | `wait` gave up: the terminal did not get to the state within `--timeout` seconds. |
 | `config` | 1 | There is no config file to open or check, it could not be read, there is no ProgramData folder, no editor started, or Windows was not given permission to start one. |
