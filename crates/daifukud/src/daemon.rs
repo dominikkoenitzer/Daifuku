@@ -91,6 +91,28 @@ struct Left {
     wait: Leaving,
 }
 
+/// A session whose terminal was started and did not show in time. It may
+/// still come up with the session in it, so the session is not started again
+/// before that is settled.
+struct Opening {
+    /// What it was opened with, still waiting to be restored.
+    spawn: Spawn,
+    since: std::time::Instant,
+    /// When it was started, as [`process::started`] says it.
+    at: u64,
+    /// Whether a shell that can be its own was seen since.
+    seen: bool,
+}
+
+/// What [`Daemon::resume_cells`] leaves for the rest of an open.
+#[derive(Default)]
+struct Resumed {
+    /// A line for each terminal that did not open.
+    notes: Vec<String>,
+    /// The cells to start nothing in, counted from 0.
+    kept: Vec<usize>,
+}
+
 /// What a terminal whose agent ended waits for.
 enum Leaving {
     /// [`LEFT_GRACE`] from when the agent was seen to end.
@@ -150,6 +172,8 @@ struct Daemon {
     /// Peers closed with their fleet or by a sign-out in this start of
     /// Windows, which `daifuku restore` opens again with the dormant ones.
     closed: Vec<Spawn>,
+    /// The sessions of those two whose terminal has yet to show.
+    openings: Vec<Opening>,
     /// Where the peers are kept across a restart of Windows, `None` when
     /// they are not: only the installed daemon keeps them, as with
     /// [`Daemon::state_file`].
@@ -365,6 +389,7 @@ impl Daemon {
             dormant: Vec::new(),
             dormant_boot_id: 0,
             closed: Vec::new(),
+            openings: Vec::new(),
             peers_file: None,
             borders: None,
             hotkeys: Hotkeys::default(),
@@ -701,7 +726,7 @@ impl Daemon {
         let task = self.queue.next(&path, &backlog)?.clone();
         // Last, as it takes a moment: the terminal's agent, not a process
         // that only names it.
-        if !agent.is_some_and(|pid| in_terminal(pid, w)) {
+        if !agent.is_some_and(|pid| self.desk.holds(pid, w)) {
             return None;
         }
         if !asking.answer() {
@@ -1104,11 +1129,11 @@ impl Daemon {
     /// `front`, its first terminal then comes to the front. The fleets it
     /// shares a grid with are left for the caller to snap.
     fn open_fleet(&mut self, fleet: &daifuku_core::config::Fleet, front: bool) -> Response {
-        let notes = if fleet.resume {
+        let Resumed { notes, kept } = if fleet.resume {
             self.resume_cells(fleet)
         } else {
             self.drop_unresumed();
-            Vec::new()
+            Resumed::default()
         };
         let mut record = match self
             .fleets
@@ -1120,26 +1145,37 @@ impl Daemon {
         };
         self.opening_windows();
         let open = self.open_fleets();
-        let result = self
-            .desk
-            .open(fleet, &self.config, &open, &mut record, self.elevated);
+        let result = self.desk.open(
+            fleet,
+            &self.config,
+            &open,
+            &mut record,
+            self.elevated,
+            &kept,
+        );
         if front
             && result.is_ok()
             && let Some(first) = record.windows().next()
         {
             self.desk.focus(first);
         }
-        if record.windows().next().is_some() {
+        let opened = record.windows().next().is_some();
+        if opened {
             self.fleets.push(record);
         }
         self.refresh_borders();
         match result {
+            // Nothing came of it but the cells that stay empty.
+            Ok(_) if !opened && !notes.is_empty() => Response::error(notes.join("; ")),
             Ok(message) => {
                 tracing::info!(%message);
                 let said: Vec<String> = std::iter::once(message).chain(notes).collect();
                 Response::said(said.join("; "))
             }
-            Err(e) => Response::error(format!("{e:#}")),
+            Err(e) => {
+                let said: Vec<String> = std::iter::once(format!("{e:#}")).chain(notes).collect();
+                Response::error(said.join("; "))
+            }
         }
     }
 
@@ -1179,6 +1215,19 @@ impl Daemon {
             {
                 let _ = self.desk.snap(&fleet, &self.config, &open, record);
             }
+        }
+    }
+
+    /// Puts the terminals of open fleet `name` in their cells, none restored.
+    fn snap_one(&mut self, name: &str) {
+        let open = self.open_fleets();
+        if let Some(fleet) = self.definition(name)
+            && let Some(record) = self
+                .fleets
+                .iter_mut()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+        {
+            let _ = self.desk.snap(&fleet, &self.config, &open, record);
         }
     }
 
@@ -1533,7 +1582,7 @@ impl Daemon {
                         .agent_processes
                         .iter()
                         .filter(|(_, (_, sessions))| sessions.contains(&session))
-                        .any(|(&pid, _)| in_terminal(pid, w)) =>
+                        .any(|(&pid, _)| self.desk.holds(pid, w)) =>
             {
                 Some(Spawn {
                     directory: PathBuf::from(directory),
@@ -1582,7 +1631,7 @@ impl Daemon {
                 .filter(|(_, (_, s))| s.iter().any(|id| sessions.contains(id.as_str())))
                 .map(|(&pid, _)| pid)
                 .filter(|&pid| pid != window::pid(w) && !windowed.contains(&pid))
-                .filter(|&pid| in_terminal(pid, w))
+                .filter(|&pid| self.desk.holds(pid, w))
                 .collect();
             roots.sort_unstable();
             let spare = |pid: u32| windowed.contains(&pid);
@@ -2004,6 +2053,7 @@ impl Daemon {
             window::close,
         );
         self.note_seen();
+        self.settle_openings();
         // The config changed on disk: take it, as `daifuku reload` would.
         if stamp(&self.config_path) != self.config_stamp {
             tracing::info!("config file changed, reloading");
@@ -2533,6 +2583,9 @@ impl Daemon {
             return;
         }
         let i = self.peers.iter().position(|p| p.window == w);
+        if i.is_none() && self.opened_late(w, session, agent) {
+            return;
+        }
         let cell = if i.is_none() {
             self.resuming_cell(w)
         } else {
@@ -2544,7 +2597,7 @@ impl Daemon {
         if i.is_some_and(|i| self.peers[i].spawn.resume.as_deref() == Some(session)) {
             return;
         }
-        if !agent.is_some_and(|a| in_terminal(a, w)) {
+        if !agent.is_some_and(|a| self.desk.holds(a, w)) {
             // Every hook of a fleet terminal comes here until one can be
             // placed, so only a peer's is worth a warning.
             if i.is_some() {
@@ -2636,9 +2689,11 @@ impl Daemon {
     /// lowest cell first. Opening a fleet that resumes does this first, so
     /// its other cells are the only ones that start afresh. One whose cell
     /// is past the fleet's count, or holds a terminal already, stays for
-    /// `daifuku restore`; one that fails to open is let go, as its cell
-    /// starts afresh. Returns a line for each that did not open.
-    fn resume_cells(&mut self, fleet: &daifuku_core::config::Fleet) -> Vec<String> {
+    /// `daifuku restore`. One that fails to open goes on waiting and its cell
+    /// stays empty: what stops it, such as a drive not there yet, says
+    /// nothing about its session. With a terminal still to show, no other
+    /// starts, as its window would be taken for the next one's.
+    fn resume_cells(&mut self, fleet: &daifuku_core::config::Fleet) -> Resumed {
         self.drop_unresumed();
         let mut waiting: Vec<(u32, Spawn)> = self
             .dormant
@@ -2652,10 +2707,18 @@ impl Daemon {
             .filter_map(|s| Some((s.cell?.number()?, s.clone())))
             .collect();
         if waiting.is_empty() {
-            return Vec::new();
+            return Resumed::default();
+        }
+        let every = 0..usize::try_from(fleet.count).unwrap_or(usize::MAX);
+        if let Some(message) = self.still_opening() {
+            return Resumed {
+                notes: vec![message],
+                kept: every.collect(),
+            };
         }
         waiting.sort_by_key(|(n, _)| *n);
         let mut notes = Vec::new();
+        let mut kept = Vec::new();
         for (n, spawn) in waiting {
             if let Some(running) = self.running(&spawn) {
                 tracing::info!(fleet = %fleet.name, %running, "not resuming a cell");
@@ -2680,14 +2743,98 @@ impl Daemon {
             }
             if let Response::Error { message } = self.spawn(&spawn, true) {
                 tracing::warn!(fleet = %fleet.name, cell = n, %message, "could not resume a cell");
-                notes.push(format!(
-                    "cell {n} did not resume and starts afresh: {message}"
-                ));
+                notes.push(format!("cell {n} stays empty: {message}"));
+                kept.extend(usize::try_from(n - 1));
+                if self.openings.iter().any(|o| o.spawn == spawn) {
+                    kept = every.collect();
+                    break;
+                }
+                continue;
             }
             self.forget_waiting(&spawn);
         }
+        if !kept.is_empty() {
+            notes.push(self.how_to_forget());
+        }
         self.save_peers();
-        notes
+        Resumed { notes, kept }
+    }
+
+    /// How to let go of what waits to be restored, and how much that is.
+    fn how_to_forget(&self) -> String {
+        let all = self.dormant.len() + self.closed.len();
+        let what = if all == 1 {
+            "the one waiting session".to_owned()
+        } else {
+            format!("all {all} waiting sessions")
+        };
+        format!("`daifuku restore --forget` lets go of {what}")
+    }
+
+    /// What to say while a terminal started earlier has yet to show, `None`
+    /// once every one is settled.
+    fn still_opening(&mut self) -> Option<String> {
+        self.settle_openings();
+        let o = self.openings.first()?;
+        Some(format!(
+            "session {} is still opening, so nothing else starts yet",
+            o.spawn.resume.as_deref().unwrap_or_default()
+        ))
+    }
+
+    /// Lets go of every terminal that was started and will not show any more:
+    /// see [`gave_up`].
+    fn settle_openings(&mut self) {
+        if self.openings.is_empty() {
+            return;
+        }
+        // The shells an agent reported from are not the one looked for.
+        let known: Vec<u32> = self
+            .residents
+            .values()
+            .flat_map(|r| r.chain.iter().map(|&(pid, _)| pid))
+            .collect();
+        for mut o in std::mem::take(&mut self.openings) {
+            let runs = self.desk.shell_since(o.at, &known);
+            o.seen |= runs;
+            if gave_up(runs, o.seen, o.since.elapsed()) {
+                tracing::info!(session = ?o.spawn.resume, "a terminal that did not show in time is gone");
+            } else {
+                self.openings.push(o);
+            }
+        }
+    }
+
+    /// Takes in the terminal of a session that did not show in time, once
+    /// its `agent` reports `session` from window `w`: it no longer waits, and
+    /// goes into its cell. False when `session` is no such one.
+    fn opened_late(&mut self, w: u64, session: &str, agent: Option<u32>) -> bool {
+        let Some(i) = self
+            .openings
+            .iter()
+            .position(|o| o.spawn.resume.as_deref() == Some(session))
+        else {
+            return false;
+        };
+        if !agent.is_some_and(|a| self.desk.holds(a, w)) {
+            return false;
+        }
+        let spawn = self.openings.remove(i).spawn;
+        tracing::info!(
+            window = format!("{w:#x}"),
+            "a terminal that did not show in time is here"
+        );
+        self.forget_waiting(&spawn);
+        let cell = spawn.cell.and_then(peer::Cell::number);
+        let seat = spawn.fleet.clone().zip(cell);
+        self.peers.push(Peer { window: w, spawn });
+        if let Some((fleet, cell)) = seat {
+            let name = fleet.clone();
+            self.rejoin_fleets(vec![(w, FleetCell { fleet, cell })]);
+            self.snap_one(&name);
+        }
+        self.save_peers();
+        true
     }
 
     /// Writes the peers, open and dormant, to [`Daemon::peers_file`]. Not
@@ -2880,6 +3027,7 @@ impl Daemon {
             if forget && !dry_run {
                 self.dormant.clear();
                 self.closed.clear();
+                self.openings.clear();
                 self.save_peers();
             }
             return Response::Restored { peers };
@@ -2896,6 +3044,10 @@ impl Daemon {
         self.held(|d| {
             for i in order {
                 let spawn = &waiting[i];
+                if let Some(message) = d.still_opening() {
+                    peers[i] = Some(listed(spawn, None, Some(message)));
+                    continue;
+                }
                 if let Some(running) = d.running(spawn) {
                     peers[i] = Some(listed(spawn, None, Some(running)));
                     d.forget_waiting(spawn);
@@ -3055,6 +3207,7 @@ impl Daemon {
             tracing::info!(fleet = %base.name, "no free cell for a restored peer, opening it beside");
         }
         self.opening_windows();
+        let at = file_time_now();
         let opened = self
             .desk
             .spawn(&base, &self.config, spawn, self.elevated, &taken, &spot);
@@ -3104,7 +3257,17 @@ impl Daemon {
                     area,
                 }
             }
-            Err(e) => Response::error(format!("{e:#}")),
+            Err(e) => {
+                if restoring && e.is::<fleet::Late>() {
+                    self.openings.push(Opening {
+                        spawn: spawn.clone(),
+                        since: std::time::Instant::now(),
+                        at,
+                        seen: false,
+                    });
+                }
+                Response::error(format!("{e:#}"))
+            }
         }
     }
 
@@ -3463,6 +3626,17 @@ fn now_stamp() -> Stamp {
     }
 }
 
+/// Now, as [`process::started`] says when a process started: 100 ns ticks
+/// since 1601.
+fn file_time_now() -> u64 {
+    const FROM_1601: u64 = 11_644_473_600;
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| {
+            (d.as_secs() + FROM_1601) * 10_000_000 + u64::from(d.subsec_nanos() / 100)
+        })
+}
+
 /// The wall clock, in seconds since 1970.
 fn wall_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -3566,6 +3740,37 @@ fn resident_chain(
         .collect()
 }
 
+/// Whether a terminal started `waited` ago that did not show in time will not
+/// any more: no shell that can be its own runs, and either one was `seen` and
+/// ended, or none came in as long as a save of the state stays fresh. Right
+/// after the start none being there says nothing, so an agent's usual time to
+/// start passes first.
+fn gave_up(runs: bool, seen: bool, waited: std::time::Duration) -> bool {
+    const LONG: std::time::Duration =
+        std::time::Duration::from_secs(daifuku_core::saved::FRESH_SECONDS);
+    !runs && waited >= if seen { STARTING } else { LONG }
+}
+
+/// Whether Windows Terminal runs a shell in `all` that started at `since` or
+/// later by `started`, apart from the ones in `known`. The hosts of its
+/// consoles are no shells.
+pub(crate) fn shell_since(
+    all: &HashMap<u32, process::Proc>,
+    started: impl Fn(u32) -> Option<u64>,
+    since: u64,
+    known: &[u32],
+) -> bool {
+    let is = |name: &str, exe: &str| name.eq_ignore_ascii_case(exe);
+    all.values().any(|p| {
+        all.get(&p.parent)
+            .is_some_and(|t| is(&t.name, "WindowsTerminal.exe"))
+            && !is(&p.name, "OpenConsole.exe")
+            && !is(&p.name, "conhost.exe")
+            && !known.contains(&p.pid)
+            && started(p.pid).is_some_and(|at| at >= since)
+    })
+}
+
 /// How long the daemon waits for `daifuku console-window`.
 const CONSOLE_HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -3576,7 +3781,7 @@ const CONSOLE_HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// here: finding out means attaching to the agent's console, and a process
 /// attached to a console that closes is ended with it. The helper may end;
 /// the daemon must not.
-fn in_terminal(pid: u32, w: u64) -> bool {
+pub(crate) fn in_terminal(pid: u32, w: u64) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Some(exe) = std::env::current_exe()
@@ -5124,7 +5329,7 @@ mod tests {
             resume: true,
             ..daifuku_core::config::Fleet::default()
         };
-        assert!(d.resume_cells(&crew).is_empty());
+        assert!(d.resume_cells(&crew).notes.is_empty());
         let waiting: Vec<_> = d
             .closed
             .iter()
@@ -5151,7 +5356,7 @@ mod tests {
             resume: true,
             ..daifuku_core::config::Fleet::default()
         };
-        let notes = d.resume_cells(&crew);
+        let Resumed { notes, .. } = d.resume_cells(&crew);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("cell 3"), "{notes:?}");
         assert_eq!(d.closed.len(), 1);
@@ -6352,6 +6557,14 @@ mod tests {
         snapped: Noted<String>,
         plans: Noted<Vec<String>>,
         refused: Noted<String>,
+        /// The sessions opened, in order.
+        opened: Noted<String>,
+        /// The sessions whose terminal does not show in time.
+        late: Noted<String>,
+        /// Whether a shell runs that can be a late terminal's.
+        shell: std::rc::Rc<std::cell::Cell<bool>>,
+        /// Which process runs in which window.
+        holds: Noted<(u32, u64)>,
         /// Hidden windows of the test's own in place of made-up ones, which
         /// then take the real marker.
         own: Option<Vec<crate::test_support::OwnWindow>>,
@@ -6392,6 +6605,7 @@ mod tests {
             _: &[String],
             record: &mut OpenFleet,
             _: bool,
+            kept: &[usize],
         ) -> anyhow::Result<String> {
             if listed(&self.refused.borrow(), &fleet.name) {
                 anyhow::bail!("could not open {}", fleet.name);
@@ -6399,8 +6613,8 @@ mod tests {
             record
                 .slots
                 .resize(usize::try_from(fleet.count).unwrap(), None);
-            for slot in &mut record.slots {
-                if slot.is_none() {
+            for (i, slot) in record.slots.iter_mut().enumerate() {
+                if slot.is_none() && !kept.contains(&i) {
                     *slot = Some(self.window());
                 }
             }
@@ -6444,11 +6658,19 @@ mod tests {
             &mut self,
             _: &daifuku_core::config::Fleet,
             _: &daifuku_core::config::Config,
-            _: &Spawn,
+            spawn: &Spawn,
             _: bool,
             _: &[u64],
             spot: &fleet::Spot,
         ) -> anyhow::Result<u64> {
+            if spawn
+                .resume
+                .as_deref()
+                .is_some_and(|s| listed(&self.late.borrow(), s))
+            {
+                return Err(fleet::Late.into());
+            }
+            self.opened.borrow_mut().extend(spawn.resume.clone());
             self.spots.borrow_mut().push(spot.clone());
             Ok(self.window())
         }
@@ -6463,6 +6685,14 @@ mod tests {
             if self.own.is_some() {
                 fleet::Live.mark(w, on);
             }
+        }
+
+        fn holds(&self, pid: u32, w: u64) -> bool {
+            self.holds.borrow().contains(&(pid, w))
+        }
+
+        fn shell_since(&self, _: u64, _: &[u32]) -> bool {
+            self.shell.get()
         }
     }
 
@@ -6487,6 +6717,10 @@ mod tests {
         snapped: Noted<String>,
         plans: Noted<Vec<String>>,
         refused: Noted<String>,
+        opened: Noted<String>,
+        late: Noted<String>,
+        shell: std::rc::Rc<std::cell::Cell<bool>>,
+        holds: Noted<(u32, u64)>,
     }
 
     /// [`on_stand_in`], with all a stand-in notes.
@@ -6499,6 +6733,10 @@ mod tests {
             snapped: std::rc::Rc::default(),
             plans: std::rc::Rc::default(),
             refused: std::rc::Rc::default(),
+            opened: std::rc::Rc::default(),
+            late: std::rc::Rc::default(),
+            shell: std::rc::Rc::default(),
+            holds: std::rc::Rc::default(),
         };
         d.desk = Box::new(StandIn {
             next: 0x100,
@@ -6507,6 +6745,10 @@ mod tests {
             snapped: std::rc::Rc::clone(&notes.snapped),
             plans: std::rc::Rc::clone(&notes.plans),
             refused: std::rc::Rc::clone(&notes.refused),
+            opened: std::rc::Rc::clone(&notes.opened),
+            late: std::rc::Rc::clone(&notes.late),
+            shell: std::rc::Rc::clone(&notes.shell),
+            holds: std::rc::Rc::clone(&notes.holds),
             own: None,
         });
         (d, notes)
@@ -6524,9 +6766,207 @@ mod tests {
             snapped: std::rc::Rc::default(),
             plans: std::rc::Rc::default(),
             refused: std::rc::Rc::default(),
+            opened: std::rc::Rc::default(),
+            late: std::rc::Rc::default(),
+            shell: std::rc::Rc::default(),
+            holds: std::rc::Rc::default(),
             own: Some(Vec::new()),
         });
         d
+    }
+
+    /// A daemon whose fleet `crew` of three resumes and has a session waiting
+    /// for each cell, `a`, `b` and `c`, in a folder that is there but for the
+    /// ones in `gone`, which are not.
+    fn waiting_crew(gone: &[&str]) -> (Daemon, Notes, tempfile::Folder) {
+        let (mut d, notes) =
+            with_snaps(r#"{"fleets":[{"name":"crew","count":3,"resume":true,"hotkey":null}]}"#);
+        let folder = tempfile::Folder::new();
+        for (n, session) in (1..).zip(["a", "b", "c"]) {
+            let directory = if gone.contains(&session) {
+                folder.0.join(session)
+            } else {
+                folder.0.clone()
+            };
+            d.dormant.push(Spawn {
+                directory,
+                resume: Some(session.into()),
+                fleet: Some("crew".into()),
+                cell: Some(peer::Cell::At(n)),
+                adopted: true,
+                ..Spawn::default()
+            });
+        }
+        d.peers_file = Some(folder.0.join("peers.json"));
+        (d, notes, folder)
+    }
+
+    /// A folder of a test's own.
+    mod tempfile {
+        pub struct Folder(pub std::path::PathBuf);
+
+        impl Folder {
+            pub fn new() -> Self {
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static NEXT: AtomicU32 = AtomicU32::new(0);
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let name = format!("daifukud-crew-{}-{n}", std::process::id());
+                let dir = std::env::temp_dir().join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn text(said: &Response) -> &str {
+        match said {
+            Response::Ok { message } => message.as_deref().unwrap_or_default(),
+            Response::Error { message } => message,
+            other => panic!("neither done nor an error: {other:?}"),
+        }
+    }
+
+    /// The cells of the first fleet that hold a terminal.
+    fn crew_cells(d: &Daemon) -> Vec<bool> {
+        d.fleets[0].slots.iter().map(Option::is_some).collect()
+    }
+
+    /// The sessions that wait to be restored, as the peers file has them.
+    fn waiting_in_file(d: &Daemon) -> Vec<String> {
+        let text = std::fs::read_to_string(d.peers_file.as_ref().unwrap()).unwrap();
+        peer::read_kept(&text)
+            .unwrap()
+            .peers
+            .into_iter()
+            .filter(|k| k.window == 0)
+            .filter_map(|k| k.spawn.resume)
+            .collect()
+    }
+
+    #[test]
+    fn a_session_whose_folder_is_missing_goes_on_waiting_and_its_cell_stays_empty() {
+        let (mut d, notes, folder) = waiting_crew(&["b"]);
+        let said = d.open(Some("crew"), true);
+        let text = text(&said);
+        assert!(matches!(said, Response::Ok { .. }), "{said:?}");
+        assert!(
+            text.contains("cell 2 stays empty: there is no folder"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&folder.0.join("b").display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("the one waiting session"), "{text}");
+        assert_eq!(sessions(&d.dormant), ["b"]);
+        assert_eq!(waiting_in_file(&d), ["b"]);
+        assert_eq!(*notes.opened.borrow(), ["a", "c"]);
+        assert_eq!(crew_cells(&d), [true, false, true]);
+
+        // The folder is back, and the same key opens the session in its cell.
+        std::fs::create_dir(folder.0.join("b")).unwrap();
+        let said = d.open(Some("crew"), true);
+        assert!(matches!(said, Response::Ok { .. }), "{said:?}");
+        assert_eq!(*notes.opened.borrow(), ["a", "c", "b"]);
+        assert_eq!(crew_cells(&d), [true; 3]);
+        assert!(d.dormant.is_empty());
+    }
+
+    #[test]
+    fn a_crew_whose_folders_are_all_missing_opens_nothing_and_says_so() {
+        let (mut d, _, _folder) = waiting_crew(&["a", "b", "c"]);
+        let said = d.open(Some("crew"), true);
+        assert!(matches!(said, Response::Error { .. }), "{said:?}");
+        assert!(text(&said).contains("all 3 waiting sessions"), "{said:?}");
+        assert!(d.fleets.is_empty());
+        assert_eq!(waiting_in_file(&d), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_window_that_is_late_shifts_no_cell_and_its_session_is_not_opened_twice() {
+        let (mut d, notes, _folder) = waiting_crew(&[]);
+        notes.late.borrow_mut().push("a".into());
+        notes.shell.set(true);
+        let said = d.open(Some("crew"), true);
+        assert!(text(&said).contains("cell 1 stays empty"), "{said:?}");
+        assert!(notes.opened.borrow().is_empty(), "nothing after a late one");
+        assert!(d.fleets.is_empty(), "nor a fresh terminal");
+        assert_eq!(sessions(&d.dormant), ["a", "b", "c"]);
+
+        // The key again, before its agent reports: nothing opens.
+        notes.late.borrow_mut().clear();
+        let said = d.open(Some("crew"), true);
+        assert!(
+            text(&said).contains("session a is still opening"),
+            "{said:?}"
+        );
+        assert!(notes.opened.borrow().is_empty());
+        let Response::Restored { peers } = d.restore_peers(false, false) else {
+            panic!("not a restore answer");
+        };
+        assert!(peers.iter().all(|p| p.window.is_none()), "{peers:?}");
+        assert!(notes.opened.borrow().is_empty());
+
+        // It shows up late after all: a session of another name changes
+        // nothing, its own takes it in.
+        let own = crate::test_support::OwnWindow::new();
+        notes.holds.borrow_mut().push((41, own.0));
+        d.note_peer_session(own.0, "other", Some(41));
+        assert_eq!(d.openings.len(), 1);
+        d.note_peer_session(own.0, "a", Some(40));
+        assert_eq!(d.openings.len(), 1, "a process outside the terminal");
+        d.note_peer_session(own.0, "a", Some(41));
+        assert!(d.openings.is_empty());
+        assert_eq!(sessions(&d.dormant), ["b", "c"]);
+        assert_eq!(crew_cells(&d), [true, false, false]);
+        assert!(listed(&notes.snapped.borrow(), "crew"), "put into its cell");
+        assert_eq!(waiting_in_file(&d), ["b", "c"]);
+    }
+
+    #[test]
+    fn restore_starts_nothing_after_a_terminal_that_is_late() {
+        let (mut d, notes, _folder) = waiting_crew(&[]);
+        notes.late.borrow_mut().push("b".into());
+        let Response::Restored { peers } = d.restore_peers(false, false) else {
+            panic!("not a restore answer");
+        };
+        let opened: Vec<bool> = peers.iter().map(|p| p.window.is_some()).collect();
+        assert_eq!(opened, [true, false, false]);
+        assert_eq!(*notes.opened.borrow(), ["a"]);
+        assert_eq!(sessions(&d.dormant), ["b", "c"]);
+    }
+
+    #[test]
+    fn a_late_terminal_is_given_up_only_once_nothing_of_it_runs() {
+        let s = std::time::Duration::from_secs;
+        assert!(!gave_up(true, true, s(100_000)), "its shell runs");
+        assert!(gave_up(false, true, s(59)), "its shell ended");
+        assert!(!gave_up(false, true, s(58)));
+        assert!(!gave_up(false, false, s(299)), "none came yet");
+        assert!(gave_up(false, false, s(300)));
+
+        let proc = |pid, parent, name: &str| {
+            let name = name.to_owned();
+            (pid, process::Proc { pid, parent, name })
+        };
+        let all = HashMap::from([
+            proc(1, 0, "explorer.exe"),
+            proc(10, 1, "WindowsTerminal.exe"),
+            proc(11, 10, "OpenConsole.exe"),
+            proc(12, 10, "pwsh.exe"),
+            proc(20, 1, "pwsh.exe"),
+        ]);
+        let at = |pid: u32| Some(u64::from(pid));
+        assert!(shell_since(&all, at, 12, &[]));
+        assert!(!shell_since(&all, at, 13, &[]), "older than the start");
+        assert!(!shell_since(&all, at, 12, &[12]), "another agent's");
+        assert!(!shell_since(&all, |_| None, 0, &[]));
     }
 
     #[test]

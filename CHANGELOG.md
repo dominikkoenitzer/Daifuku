@@ -5,6 +5,10 @@
 - Signing out of Windows no longer loses the terminals `daifuku restore` and
   a fleet with `resume` open again. Windows does not restart then, so each of
   them counted as closed by hand.
+- Opening a fleet with `resume` no longer lets go of a session whose terminal
+  did not open, such as one in a folder on a drive that is not there yet. Its
+  cell stays empty, the answer says why, and the next `open` tries it again.
+  A session whose window is late is not started a second time.
 
 ## 0.4.6, 2026-12-24
 

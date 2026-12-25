@@ -82,6 +82,7 @@ pub trait Desk {
         open_fleets: &[String],
         record: &mut OpenFleet,
         elevated: bool,
+        kept: &[usize],
     ) -> anyhow::Result<String>;
 
     /// Where a peer goes, as [`spot`] finds it.
@@ -126,7 +127,29 @@ pub trait Desk {
     /// Sets the marker that keeps window managers off terminal `w` when
     /// `on`, as [`window::mark`] does, and takes it off otherwise.
     fn mark(&mut self, w: u64, on: bool);
+
+    /// Whether process `pid` runs in the terminal that is window `w`.
+    fn holds(&self, pid: u32, w: u64) -> bool;
+
+    /// Whether Windows Terminal runs a shell started at `since` or later,
+    /// apart from the ones in `known`.
+    fn shell_since(&self, since: u64, known: &[u32]) -> bool;
 }
+
+/// Why a terminal that was started is not one yet: its window did not show
+/// in time, and still may.
+#[derive(Debug)]
+pub struct Late;
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Windows Terminal did not show the terminal in time; close it if it shows up late",
+        )
+    }
+}
+
+impl std::error::Error for Late {}
 
 /// The real desktop.
 pub struct Live;
@@ -139,8 +162,9 @@ impl Desk for Live {
         open_fleets: &[String],
         record: &mut OpenFleet,
         elevated: bool,
+        kept: &[usize],
     ) -> anyhow::Result<String> {
-        open(fleet, config, open_fleets, record, elevated)
+        open(fleet, config, open_fleets, record, elevated, kept)
     }
 
     fn spot(
@@ -187,6 +211,15 @@ impl Desk for Live {
         } else if !on {
             window::unmark(w);
         }
+    }
+
+    fn holds(&self, pid: u32, w: u64) -> bool {
+        crate::daemon::in_terminal(pid, w)
+    }
+
+    fn shell_since(&self, since: u64, known: &[u32]) -> bool {
+        use daifuku_win::process;
+        crate::daemon::shell_since(&process::snapshot(), process::started, since, known)
     }
 }
 
@@ -330,6 +363,9 @@ fn terminals() -> BTreeSet<u64> {
 /// Opens `fleet`, or brings back the one that is open: missing terminals are
 /// opened again, and all of them go back to their cells.
 ///
+/// Nothing starts in the cells in `kept`, counted from 0, which wait for a
+/// session of their own.
+///
 /// `record` is the fleet's record, empty when it is not open yet. It holds
 /// every terminal opened so far even when this fails part way, so none is
 /// lost. Returns a line for the person who asked.
@@ -339,6 +375,7 @@ pub fn open(
     open_fleets: &[String],
     record: &mut OpenFleet,
     elevated: bool,
+    kept: &[usize],
 ) -> anyhow::Result<String> {
     record.prune();
     // Terminals past a lowered count are let go first, so they do not keep
@@ -349,9 +386,9 @@ pub fn open(
     let stay_on = record.windows().next().map(|_| record.monitor.clone());
     let (m, cells) = cells(fleet, config, open_fleets, stay_on.as_deref())?;
     settle(fleet, record, &m, cells.len());
-    let empty: Vec<usize> = (0..cells.len())
+    let (kept, empty): (Vec<usize>, Vec<usize>) = (0..cells.len())
         .filter(|&i| record.slots[i].is_none())
-        .collect();
+        .partition(|i| kept.contains(i));
 
     if !empty.is_empty() {
         if fleet.admin && !elevated {
@@ -394,7 +431,7 @@ pub fn open(
     outcome(
         &fleet.name,
         &m.device,
-        cells.len(),
+        cells.len() - kept.len(),
         !empty.is_empty(),
         record.windows().count(),
     )
@@ -487,9 +524,7 @@ pub fn spawn(
     let wt = terminal::find().context("Windows Terminal is not installed")?;
     let mut known = OpenFleet::new("");
     known.slots = taken.iter().copied().map(Some).collect();
-    let w = start_one(&wt, &launch, base.admin, elevated, &known)?.ok_or_else(|| {
-        anyhow!("Windows Terminal did not show the terminal in time; close it if it shows up late")
-    })?;
+    let w = start_one(&wt, &launch, base.admin, elevated, &known)?.ok_or(Late)?;
     if let Spot::Cell { rect, .. } | Spot::Area { rect, .. } = *spot {
         window::place(w, rect);
     }
