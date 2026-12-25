@@ -208,8 +208,8 @@ daifuku status --json
 ```
 
 `wait` returns when the agent's next turn ends, with the state it ended in.
-After Windows restarts, `daifuku restore` opens the spawned terminals that
-were open again, each resuming its session in its own folder.
+After Windows restarts or you signed out, `daifuku restore` opens the spawned
+terminals that were open again, each resuming its session in its own folder.
 
 A lead with a crew: with a fleet `crew` of three stacked on the right half,
 `--cell` puts each spawned terminal in the next free cell of its grid, where

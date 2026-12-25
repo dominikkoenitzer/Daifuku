@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Signing out of Windows no longer loses the terminals `daifuku restore` and
+  a fleet with `resume` open again. Windows does not restart then, so each of
+  them counted as closed by hand.
+
 ## 0.4.6, 2026-12-24
 
 - Repairs the shared grid of 0.4.5, which left a fleet open alone on half of

@@ -11,7 +11,7 @@ use daifuku_core::protocol::{
     LoggedEvent, PeerStatus, QueuedTask, Request, Response, RestoredPeer, Status, StoppedTerminal,
     TerminalStatus, UsageReport,
 };
-use daifuku_core::saved::{Saved, SavedFleet, SavedShown, Stamp};
+use daifuku_core::saved::{Saved, SavedFleet, SavedShown, SignIn, Stamp};
 use daifuku_core::state::{AgentState, Agents};
 use daifuku_render::{BorderConfig, BorderManager, BorderSpec, WindowHandle};
 use daifuku_win::terminal::WINDOW_CLASS;
@@ -147,8 +147,8 @@ struct Daemon {
     dormant: Vec<Spawn>,
     /// The start of Windows the dormant peers were open in.
     dormant_boot_id: u64,
-    /// Peers closed with their fleet in this start of Windows, which
-    /// `daifuku restore` opens again with the dormant ones.
+    /// Peers closed with their fleet or by a sign-out in this start of
+    /// Windows, which `daifuku restore` opens again with the dormant ones.
     closed: Vec<Spawn>,
     /// Where the peers are kept across a restart of Windows, `None` when
     /// they are not: only the installed daemon keeps them, as with
@@ -2171,6 +2171,7 @@ impl Daemon {
         Saved {
             boot_id: 0,
             at: 0,
+            sign_in: Some(process::session()),
             agents: self.agents.clone(),
             fleets: self
                 .fleets
@@ -2210,8 +2211,10 @@ impl Daemon {
             }
         };
         let ticks = clock::ticks();
-        if !saved.usable(clock::boot_id(), ticks) {
-            tracing::info!("the saved state is from another start of Windows or too old");
+        if !saved.usable(clock::boot_id(), process::session(), ticks) {
+            tracing::info!(
+                "the saved state is from another start of Windows, another sign-in or too old"
+            );
             return;
         }
         self.take_back(saved, ticks, |w| {
@@ -2698,6 +2701,7 @@ impl Daemon {
             return;
         }
         let boot_id = clock::boot_id();
+        let sign_in = Some(process::session());
         let kept = KeptFile {
             boot_id,
             dormant_boot_id: self.dormant_boot_id,
@@ -2710,6 +2714,7 @@ impl Daemon {
                     boot_id,
                     closed_with_fleet: false,
                     in_cell: self.cell_of(p.window),
+                    sign_in,
                 })
                 .chain(self.dormant.iter().map(|spawn| Kept {
                     spawn: spawn.clone(),
@@ -2717,6 +2722,7 @@ impl Daemon {
                     boot_id: self.dormant_boot_id,
                     closed_with_fleet: false,
                     in_cell: None,
+                    sign_in: None,
                 }))
                 .chain(self.closed.iter().map(|spawn| Kept {
                     spawn: spawn.clone(),
@@ -2724,6 +2730,7 @@ impl Daemon {
                     boot_id,
                     closed_with_fleet: true,
                     in_cell: None,
+                    sign_in: None,
                 }))
                 .collect(),
         };
@@ -2749,9 +2756,10 @@ impl Daemon {
     /// Reads [`Daemon::peers_file`]: a peer whose terminal is still open,
     /// as after an install, is open again, and back in the cell of its
     /// fleet it was in; one that was open when Windows last stopped is
-    /// dormant, when it has a session to resume. Peers from any start of
-    /// Windows before that are dropped, as is one closed in this start of
-    /// Windows while no daemon ran. Written back at once, so the file says
+    /// dormant, when it has a session to resume, and one a sign-out closed
+    /// waits like those closed with their fleet. Peers from any start of
+    /// Windows before that are dropped, as is one closed in this sign-in
+    /// while no daemon ran. Written back at once, so the file says
     /// which start of Windows its dormant peers are from.
     ///
     /// A file that is there but does not read, held by another program for
@@ -2780,7 +2788,7 @@ impl Daemon {
             dormant,
             closed,
             from: dormant_boot_id,
-        } = sort_kept(kept, clock::boot_id(), |w| {
+        } = sort_kept(kept, clock::boot_id(), process::session(), |w| {
             window::exists(w) && window::class(w) == WINDOW_CLASS
         });
         let mut seats = Vec::new();
@@ -3628,10 +3636,13 @@ fn shown_session(agents: &Agents<u64>, w: u64, state: AgentState) -> Option<Stri
 /// that was an earlier one, as after a restart; else, as after a daemon
 /// restart, the one its dormant peers were already from. A peer closed with
 /// its fleet in this start of Windows stays closed with it, one from the
-/// start before is dormant. Of all these, only the ones with a session to
-/// resume. Everything else is dropped: older peers, and peers of this start
-/// of Windows whose terminal closed otherwise.
-fn sort_kept(file: KeptFile, boot_id: u64, alive: impl Fn(u64) -> bool) -> Sorted {
+/// start before is dormant. One that was open in an earlier sign-in than
+/// `sign_in` of this start of Windows went with the sign-out, not by hand:
+/// it stays as those closed with their fleet do, and so does one that is
+/// gone when either sign-in does not read. Of all these, only the ones with a
+/// session to resume. Everything else is dropped: older peers, and peers of
+/// this sign-in whose terminal closed otherwise.
+fn sort_kept(file: KeptFile, boot_id: u64, sign_in: u32, alive: impl Fn(u64) -> bool) -> Sorted {
     let known = boot_id != 0 && file.boot_id != 0;
     let from = if !known {
         0
@@ -3645,9 +3656,11 @@ fn sort_kept(file: KeptFile, boot_id: u64, alive: impl Fn(u64) -> bool) -> Sorte
     let mut closed = Vec::new();
     for k in file.peers {
         let now = k.of_start(boot_id);
-        if k.window != 0 && (now || !known) && alive(k.window) {
+        let was = SignIn::of(k.sign_in, sign_in);
+        let signed_out = k.window != 0 && was != SignIn::Same;
+        if k.window != 0 && (now || !known) && was != SignIn::Other && alive(k.window) {
             open.push((k.window, k.spawn, k.in_cell));
-        } else if k.resumable() && k.closed_with_fleet && now {
+        } else if k.resumable() && (k.closed_with_fleet || signed_out) && now {
             closed.push(k.spawn);
         } else if k.resumable() && !now && k.of_start(from) {
             dormant.push(k.spawn);
@@ -3668,7 +3681,8 @@ struct Sorted {
     open: Vec<(u64, Spawn, Option<FleetCell>)>,
     /// The ones open when Windows last stopped.
     dormant: Vec<Spawn>,
-    /// The ones closed with their fleet in this start of Windows.
+    /// The ones closed with their fleet or by a sign-out in this start of
+    /// Windows.
     closed: Vec<Spawn>,
     /// The start of Windows the dormant ones are from.
     from: u64,
@@ -4822,6 +4836,18 @@ mod tests {
             boot_id,
             closed_with_fleet: false,
             in_cell: None,
+            sign_in: None,
+        }
+    }
+
+    /// The sign-in the tests run in, by its number.
+    const HERE: u32 = 3;
+
+    /// [`kept`] in start of Windows 1000 and sign-in `sign_in`.
+    fn kept_in(session: &str, window: u64, sign_in: u32) -> Kept {
+        Kept {
+            sign_in: Some(sign_in),
+            ..kept(Some(session), window, 1_000)
         }
     }
 
@@ -4852,7 +4878,7 @@ mod tests {
             dormant,
             from,
             ..
-        } = sort_kept(file, 1_000, |w| w == 2);
+        } = sort_kept(file, 1_000, HERE, |w| w == 2);
         assert!(open.is_empty());
         assert_eq!(sessions(&dormant), ["a"]);
         assert_eq!(from, 500);
@@ -4878,7 +4904,7 @@ mod tests {
             dormant,
             from,
             ..
-        } = sort_kept(file, 1_000, |w| w == 1 || w == 2);
+        } = sort_kept(file, 1_000, HERE, |w| w == 1 || w == 2);
         let windows: Vec<_> = open.iter().map(|(w, _, _)| *w).collect();
         assert_eq!(windows, [1, 2]);
         assert_eq!(sessions(&dormant), ["b"]);
@@ -4891,9 +4917,98 @@ mod tests {
                 peers: vec![kept(Some("x"), 0, 0)],
             },
             1_000,
+            HERE,
             |_| false,
         );
         assert!(dormant.is_empty());
+    }
+
+    #[test]
+    fn a_sign_out_closes_no_terminal_by_hand() {
+        let file = |peers| KeptFile {
+            boot_id: 1_000,
+            dormant_boot_id: 500,
+            peers,
+        };
+        // Open at the sign-out, one of them with a window number that a
+        // terminal of this sign-in has now.
+        let left = file(vec![
+            kept_in("a", 1, 2),
+            kept_in("b", 2, 2),
+            // Closed by hand in this sign-in, while no daemon ran.
+            kept_in("by-hand", 4, HERE),
+            // Closed with its fleet before the sign-out.
+            Kept {
+                closed_with_fleet: true,
+                ..kept_in("with-fleet", 0, 2)
+            },
+            kept(Some("last-start"), 0, 500),
+        ]);
+        let Sorted {
+            open,
+            dormant,
+            closed,
+            from,
+        } = sort_kept(left, 1_000, HERE, |w| w == 1);
+        assert!(open.is_empty(), "another sign-in's window is not ours");
+        assert_eq!(sessions(&closed), ["a", "b", "with-fleet"]);
+        assert_eq!(sessions(&dormant), ["last-start"]);
+        assert_eq!(from, 500);
+    }
+
+    #[test]
+    fn what_a_sign_out_left_waits_through_the_next_one_and_a_restart() {
+        let dir = std::env::temp_dir().join(format!("daifukud-signout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("peers.json");
+        let write = |kept: &KeptFile| {
+            std::fs::write(&file, serde_json::to_string(kept).unwrap()).unwrap();
+        };
+        let read = || peer::read_kept(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let here = process::session();
+        let mut left = kept_in("a", 0x7fff_fff1, here + 7);
+        left.boot_id = clock::boot_id();
+        write(&KeptFile {
+            boot_id: clock::boot_id(),
+            dormant_boot_id: 0,
+            peers: vec![left],
+        });
+        let start = || {
+            let mut d = daemon();
+            d.peers_file = Some(file.clone());
+            d.load_peers();
+            d
+        };
+        // The daemon after the sign-out writes the file back, and the one
+        // after the next sign-out reads that.
+        let first = start();
+        let second = start();
+        let after_restart = sort_kept(read(), clock::boot_id() + 1, here, |_| false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for d in [&first, &second] {
+            assert_eq!(sessions(&d.closed), ["a"]);
+            assert!(d.peers.is_empty());
+        }
+        assert_eq!(sessions(&after_restart.dormant), ["a"]);
+    }
+
+    #[test]
+    fn a_terminal_that_is_gone_is_kept_when_its_sign_in_does_not_read() {
+        for (then, now) in [(0, HERE), (HERE, 0)] {
+            let Sorted { open, closed, .. } = sort_kept(
+                KeptFile {
+                    boot_id: 1_000,
+                    dormant_boot_id: 0,
+                    peers: vec![kept_in("open", 1, then), kept_in("gone", 2, then)],
+                },
+                1_000,
+                now,
+                |w| w == 1,
+            );
+            let windows: Vec<_> = open.iter().map(|(w, _, _)| *w).collect();
+            assert_eq!(windows, [1]);
+            assert_eq!(sessions(&closed), ["gone"]);
+        }
     }
 
     #[test]
@@ -4927,7 +5042,7 @@ mod tests {
                 dormant,
                 closed,
                 from,
-            } = sort_kept(file, boot_id, |w| w == 1);
+            } = sort_kept(file, boot_id, HERE, |w| w == 1);
             let windows: Vec<_> = open.iter().map(|(w, _, _)| *w).collect();
             assert_eq!(windows, [1]);
             assert!(dormant.is_empty() && closed.is_empty());
@@ -5259,7 +5374,8 @@ mod tests {
         // Only the one the fleet holds; the other asked for the cell too,
         // but opened beside the fleet.
         assert_eq!(cells, [Some(seat.clone()), None]);
-        let Sorted { open, .. } = sort_kept(read.clone(), read.boot_id, |_| true);
+        let Sorted { open, .. } =
+            sort_kept(read.clone(), read.boot_id, process::session(), |_| true);
         let seats: Vec<_> = open.into_iter().map(|(w, _, c)| (w, c)).collect();
         assert_eq!(seats, [(inside, Some(seat)), (beside, None)]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5334,6 +5450,7 @@ mod tests {
                 boot_id: 1,
                 closed_with_fleet: false,
                 in_cell: None,
+                sign_in: None,
             }],
         };
         let held = serde_json::to_string(&dormant).unwrap();
@@ -5375,6 +5492,7 @@ mod tests {
                 boot_id: 1,
                 closed_with_fleet: false,
                 in_cell: None,
+                sign_in: None,
             }],
         };
         std::fs::write(&file, serde_json::to_string(&kept).unwrap()).unwrap();
@@ -5445,7 +5563,7 @@ mod tests {
             dormant,
             closed: kept_closed,
             ..
-        } = sort_kept(file.clone(), 1_000, |_| false);
+        } = sort_kept(file.clone(), 1_000, HERE, |_| false);
         assert_eq!(sessions(&dormant), ["b"]);
         assert_eq!(sessions(&kept_closed), ["crew"]);
         // After a restart they are dormant, the older ones gone.
@@ -5454,7 +5572,7 @@ mod tests {
             closed: kept_closed,
             from,
             ..
-        } = sort_kept(file, 2_000, |_| false);
+        } = sort_kept(file, 2_000, HERE, |_| false);
         assert_eq!(sessions(&dormant), ["crew"]);
         assert!(kept_closed.is_empty());
         assert_eq!(from, 1_000);
@@ -5911,7 +6029,7 @@ mod tests {
 
         let text = std::fs::read_to_string(&file).unwrap();
         let saved: Saved = serde_json::from_str(&text).unwrap();
-        let usable = saved.usable(clock::boot_id(), clock::ticks());
+        let usable = saved.usable(clock::boot_id(), process::session(), clock::ticks());
         let mut after = daemon();
         after.take_back(saved.clone(), clock::ticks(), |w| w == 7);
 

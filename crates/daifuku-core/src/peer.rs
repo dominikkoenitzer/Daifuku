@@ -367,6 +367,12 @@ pub struct Kept {
     /// opening the fleet would start a terminal over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_cell: Option<FleetCell>,
+    /// The sign-in its window belongs to, as [`SignIn`] numbers it, missing
+    /// in a file from a version that kept none.
+    ///
+    /// [`SignIn`]: crate::saved::SignIn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<u32>,
 }
 
 /// A cell of an open fleet.
@@ -492,6 +498,7 @@ mod tests {
             boot_id,
             closed_with_fleet: false,
             in_cell: None,
+            sign_in: None,
         }
     }
 
