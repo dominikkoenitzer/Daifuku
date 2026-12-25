@@ -53,7 +53,7 @@ within two seconds; `daifuku reload` from an administrator terminal applies
 it at once.
 
 Do not take ownership of the folder or give your account write access to it:
-the next install would delete it, config and all. An editor that reads the
+the next install would set it aside and start a new one. An editor that reads the
 linked schema completes and checks the keys, and `daifuku config validate`
 checks the file the way the daemon reads it, from any terminal; give it a
 path to check another file first.
@@ -80,12 +80,12 @@ path to check another file first.
 | `monitor` | `"portrait"` | `portrait`, `landscape`, `primary`, `secondary`, `cursor`, or a device name |
 | `area` | `"full"` | the part of the monitor it fills: `full`, `left`, `right`, `top`, `bottom`, or `{ "x", "y", "width", "height" }` in fractions |
 | `command` | `"claude"` | the PowerShell command each terminal runs; `{n}` is its number; `null` for a plain shell |
-| `directory` | your profile | where the terminals start; `{n}` is its number |
+| `directory` | your profile | where the terminals start, your profile too when the folder is not there; `{n}` is its number |
 | `admin` | `false` | open as administrator; needs `"elevated": true` |
 | `hotkey` | `"ctrl + alt + return"` | the key that opens this fleet; a second fleet needs its own, or `null` |
 | `shape` | automatic | force a grid, `{ "columns": 3, "rows": 2 }` |
 | `with` | none | other fleets, by name, that open with this one |
-| `priority` | none | `idle`, `below-normal` or `normal`; the whole tree in each terminal runs at it and ends with it |
+| `priority` | none | `idle`, `below-normal` or `normal`; the whole tree in each terminal runs at it and ends with it, but for a program that asks Windows to leave |
 
 Gaps are in `gaps`, the look of the borders in `border`, the global keys in
 `hotkeys`, and `"sound": true` plays Windows' Asterisk sound when an agent
@@ -153,12 +153,12 @@ once Claude Code reports its prompt idle, about a minute later.
 | `daifuku status-line [--quiet]` | report an account's limits from Claude Code's status line |
 | `daifuku demo` | six scripted agents |
 | `daifuku spawn [--dir] [--label] [--resume] [--cell]` | one agent terminal on its own, in a folder, or in a cell of a fleet |
-| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals from before Windows restarted again |
+| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals again that were open when Windows restarted or you signed out |
 | `daifuku label <window> [label]` | give an agent's terminal a label |
 | `daifuku wait <window or label> [--until done]` | wait until an agent stops working, or reaches one state |
 | `daifuku task [release <id>]` | each backlog's open tasks and who has which, or take one back |
 | `daifuku events [--follow]` | limits reached or reset, and agents idle while a task waits |
-| `daifuku group [--priority] -- <program>` | run a program and all it starts at one priority, ending together |
+| `daifuku group [--priority] -- <program>` | run a program and all it starts at one priority, ending together, but for a program that asks Windows to leave |
 | `daifuku heavy -- <program>` | run a build at idle priority, one at a time with the other heavy jobs |
 | `daifuku reload` | re-read the config |
 | `daifuku stop` | stop the daemon |
@@ -179,7 +179,9 @@ stop with an error that names the command to run, except `status`, which
 says what it can tell without the daemon: installed or not, the daemon
 process, the logon task and the config. `doctor`, `config validate`, `schema`,
 `config --path` and the dry runs work from any terminal. The hotkeys work
-from anywhere.
+from anywhere while the daemon runs. Without `"elevated": true` it does not
+start with Windows: after you sign in, the first `daifuku open`, or the first
+event of an agent, starts it, and the keys work from then on.
 
 ## Use it from a script or an AI assistant
 
@@ -208,8 +210,9 @@ daifuku status --json
 ```
 
 `wait` returns when the agent's next turn ends, with the state it ended in.
-After Windows restarts, `daifuku restore` opens the spawned terminals that
-were open again, each resuming its session in its own folder.
+After Windows restarts, you signed out or Windows Terminal itself ended,
+`daifuku restore` opens the spawned terminals that were open again, each
+resuming its session in its own folder.
 
 A lead with a crew: with a fleet `crew` of three stacked on the right half,
 `--cell` puts each spawned terminal in the next free cell of its grid, where
@@ -218,13 +221,15 @@ restarts, and `restore` puts it back in the same cell. While the crew is
 open, a spawn from it with none of `--cell`, `--monitor` and `--area` takes
 a free cell too; with every cell taken, or the crew closed, it fills the
 right half. A terminal whose agent ended closes by itself once nothing
-the agent started still runs in it; `close --terminal` closes one at any
+the agent started, and no shell of your own in another pane or tab, still
+runs in it; `close --terminal` closes one at any
 time, and ends what its agent left running.
 A fleet with `"resume": true` keeps every one of its terminals that way, so
-its key opens each back in its cell, resuming, after Windows restarts or
-the fleet was closed. With `daifuku status-line` as Claude Code's status
-line, `daifuku status` shows how much of its limits each account has used,
-and an account's `warn` colours its terminals' borders as it nears a cap
+its key opens each back in its cell, resuming, after the fleet was closed;
+after Windows restarts `daifuku open` with its name does, as the keys do not
+work yet. With `daifuku status-line` as Claude Code's status line, `daifuku
+status` shows how much of its limits each account has used, and an account's
+`warn` colours its terminals' borders as it nears a cap
 ([usage](docs/configuration.md#usage)).
 
 ```powershell
@@ -285,8 +290,10 @@ state and its log, in a `logs` folder, in
 To update, download the new `daifuku.exe` and double-click it again; your
 config and hooks are kept. A `ProgramData\Daifuku` folder that is
 not locked to administrators the way install leaves it, such as one another
-program made or one whose owner or access list was changed so that someone
-else may write it, is deleted with any config in it and made anew.
+program made or one whose owner or access list was changed, is renamed to
+`Daifuku-set-aside` next to it, with everything in it, and a new one takes its
+place. Install warns before it does that, and copies your config into the new
+folder unless another account may have written it or it is behind a link.
 
 To remove Daifuku, open Settings > Apps > Installed apps, click the three
 dots next to Daifuku and choose Uninstall (on Windows 10, Settings > Apps >

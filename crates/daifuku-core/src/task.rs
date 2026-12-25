@@ -179,6 +179,10 @@ mod tests {
                     && x.matches("<UserId>S-1-5-21-1-2-3-1001</UserId>").count() == 2
             );
             assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+            // The trigger and the task itself, on battery as well.
+            assert_eq!(x.matches("<Enabled>true</Enabled>").count(), 2);
+            assert!(x.contains("<DisallowStartIfOnBatteries>false</"));
+            assert!(x.contains("<StopIfGoingOnBatteries>false</"));
             assert!(x.contains(r"<Command>C:\Program Files\Daifuku\daifukud.exe</Command>"));
         }
     }

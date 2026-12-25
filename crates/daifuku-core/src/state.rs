@@ -500,7 +500,8 @@ impl<W: Ord + Copy> Agents<W> {
 
     /// Whether an event was sent before one already applied for its session,
     /// or before its session ended: it arrived late and is old news.
-    fn is_late(&self, event: &HookEvent) -> bool {
+    #[must_use]
+    pub fn is_late(&self, event: &HookEvent) -> bool {
         let Some(at) = event.daifuku_at else {
             return false;
         };
@@ -1324,6 +1325,8 @@ mod tests {
         assert_eq!(a.window_state(1), Some(AgentState::Working));
         a.apply(1, &ev("tab-b", "PermissionRequest"));
         assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+        // The status and the search for idle agents ask for them all.
+        assert_eq!(a.windows().get(&1), Some(&AgentState::Waiting));
     }
 
     #[test]
@@ -1383,6 +1386,10 @@ mod tests {
         a.apply(3, &ev("c", "PreToolUse"));
         a.apply(4, &ev("d", "PermissionRequest"));
         a.apply(5, &ev("e", "Stop"));
+        assert_eq!(a.needs_you(), vec![2, 4, 1]);
+        // One that starts waiting later beside the one that waited longest
+        // changes nothing.
+        a.apply(2, &ev("f", "PermissionRequest"));
         assert_eq!(a.needs_you(), vec![2, 4, 1]);
     }
 

@@ -452,8 +452,8 @@ footer p { margin: 0.3rem 0; }
 </div>
 <div class="card">
 <div class="num">Your data</div>
-<h3>One folder for config and logs</h3>
-<p>The config, the saved state and a log a day live in <code>C:\ProgramData\Daifuku</code>. The program itself is in <code>C:\Program Files\Daifuku</code>.</p>
+<h3>Where config and logs are</h3>
+<p>The config is in <code>C:\ProgramData\Daifuku</code>, the saved state and the log in <code>%LocalAppData%\Daifuku</code>. The program itself is in <code>C:\Program Files\Daifuku</code>.</p>
 </div>
 </div>
 </section>
@@ -475,7 +475,7 @@ footer p { margin: 0.3rem 0; }
 <div class="card">
 <div class="num">01</div>
 <h3>Get started</h3>
-<ol><li>Download daifuku.exe.</li><li>Double-click it, press Enter and allow it.</li><li>Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet.</li></ol>
+<ol><li>Download daifuku.exe.</li><li>Double-click it, press Enter and allow it.</li><li>Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet. After Windows restarts, run <code>daifuku open</code> once; the keys work from then on.</li></ol>
 </div>
 <div class="card">
 <div class="num">02</div>
@@ -485,7 +485,7 @@ footer p { margin: 0.3rem 0; }
 <div class="card">
 <div class="num">03</div>
 <h3>Removing it</h3>
-<p>Settings, Apps, Installed apps, the three dots next to Daifuku, Uninstall. Config and logs stay; <code>daifuku uninstall --purge</code> from an administrator terminal removes those too.</p>
+<p>Settings, Apps, Installed apps, the three dots next to Daifuku, Uninstall. Config and logs stay; to remove those too, run <code>daifuku uninstall --purge</code> from an administrator terminal instead.</p>
 </div>
 </div>
 </section>
@@ -510,7 +510,7 @@ footer p { margin: 0.3rem 0; }
 </details>
 <details>
 <summary>Where does my data live?</summary>
-<div class="answer"><p>In <code>C:\ProgramData\Daifuku</code>: the config, the saved state and the logs. Nothing leaves your PC.</p></div>
+<div class="answer"><p>The config is in <code>C:\ProgramData\Daifuku</code>, the saved state and the log in <code>%LocalAppData%\Daifuku</code>. Nothing leaves your PC.</p></div>
 </details>
 </div>
 </section>

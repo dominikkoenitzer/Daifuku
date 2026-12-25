@@ -27,6 +27,7 @@ Exit code 0 when every check passed, 1 otherwise. `daifuku doctor --json` prints
 | `daemon running` | run `daifuku reload`, which starts it; an elevated daemon instead: sign out and in, or `schtasks /Run /TN \Daifuku\Daemon-<SID>` |
 | `daemon rights as the config asks` | an elevated daemon the config does not ask for: run `daifuku install` again, which stops it, removes any logon task and starts it with the user's own rights; a config with `"elevated": true` and a daemon without: run `daifuku install` again from an administrator terminal, which registers the logon task, and start the daemon through that task, not by hand |
 | `daemon up to date` | run `daifuku install` from the newer download; it restarts the daemon |
+| `the folder of every fleet is there` | a fleet's `directory` does not exist, so its terminals start in the profile folder; create it or change the key |
 | `hotkeys registered` | another program holds the named keys; pick others in the config |
 | `daemon answers` | a restart command, see "The daemon does not answer" |
 

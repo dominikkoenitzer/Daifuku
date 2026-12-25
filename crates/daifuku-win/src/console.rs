@@ -185,23 +185,34 @@ fn via_console(pid: u32) -> Option<u64> {
 
 /// The fallback for terminals whose pseudo console has no owner, such as an
 /// editor's built-in terminal: the nearest ancestor that owns a visible
-/// top-level window, and of its windows the largest.
+/// top-level window, and of its windows the largest. Not of a Windows
+/// Terminal with several: its consoles have an owner, so one that leads to no
+/// window yet, or to a hidden one, is in none that can be told.
 fn via_owning_process(chain: &[Proc]) -> Option<(u64, u32)> {
     let windows = window::top_level();
     for p in chain {
-        let best = windows
+        let shown: Vec<(u64, i64)> = windows
             .iter()
             .copied()
             .filter(|&w| window::pid(w) == p.pid && window::is_shown(w))
             .filter_map(|w| {
                 window::frame(w).map(|f| (w, i64::from(f.width()) * i64::from(f.height())))
             })
-            .max_by_key(|&(_, area)| area);
-        if let Some((w, _)) = best {
-            return Some((w, p.pid));
+            .collect();
+        if !shown.is_empty() {
+            return largest(&p.name, &shown).map(|w| (w, p.pid));
         }
     }
     None
+}
+
+/// The window to take of the ones program `name` shows, each with its area:
+/// the largest, and none of several of a Windows Terminal.
+fn largest(name: &str, shown: &[(u64, i64)]) -> Option<u64> {
+    if shown.len() > 1 && name.eq_ignore_ascii_case("WindowsTerminal.exe") {
+        return None;
+    }
+    shown.iter().max_by_key(|&&(_, area)| area).map(|&(w, _)| w)
 }
 
 #[cfg(test)]
@@ -209,6 +220,15 @@ mod tests {
     use super::*;
 
     const SECOND: u64 = 10_000_000;
+
+    #[test]
+    fn no_window_of_several_of_a_windows_terminal_is_guessed() {
+        let two = [(1, 100), (2, 300)];
+        assert_eq!(largest("Code.exe", &two), Some(2));
+        assert_eq!(largest("windowsterminal.exe", &two), None);
+        assert_eq!(largest("WindowsTerminal.exe", &two[..1]), Some(1));
+        assert_eq!(largest("Code.exe", &[]), None);
+    }
 
     #[test]
     fn the_agent_is_the_nearest_process_that_ran_before_the_hook() {

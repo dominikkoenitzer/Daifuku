@@ -76,7 +76,8 @@ pub struct LocalStatus {
     /// What is wrong with the config, null when it is valid.
     pub config_error: Option<String>,
     /// Fleets, agents and hotkeys come only from the daemon:
-    /// [`NOT_RUNNING`] when an installed ordinary daemon does not run, else
+    /// [`NOT_RUNNING`] when an installed ordinary daemon does not run or does
+    /// not listen yet, else
     /// [`NEEDS_ADMINISTRATOR`], as the daemon answers only an administrator
     /// terminal.
     pub live_state: &'static str,
@@ -84,9 +85,33 @@ pub struct LocalStatus {
     pub message: String,
 }
 
+/// What `status` does when the daemon does not answer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreached {
+    /// It is only busy with another command: ask again.
+    Again,
+    /// Report what needs no daemon. `refused`: Windows turned this terminal
+    /// away, as it does from an elevated daemon.
+    Local { refused: bool },
+    /// Say what went wrong.
+    Failed,
+}
+
+/// Told by the failure `kind` and whether Windows `refused` this terminal the
+/// pipe, `again` saying whether there is time to ask once more.
+pub fn unreached(kind: std::io::ErrorKind, refused: bool, again: bool) -> Unreached {
+    match kind {
+        _ if refused => Unreached::Local { refused },
+        std::io::ErrorKind::NotFound => Unreached::Local { refused },
+        std::io::ErrorKind::TimedOut if again => Unreached::Again,
+        _ => Unreached::Failed,
+    }
+}
+
 /// Gathers the report. `command` is the command to run again in an
-/// administrator terminal.
-pub fn gather(probe: &impl Probe, command: &str) -> LocalStatus {
+/// administrator terminal, which an ordinary daemon needs only when it
+/// `refused` this one: it was started elevated then.
+pub fn gather(probe: &impl Probe, command: &str, refused: bool) -> LocalStatus {
     let installed = probe.installed();
     let file = probe.config_file();
     // Whether the config asks for an elevated daemon: one that does not
@@ -126,6 +151,11 @@ pub fn gather(probe: &impl Probe, command: &str) -> LocalStatus {
         (
             NOT_RUNNING,
             "the daemon is not running: the first daifuku command or agent hook starts it, or run `daifuku reload`".to_owned(),
+        )
+    } else if installed && !elevated && !refused {
+        (
+            NOT_RUNNING,
+            "the daemon is starting or stopping: try again in a moment".to_owned(),
         )
     } else {
         (
@@ -274,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_working_setup_reports_every_field_and_points_to_an_administrator_terminal() {
-        let status = gather(&Fake::all_there(), COMMAND);
+        let status = gather(&Fake::all_there(), COMMAND, true);
         assert_eq!(
             value(&status),
             json!({
@@ -309,7 +339,7 @@ mod tests {
             ..Fake::all_there()
         };
         for fake in [Fake::all_there(), nothing, broken] {
-            let status = gather(&fake, COMMAND);
+            let status = gather(&fake, COMMAND, true);
             for json in [true, false] {
                 let (text, code) = report(&status, json);
                 assert_eq!(code, 0, "{text}");
@@ -318,6 +348,25 @@ mod tests {
             assert_eq!(value(&status).get("error"), None);
             assert_eq!(value(&status)["live_state"], json!(NEEDS_ADMINISTRATOR));
         }
+    }
+
+    #[test]
+    fn only_a_refusal_asks_for_an_administrator_terminal() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied, TimedOut, UnexpectedEof};
+        let refused = Unreached::Local { refused: true };
+        assert_eq!(unreached(PermissionDenied, true, true), refused);
+        assert_eq!(unreached(TimedOut, false, true), Unreached::Again);
+        assert_eq!(unreached(TimedOut, false, false), Unreached::Failed);
+        let absent = Unreached::Local { refused: false };
+        assert_eq!(unreached(NotFound, false, true), absent);
+        // A server that is not the daemon, and a daemon that stopped.
+        assert_eq!(unreached(PermissionDenied, false, true), Unreached::Failed);
+        assert_eq!(unreached(UnexpectedEof, false, true), Unreached::Failed);
+
+        // An ordinary daemon whose process runs and does not listen yet.
+        let status = gather(&Fake::all_there(), COMMAND, false);
+        assert_eq!(status.live_state, NOT_RUNNING);
+        assert!(!status.message.contains("administrator"), "{status:?}");
     }
 
     #[test]
@@ -333,6 +382,7 @@ mod tests {
                 config: Ok(""),
             },
             "daifuku status",
+            true,
         );
         assert!(!status.installed);
         assert_eq!(status.installed_version, None);
@@ -355,7 +405,7 @@ mod tests {
             task: false,
             ..Fake::all_there()
         };
-        let status = gather(&stopped, COMMAND);
+        let status = gather(&stopped, COMMAND, false);
         assert_eq!(status.live_state, NOT_RUNNING);
         assert!(
             status.message.ends_with("run `daifuku reload`"),
@@ -374,16 +424,19 @@ mod tests {
             config: Ok("{\"elevated\": true}"),
             ..Fake::all_there()
         };
-        assert_eq!(gather(&elevated, COMMAND).live_state, NEEDS_ADMINISTRATOR);
         assert_eq!(
-            gather(&Fake::all_there(), COMMAND).live_state,
+            gather(&elevated, COMMAND, false).live_state,
+            NEEDS_ADMINISTRATOR
+        );
+        assert_eq!(
+            gather(&Fake::all_there(), COMMAND, true).live_state,
             NEEDS_ADMINISTRATOR
         );
     }
 
     #[test]
     fn the_line_says_what_the_json_says() {
-        let status = gather(&Fake::all_there(), "daifuku status");
+        let status = gather(&Fake::all_there(), "daifuku status", true);
         assert_eq!(
             status.line(),
             format!(
@@ -396,6 +449,7 @@ mod tests {
                 ..Fake::all_there()
             },
             "daifuku status",
+            true,
         );
         assert!(unknown.line().starts_with("daifuku installed, "));
     }
@@ -408,6 +462,7 @@ mod tests {
                 ..Fake::all_there()
             },
             COMMAND,
+            true,
         );
         assert!(!status.config_exists);
         assert!(status.config_valid);
@@ -429,6 +484,7 @@ mod tests {
                 ..Fake::all_there()
             },
             COMMAND,
+            true,
         );
         assert!(status.config_exists);
         assert!(!status.config_valid);
@@ -452,6 +508,7 @@ mod tests {
                 ..Fake::all_there()
             },
             COMMAND,
+            true,
         );
         assert!(status.config_exists);
         assert!(!status.config_valid);
@@ -485,6 +542,7 @@ mod tests {
                 ..Fake::all_there()
             },
             COMMAND,
+            true,
         );
         let (text, _) = report(&status, true);
         assert!(text.is_ascii(), "{text}");

@@ -14,6 +14,7 @@
 //! - [`usage`] is how much of its limits an account has used.
 //! - [`backlog`] is the markdown file of tasks a fleet works through.
 
+pub mod access;
 pub mod agents;
 pub mod backlog;
 pub mod config;

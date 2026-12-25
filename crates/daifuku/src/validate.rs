@@ -27,7 +27,20 @@ pub struct Problem {
 /// `config` when the file is missing or cannot be read, `invalid_config`
 /// when it is not text or not a config the daemon would load.
 pub fn file(path: &Path) -> Result<(), Problem> {
-    let bytes = std::fs::read(path).map_err(|e| Problem {
+    read(path, |p| std::fs::read(p))
+}
+
+/// [`file()`], read with `read`, as the installed config is: the daemon takes
+/// none that another account may change.
+///
+/// # Errors
+///
+/// As [`file()`], and when `read` refuses it.
+pub fn read(
+    path: &Path,
+    read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<(), Problem> {
+    let bytes = read(path).map_err(|e| Problem {
         code: ErrorCode::Config,
         message: if e.kind() == std::io::ErrorKind::NotFound {
             format!("there is no config at {}", path.display())
@@ -72,6 +85,20 @@ mod tests {
 
     fn problem(text: &str) -> Problem {
         bytes_of(text.as_bytes()).unwrap_err()
+    }
+
+    #[test]
+    fn a_config_the_daemon_refuses_does_not_pass() {
+        let why = "another account on this PC may change it";
+        let refused = |_: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                why,
+            ))
+        };
+        let p = read(Path::new("daifuku.json"), refused).unwrap_err();
+        assert_eq!(p.code, ErrorCode::Config);
+        assert_eq!(p.message, format!("could not read daifuku.json: {why}"));
     }
 
     #[test]

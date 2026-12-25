@@ -105,6 +105,7 @@ jobs:
       # DAIFUKU_E2E, and a skipped test still reports as passed, so the job
       # also requires the tally line only a finished run prints.
       - name: Build both binaries
+        id: build
         run: cargo build --locked --workspace
       - name: Run against a real desktop
         shell: pwsh
@@ -128,8 +129,10 @@ jobs:
           }
       # A one-minute screen saver and nothing else on the desktop: a new
       # terminal window starts the saver's countdown over, and the daemon has
-      # to start the saver when it was due all the same.
+      # to start the saver when it was due all the same. Also after a red run
+      # above, as it says something else.
       - name: The screen saver starts on time
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         env:
           DAIFUKU_E2E: "1"
@@ -148,6 +151,18 @@ jobs:
           Write-Output $output
           if ($LASTEXITCODE -ne 0) { throw "the screen saver test failed with $LASTEXITCODE" }
           if ($output -notmatch 'e2e: \d+ steps passed') { throw "the screen saver test did not run to the end" }
+      # Every test ends the daemon it started, also when it fails, and no hook
+      # in one of its terminals starts another. Counted a while after the run,
+      # as a late one takes a moment.
+      - name: No daemon is left
+        if: always()
+        shell: pwsh
+        run: |
+          Start-Sleep -Seconds 10
+          $left = @(Get-CimInstance Win32_Process -Filter "Name = 'daifukud.exe'")
+          Write-Output "daifukud.exe processes after the tests: $($left.Count)"
+          $left | Format-List ProcessId, ParentProcessId, CommandLine | Out-String | Write-Output
+          if ($left.Count -ne 0) { throw "$($left.Count) daifukud.exe still running after the end-to-end tests" }
       - name: The daemon's log
         if: always()
         shell: pwsh

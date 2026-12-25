@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.4.7, 2026-12-25
+
+- Signing out of Windows no longer loses the terminals `daifuku restore` and
+  a fleet with `resume` open again. Windows does not restart then, so each of
+  them counted as closed by hand.
+- Opening a fleet with `resume` no longer lets go of a session whose terminal
+  did not open, such as one in a folder on a drive that is not there yet. Its
+  cell stays empty, the answer says why, and the next `open` tries it again.
+  A session whose window is late is not started a second time, also not by
+  a daemon that starts in between, and nothing else starts right after it.
+- A terminal that closes only after you answered Windows Terminal's question
+  is kept for `daifuku restore` like the others its fleet, or `daifuku
+  stop-agents`, closed. After five seconds it counted as closed by hand.
+- `daifuku stop-agents` right after an update keeps the sessions of idle
+  agents and ends what they left running. The new daemon knew an agent's
+  process only once its next hook ran. This holds from the update after this
+  one on, as the older version saved no processes; `daifuku stop-agents
+  --dry-run` shows what would be kept.
+- A line in a backlog that starts with inline code in three backticks no
+  longer hides every task below it.
+- An agent that runs another one in a tool, as with `claude -p` or `codex
+  exec`, no longer loses its next task, its state, its label or its place in
+  `daifuku restore` to it.
+- A window you open while a fleet with a `priority` opens is no longer taken
+  for one of its terminals, put into a cell and closed with them.
+- `daifuku wait` goes on when the daemon is busy with another command, such
+  as opening a fleet, instead of giving up on the agent. `daifuku status`
+  waits for a busy daemon, up to half a minute, and then says that it is
+  busy, not that you need an administrator terminal.
+- `daifuku open` that starts fewer terminals than asked, and `daifuku close`
+  that leaves one open, fail and say how many, with `--json` too.
+- Updating with a mistake in the config of an elevated daemon keeps its logon
+  task and the config's access list, and says where the mistake is. It took
+  the task away and let your ordinary programs write the config.
+- A terminal whose agent ended stays open while a shell of your own runs in
+  another pane or tab of it.
+- On a PC with several users, Daifuku no longer runs a config that another
+  account may change: that person could choose what it starts as you. It runs
+  on the defaults and says why; `daifuku install` makes the config yours.
+- An idle terminal that shows an old usage number again no longer lifts a
+  `stop_at` stop or a warning, nor repeats its event.
+- A daemon that a hook or a command starts from inside `daifuku group` or
+  `daifuku heavy` no longer ends with that terminal. Any program that asks
+  Windows to leave such a group may now, and then does not end with it.
+- When Windows Terminal itself ends, by a fault or an update, the sessions of
+  spawned terminals and of a fleet with `resume` are kept for `daifuku
+  restore`, and that fleet's key opens them again. For a few seconds after
+  such an end the key may answer that this is not known yet.
+- Saving the kept terminals or the tasks is tried again when it failed.
+- A terminal `daifuku spawn` opened without `--fleet` is opened again from the
+  same fleet, and in a cell by that fleet's key.
+- Closing a fleet with `resume` keeps its sessions also while the config has a
+  mistake.
+- `daifuku restore` and a fleet with `resume` leave `--continue`, or a session
+  named in the fleet's `command`, out of the line they start. It opened every
+  terminal on the newest session, and Codex on a line it does not read.
+- `daifuku install`, as `daifuku doctor` tells you to run it, writes the
+  daemon again when it is missing or older than the installed program. It said
+  it had installed and changed nothing.
+- A backlog that moved to another file keeps the tasks handed out from it: one
+  that ran went out a second time, and its agent got no other. An agent that
+  takes its finished task out of the file is told as idle, not left without a
+  word.
+- Updating no longer deletes a `ProgramData\Daifuku` folder whose rights were
+  changed, with the config in it. It warns before it touches anything, renames
+  the folder to `Daifuku-set-aside` and copies your config into the new one,
+  unless another account may have written it or it is behind a link. In the `install --dry-run
+  --json` plan, `set_aside_folder` takes the place of `replace_folder`.
+- `daifuku open` and `close` say when the config file cannot be used and the
+  last good config or the defaults are. They named a fleet that is in
+  the file as missing, or opened the built-in one without a word.
+- A fleet whose `directory` is not there says so when it opens, and `daifuku
+  doctor` names the folder. Its terminals still start in your profile.
+- Install, the README and the site say that after a sign-in to Windows the
+  keys work once `daifuku open` or an agent has started the daemon.
+- `daifuku doctor` says what to do when no agent came up in a terminal, such as
+  when `claude` is not installed, and uninstall no longer names a command it
+  has just removed.
+
 ## 0.4.6, 2026-12-24
 
 - Repairs the shared grid of 0.4.5, which left a fleet open alone on half of

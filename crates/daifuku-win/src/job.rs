@@ -19,11 +19,11 @@ use windows::Win32::Foundation::{
 
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
-    SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, OpenJobObjectW,
+    QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, IDLE_PRIORITY_CLASS, INFINITE,
@@ -91,8 +91,12 @@ impl Job {
         };
         let job = Self(job);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        // A program that asks to leave may: the daemon, which a hook or a
+        // command in the group starts, has to outlive it. The kind that lets
+        // every child out unasked would leave nothing in the group.
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         limits.BasicLimitInformation.PriorityClass = match priority {
             Priority::Idle => IDLE_PRIORITY_CLASS.0,
             Priority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS.0,
@@ -352,6 +356,32 @@ mod tests {
             (true, true),
             "its turn, and letting go of it"
         );
+    }
+
+    #[test]
+    fn a_program_leaves_a_group_only_when_it_asks_to() {
+        let _named = NAMED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let job = Job::new(Priority::Normal).unwrap();
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: the pointer and size describe `limits`, which outlives the
+        // call.
+        unsafe {
+            QueryInformationJobObject(
+                Some(job.0),
+                JobObjectExtendedLimitInformation,
+                (&raw mut limits).cast(),
+                u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap(),
+                None,
+            )
+        }
+        .unwrap();
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        assert!(flags.contains(JOB_OBJECT_LIMIT_BREAKAWAY_OK));
+        assert!(flags.contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE));
+        let silent = windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        assert!(!flags.contains(silent), "a child that does not ask stays");
     }
 
     #[test]

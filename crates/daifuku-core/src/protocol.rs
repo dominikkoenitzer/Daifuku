@@ -226,6 +226,11 @@ pub enum Response {
     },
 }
 
+/// What the daemon answers a command it did not take up in time: it never
+/// runs, so asking again is safe.
+pub const WAS_BUSY: &str =
+    "the daemon was busy with an earlier command; nothing was done, try again";
+
 impl Response {
     /// A plain success.
     #[must_use]
@@ -593,6 +598,9 @@ pub struct Leftover {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+/// The [`TerminalStatus::problem`] of a terminal no agent ever reported from.
+pub const NEVER_REPORTED: &str = "no agent has reported from it";
 
 /// One terminal Daifuku opened, a fleet's or a peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

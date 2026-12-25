@@ -1,6 +1,6 @@
 //! Opening fleets and keeping their terminals in their cells.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use daifuku_core::config::{Area, Config, Fleet, MonitorPick};
 use daifuku_core::grid::{Grid, Shape};
 use daifuku_core::monitor::{MonitorInfo, pick};
 use daifuku_core::peer::{Cell, Spawn, resume_command};
+use daifuku_win::process::Proc;
 use daifuku_win::terminal::{self, Launch, WINDOW_CLASS};
 use daifuku_win::{monitor, window};
 
@@ -82,6 +83,7 @@ pub trait Desk {
         open_fleets: &[String],
         record: &mut OpenFleet,
         elevated: bool,
+        kept: &[usize],
     ) -> anyhow::Result<String>;
 
     /// Where a peer goes, as [`spot`] finds it.
@@ -126,7 +128,42 @@ pub trait Desk {
     /// Sets the marker that keeps window managers off terminal `w` when
     /// `on`, as [`window::mark`] does, and takes it off otherwise.
     fn mark(&mut self, w: u64, on: bool);
+
+    /// Whether process `pid` runs in the terminal that is window `w`, `None`
+    /// when that cannot be told.
+    fn runs_in(&self, pid: u32, w: u64) -> Option<bool>;
+
+    /// Whether process `pid` is known to run in the terminal that is window
+    /// `w`.
+    fn holds(&self, pid: u32, w: u64) -> bool {
+        self.runs_in(pid, w) == Some(true)
+    }
+
+    /// Every terminal window there is.
+    fn terminals(&self) -> Vec<u64>;
+
+    /// The shells Windows Terminal runs, each with its process mark.
+    fn shells(&self) -> Vec<(u32, String)>;
+
+    /// The shells in terminal `w` that are not of `chain`, each with when it
+    /// started: see [`crate::daemon::other_shells`].
+    fn other_shells(&self, w: u64, chain: &[(u32, u64)]) -> Vec<(Proc, u64)>;
 }
+
+/// Why a terminal that was started is not one yet: its window did not show
+/// in time, and still may.
+#[derive(Debug)]
+pub struct Late;
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Windows Terminal did not show the terminal in time; close it if it shows up late",
+        )
+    }
+}
+
+impl std::error::Error for Late {}
 
 /// The real desktop.
 pub struct Live;
@@ -139,8 +176,9 @@ impl Desk for Live {
         open_fleets: &[String],
         record: &mut OpenFleet,
         elevated: bool,
+        kept: &[usize],
     ) -> anyhow::Result<String> {
-        open(fleet, config, open_fleets, record, elevated)
+        open(fleet, config, open_fleets, record, elevated, kept)
     }
 
     fn spot(
@@ -187,6 +225,33 @@ impl Desk for Live {
         } else if !on {
             window::unmark(w);
         }
+    }
+
+    fn runs_in(&self, pid: u32, w: u64) -> Option<bool> {
+        crate::daemon::in_terminal(pid, w)
+    }
+
+    fn terminals(&self) -> Vec<u64> {
+        terminals().into_iter().collect()
+    }
+
+    fn other_shells(&self, w: u64, chain: &[(u32, u64)]) -> Vec<(Proc, u64)> {
+        use daifuku_win::process;
+        let all = process::snapshot();
+        let here = |pid| self.runs_in(pid, w);
+        crate::daemon::other_shells(&all, process::started, chain, window::pid(w), here)
+    }
+
+    fn shells(&self) -> Vec<(u32, String)> {
+        use daifuku_win::{clock, process};
+        crate::daemon::shells_in(&process::snapshot())
+            .into_iter()
+            .filter_map(|pid| {
+                let at = process::started(pid)?;
+                let mark = daifuku_core::saved::process_mark(pid, at, clock::boot_id());
+                Some((pid, mark))
+            })
+            .collect()
     }
 }
 
@@ -330,6 +395,9 @@ fn terminals() -> BTreeSet<u64> {
 /// Opens `fleet`, or brings back the one that is open: missing terminals are
 /// opened again, and all of them go back to their cells.
 ///
+/// Nothing starts in the cells in `kept`, counted from 0, which wait for a
+/// session of their own.
+///
 /// `record` is the fleet's record, empty when it is not open yet. It holds
 /// every terminal opened so far even when this fails part way, so none is
 /// lost. Returns a line for the person who asked.
@@ -339,6 +407,7 @@ pub fn open(
     open_fleets: &[String],
     record: &mut OpenFleet,
     elevated: bool,
+    kept: &[usize],
 ) -> anyhow::Result<String> {
     record.prune();
     // Terminals past a lowered count are let go first, so they do not keep
@@ -349,9 +418,9 @@ pub fn open(
     let stay_on = record.windows().next().map(|_| record.monitor.clone());
     let (m, cells) = cells(fleet, config, open_fleets, stay_on.as_deref())?;
     settle(fleet, record, &m, cells.len());
-    let empty: Vec<usize> = (0..cells.len())
+    let (kept, empty): (Vec<usize>, Vec<usize>) = (0..cells.len())
         .filter(|&i| record.slots[i].is_none())
-        .collect();
+        .partition(|i| kept.contains(i));
 
     if !empty.is_empty() {
         if fleet.admin && !elevated {
@@ -391,13 +460,37 @@ pub fn open(
     }
 
     place_all(record, &cells, true);
-    outcome(
+    let said = outcome(
         &fleet.name,
         &m.device,
-        cells.len(),
+        cells.len() - kept.len(),
         !empty.is_empty(),
         record.windows().count(),
+    )?;
+    let numbers = empty.iter().map(|slot| slot + 1);
+    Ok(
+        match missing_folder(fleet, numbers, as_user(fleet, elevated)) {
+            Some(missing) => format!("{said}; {missing}"),
+            None => said,
+        },
     )
+}
+
+/// What to say when a folder `fleet` asks for is not there for one of its
+/// terminals `numbers`, which then started where [`directory`] says.
+fn missing_folder(
+    fleet: &Fleet,
+    mut numbers: impl Iterator<Item = usize>,
+    as_user: bool,
+) -> Option<String> {
+    let folder = fleet.directory.as_ref()?;
+    let n = numbers.find(|&n| !folder_exists(&numbered(folder, n), as_user))?;
+    Some(format!(
+        "there is no folder {}, so {} {n} started in {}",
+        numbered(folder, n).display(),
+        fleet.name,
+        directory(fleet, n, as_user).display()
+    ))
 }
 
 /// Why administrator fleet `fleet` cannot open from a daemon with the user's
@@ -420,6 +513,10 @@ fn start_one(
     record: &OpenFleet,
 ) -> anyhow::Result<Option<u64>> {
     let before = terminals();
+    // A plain shell without variables runs in no group, whatever was asked.
+    let grouped =
+        launch.group.is_some() && (launch.command.is_some() || !launch.environment.is_empty());
+    let shells = grouped.then(|| crate::daemon::shells_in(&daifuku_win::process::snapshot()));
     let r = if admin || !elevated {
         terminal::open(wt, launch)
     } else {
@@ -434,7 +531,7 @@ fn start_one(
     } else {
         daifuku_win::process::shell_is_elevated().unwrap_or(false)
     };
-    Ok(wait_for_new(&before, record, expect))
+    Ok(wait_for_new(&before, record, expect, shells))
 }
 
 /// Opens one peer as `spawn` asks, from the fleet `base`: its command,
@@ -487,9 +584,7 @@ pub fn spawn(
     let wt = terminal::find().context("Windows Terminal is not installed")?;
     let mut known = OpenFleet::new("");
     known.slots = taken.iter().copied().map(Some).collect();
-    let w = start_one(&wt, &launch, base.admin, elevated, &known)?.ok_or_else(|| {
-        anyhow!("Windows Terminal did not show the terminal in time; close it if it shows up late")
-    })?;
+    let w = start_one(&wt, &launch, base.admin, elevated, &known)?.ok_or(Late)?;
     if let Spot::Cell { rect, .. } | Spot::Area { rect, .. } = *spot {
         window::place(w, rect);
     }
@@ -806,15 +901,117 @@ fn settle(fleet: &Fleet, record: &mut OpenFleet, m: &MonitorInfo, count: usize) 
 
 /// Waits for the terminal window a launch `elevated` or not opens, as
 /// [`launched`] tells it, until it takes messages, so it is placed and
-/// measured like any other window rather than by a queued move.
-fn wait_for_new(before: &BTreeSet<u64>, record: &OpenFleet, elevated: bool) -> Option<u64> {
-    wait_among(terminals, before, record, elevated, window::is_shown, |w| {
-        daifuku_win::process::is_elevated(window::pid(w))
-    })
+/// measured like any other window rather than by a queued move. One that runs
+/// its shell in a group is told from a window a person opens meanwhile, by the
+/// shells `group` that ran before it: see [`Whose`].
+fn wait_for_new(
+    before: &BTreeSet<u64>,
+    record: &OpenFleet,
+    elevated: bool,
+    group: Option<Vec<u32>>,
+) -> Option<u64> {
+    let elevation = |w| daifuku_win::process::is_elevated(window::pid(w));
+    let shown = window::is_shown;
+    match group {
+        None => wait_among(
+            terminals,
+            before,
+            record,
+            elevated,
+            shown,
+            elevation,
+            Duration::ZERO,
+            |_, _| Whose::Unknown,
+        ),
+        Some(before_it) => wait_among(
+            terminals,
+            before,
+            record,
+            elevated,
+            shown,
+            elevation,
+            PROOF_WAIT,
+            whose_since(before_it),
+        ),
+    }
+}
+
+/// How long a new window may stay unproven before it is taken as the one
+/// waited for, as every new one is where nothing can be proven.
+const PROOF_WAIT: Duration = Duration::from_secs(1);
+
+/// Whose a new terminal window is, as the shells in it say: a launch that runs
+/// its shell in a group starts `daifuku.exe` in the window, and no window a
+/// person opens does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// The launch's.
+    Ours,
+    /// Someone else's, or not known while the launch's own shell runs: that
+    /// one is asked for its window until it says.
+    Other,
+    /// Nothing tells, and the launch's own shell does not run yet.
+    Unknown,
+}
+
+impl Whose {
+    /// Told by where each group's shell that came with the launch or after it
+    /// runs, in this window or another one, `None` while it does not say, and
+    /// by whether another shell does run in this window.
+    fn of(groups: &[Option<bool>], other: bool) -> Self {
+        if groups.contains(&Some(true)) {
+            Self::Ours
+        } else if other || !groups.is_empty() {
+            Self::Other
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// The program that runs a terminal's shell in a group.
+const GROUP: &str = "daifuku.exe";
+
+/// Asks whose a window is, for a launch when the shells `before` ran. Which
+/// window a shell is in takes a helper program to find out, so once it said
+/// that is not asked again. The other shells are asked only where no group
+/// runs yet after [`PROOF_WAIT`]: old ones too, as in a tab a person dragged
+/// out.
+fn whose_since(before: Vec<u32>) -> impl FnMut(u64, Duration) -> Whose {
+    let mut said: BTreeMap<(u32, u64), bool> = BTreeMap::new();
+    move |w, waited| {
+        let all = daifuku_win::process::snapshot();
+        let mut here = |pid: u32| match said.get(&(pid, w)) {
+            Some(&here) => Some(here),
+            None => {
+                let here = crate::daemon::in_terminal(pid, w)?;
+                said.insert((pid, w), here);
+                Some(here)
+            }
+        };
+        let (groups, others): (Vec<u32>, Vec<u32>) = crate::daemon::shells_in(&all)
+            .into_iter()
+            .partition(|pid| !before.contains(pid) && all[pid].name.eq_ignore_ascii_case(GROUP));
+        let groups: Vec<Option<bool>> = groups.into_iter().map(&mut here).collect();
+        let other = groups.is_empty()
+            && waited >= PROOF_WAIT
+            && others.into_iter().any(|pid| here(pid) == Some(true));
+        Whose::of(&groups, other)
+    }
+}
+
+/// Of new windows, each with whose it is and how long it has been there, the
+/// one to take: the launch's own, else the first that is unproven for
+/// `patience`, and never someone else's.
+fn ours_of(new: &[(u64, Whose, Duration)], patience: Duration) -> Option<u64> {
+    let first =
+        |f: &dyn Fn(&(u64, Whose, Duration)) -> bool| new.iter().find(|n| f(n)).map(|&(w, _, _)| w);
+    first(&|n| n.1 == Whose::Ours).or_else(|| first(&|n| n.1 == Whose::Unknown && n.2 >= patience))
 }
 
 /// [`wait_for_new`] over the windows `list` gives. The window it finds is
 /// marked at once, before a window manager can take it.
+#[allow(clippy::too_many_arguments)]
 fn wait_among(
     list: impl Fn() -> BTreeSet<u64>,
     before: &BTreeSet<u64>,
@@ -822,13 +1019,21 @@ fn wait_among(
     elevated: bool,
     shown: impl Fn(u64) -> bool,
     elevation: impl Fn(u64) -> Option<bool>,
+    patience: Duration,
+    mut whose: impl FnMut(u64, Duration) -> Whose,
 ) -> Option<u64> {
     let start = Instant::now();
+    let mut seen: BTreeMap<u64, Instant> = BTreeMap::new();
     while start.elapsed() < SHOW_TIMEOUT {
-        if let Some(w) = list()
+        let new: Vec<(u64, Whose, Duration)> = list()
             .into_iter()
-            .find(|&w| launched(w, before, record, elevated, &shown, &elevation))
-        {
+            .filter(|&w| launched(w, before, record, elevated, &shown, &elevation))
+            .map(|w| {
+                let waited = seen.entry(w).or_insert_with(Instant::now).elapsed();
+                (w, whose(w, waited), waited)
+            })
+            .collect();
+        if let Some(w) = ours_of(&new, patience) {
             Live.mark(w, true);
             while !window::answers(w) && start.elapsed() < SHOW_TIMEOUT {
                 std::thread::sleep(Duration::from_millis(25));
@@ -996,6 +1201,8 @@ mod tests {
             false,
             |_| true,
             |_| Some(false),
+            Duration::ZERO,
+            |_, _| Whose::Unknown,
         );
         assert_eq!(found, Some(new.0));
         assert!(window::is_marked(new.0));
@@ -1020,6 +1227,78 @@ mod tests {
             outcome("agents", d, 1, false, 1).unwrap(),
             "brought back agents (1 terminal)"
         );
+    }
+
+    #[test]
+    fn a_window_a_person_opens_meanwhile_is_not_taken_for_the_launch_s() {
+        use Whose::{Other, Ours, Unknown};
+        let now = Duration::ZERO;
+        let later = PROOF_WAIT;
+        // Theirs before, after and on both sides of ours.
+        for new in [
+            vec![(3, Other, later), (4, Ours, now)],
+            vec![(4, Ours, now), (5, Other, now)],
+            vec![(3, Other, later), (4, Ours, now), (5, Other, now)],
+            vec![(3, Unknown, later), (4, Ours, now)],
+        ] {
+            assert_eq!(ours_of(&new, PROOF_WAIT), Some(4), "{new:?}");
+        }
+        // Ours is late: theirs is not taken in its place, however long it is
+        // there.
+        let theirs = [(3, Other, SHOW_TIMEOUT), (5, Other, SHOW_TIMEOUT)];
+        assert_eq!(ours_of(&theirs, PROOF_WAIT), None);
+        // One that says nothing is taken after a second, and at once where
+        // no window can say anything.
+        let silent = [(3, Unknown, now)];
+        assert_eq!(ours_of(&silent, PROOF_WAIT), None);
+        assert_eq!(ours_of(&[(3, Unknown, later)], PROOF_WAIT), Some(3));
+        assert_eq!(ours_of(&silent, Duration::ZERO), Some(3));
+    }
+
+    #[test]
+    fn a_window_is_the_launch_s_when_its_shell_runs_in_a_group() {
+        assert_eq!(Whose::of(&[Some(true)], false), Whose::Ours);
+        assert_eq!(Whose::of(&[Some(false), Some(true)], true), Whose::Ours);
+        // Its shell runs, elsewhere or without a word yet: a window opened
+        // through Windows' default terminal never gets a shell to ask.
+        assert_eq!(Whose::of(&[Some(false)], false), Whose::Other);
+        assert_eq!(Whose::of(&[None], false), Whose::Other);
+        // It does not run yet.
+        assert_eq!(Whose::of(&[], false), Whose::Unknown);
+        assert_eq!(Whose::of(&[], true), Whose::Other, "a tab dragged out");
+    }
+
+    #[test]
+    fn the_wait_goes_on_past_a_window_that_is_not_the_launch_s() {
+        use crate::test_support::OwnWindow;
+        let (theirs, ours) = (OwnWindow::new(), OwnWindow::new());
+        let rounds = std::cell::Cell::new(0);
+        let found = wait_among(
+            || {
+                rounds.set(rounds.get() + 1);
+                let mut all = BTreeSet::from([theirs.0]);
+                if rounds.get() > 3 {
+                    all.insert(ours.0);
+                }
+                all
+            },
+            &BTreeSet::new(),
+            &OpenFleet::new("crew"),
+            false,
+            |_| true,
+            |_| Some(false),
+            PROOF_WAIT,
+            |w, _| {
+                if w == ours.0 {
+                    Whose::Ours
+                } else {
+                    Whose::Other
+                }
+            },
+        );
+        assert_eq!(found, Some(ours.0));
+        assert!(!window::is_marked(theirs.0), "left alone");
+        Live.mark(ours.0, false);
     }
 
     #[test]
@@ -1060,6 +1339,26 @@ mod tests {
         };
         assert!(directory(&fleet, 1, false).is_dir());
         assert!(directory(&fleet, 1, true).is_dir());
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_is_said_with_where_the_terminal_went() {
+        let fleet = Fleet {
+            directory: Some(r"C:\no\such\place-{n}".into()),
+            ..Fleet::default()
+        };
+        let said = missing_folder(&fleet, 2..=3, false).unwrap();
+        assert!(
+            said.starts_with(r"there is no folder C:\no\such\place-2, so agents 2 started in "),
+            "{said}"
+        );
+        assert_eq!(missing_folder(&fleet, 0..0, false), None, "none started");
+        let there = Fleet {
+            directory: Some(std::env::temp_dir()),
+            ..Fleet::default()
+        };
+        assert_eq!(missing_folder(&there, 1..=2, false), None);
+        assert_eq!(missing_folder(&Fleet::default(), 1..=2, false), None);
     }
 
     #[test]

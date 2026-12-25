@@ -13,15 +13,15 @@ daifuku: Daifuku is not running; `daifuku doctor` says why
 
 | Command | Does |
 |---|---|
-| `daifuku open [fleet]` | Open a fleet, or bring it back if it is open. Without a name, the first fleet in the config. |
+| `daifuku open [fleet]` | Open a fleet, or bring it back if it is open. Without a name, the first fleet in the config. Fails, with the count, when it started fewer terminals than the fleet has. |
 | `daifuku snap` | Put every fleet terminal back in its cell. |
-| `daifuku close [fleet]` | Close a fleet's terminals. Without a name, the first fleet. |
+| `daifuku close [fleet]` | Close a fleet's terminals. Without a name, the first fleet. Fails, with the count, when one is still open after the wait. |
 | `daifuku close --all` | Close every open fleet. |
 | `daifuku close --terminal <window or label>` | Close one terminal Daifuku knows: a fleet's, a spawned one or one an agent reports from. A label is looked for first, then a window handle. Fails when the terminal is still open after the wait, as when Windows Terminal asks about closing its tabs. |
 | `daifuku next` | Focus the agent that has waited longest, then the failed ones. |
 | `daifuku demo` | Open six scripted demo agents, to see Daifuku without a real agent. |
 | `daifuku spawn [--dir D] [--label L] [--resume ID] [--fleet F] [--monitor M] [--area A] [--priority P] [--cell [N]]` | Open one agent terminal on its own, from a fleet's command, profile, account and administrator setting (by default the fleet of the terminal it runs in, else the first fleet), in `--dir` (this folder by default). `--monitor` and `--area` put it there. Without them it takes the first free cell of its fleet's grid while the fleet is open, and otherwise fills the fleet's monitor and area; with no fleet in the config it stays where Windows Terminal opens it. `--cell` puts it in the first free cell of its fleet's grid, open or not, `--cell 2` in that cell while it is free. In a cell it is one of the fleet's terminals, which `snap`, `close <fleet>` and the close key treat as the others, also after the daemon restarts. With `--cell` and every cell taken it fails and opens nothing. Its environment is the user's own, without any `CLAUDE*` variable, plus its fleet's `account` variables. `--json` prints `{"result":"spawned","window":...,"label":...}`, with `"fleet"` and `"cell"` when it took a cell, `"monitor"` and `"area"` when it was put on a monitor without a cell. |
-| `daifuku restore [--dry-run] [--forget]` | Open again the spawned terminals that were open when Windows last stopped, and the ones closed with their fleet by `close` or the close key, each resuming its last session in its own folder (`--resume <id>` for Claude Code, `codex resume <id>` for Codex). One that had a cell goes back to it, or beside its fleet when the cell is taken. Never a session that runs already. `--dry-run` lists them, `--forget` drops them. Opening a fleet with `resume` does this for its own terminals first. |
+| `daifuku restore [--dry-run] [--forget]` | Open again the spawned terminals that were open when Windows last stopped or you signed out, and the ones closed with their fleet by `close` or the close key, each resuming its last session in its own folder (`--resume <id>` for Claude Code, `codex resume <id>` for Codex). One that had a cell goes back to it, or beside its fleet when the cell is taken. Never a session that runs already. `--dry-run` lists them, `--forget` drops them. Opening a fleet with `resume` does this for its own terminals first. |
 | `daifuku label <window> [label]` | Give a terminal a label, which `status` shows and `wait` takes; the label goes with the session the terminal runs. Without a label, take it away. |
 | `daifuku wait <window or label> [--until turn\|stopped\|done\|waiting\|failed] [--timeout S]` | Wait for an agent. `turn`, the default, is the end of its next turn: working first, then anything else. Prints the state reached, `exited` when the agent ended in a terminal that stays open, `closed` when the terminal closed. Exit 1 with code `timeout` after `--timeout` seconds (3600). |
 | `daifuku status` | Show the daemon version, whether it runs elevated, the config in use, every hotkey (refused ones included), open fleets, every agent, and each account's use of its limits. |
@@ -96,7 +96,7 @@ The program is an executable found on `PATH`, not a PowerShell line; for one, ru
 | `daifuku config --path` | Print the config file's path. | any terminal |
 | `daifuku schema` | Print the config file's JSON schema. | any terminal |
 
-Install and uninstall print one line per step, a label padded to 13 characters, then the detail, for example `installed    C:\Program Files\Daifuku`, `hooks        added 17 to C:\Users\<you>\.claude\settings.json`, `kept         C:\ProgramData\Daifuku (config, logs and saved state; --purge removes them)`. Errors go to standard error as `daifuku: <message>` with exit code 1.
+Install and uninstall print one line per step, a label padded to 13 characters, then the detail, for example `installed    C:\Program Files\Daifuku`, `hooks        added 17 to C:\Users\<you>\.claude\settings.json`, `kept         C:\ProgramData\Daifuku (config, logs and saved state; delete this folder to remove them)`. Errors go to standard error as `daifuku: <message>` with exit code 1.
 
 ## Hidden commands
 

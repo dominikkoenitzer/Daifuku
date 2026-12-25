@@ -43,6 +43,9 @@ pub struct Book {
     entries: Vec<Entry>,
     /// Terminal windows and their account's folder, least recent first.
     windows: Vec<(u64, String)>,
+    /// The last report of each terminal, as [`Book::windows`]: a status line
+    /// drawn again says the same as before.
+    said: Vec<(u64, Limits)>,
     /// What [`Book::watch`] last saw of each account's windows.
     seen: Vec<(Vec<String>, LimitWindow, Seen)>,
     /// Where the numbers are kept across a restart, `None` when they are
@@ -69,6 +72,16 @@ impl Book {
         if report.usage.is_empty() {
             return false;
         }
+        let before = window.and_then(|w| {
+            let i = self.said.iter().position(|(x, _)| *x == w)?;
+            Some(self.said.remove(i).1)
+        });
+        if let Some(w) = window {
+            if self.said.len() >= MAX_WINDOWS {
+                self.said.remove(0);
+            }
+            self.said.push((w, report.usage));
+        }
         let key = folder_key(Path::new(folder));
         let old = self
             .entries
@@ -84,11 +97,13 @@ impl Book {
             five_hour: newer(
                 report.usage.five_hour,
                 old.as_ref().and_then(|e| e.limits.five_hour),
+                before.map(|b| b.five_hour),
                 FIVE_HOURS,
             ),
             seven_day: newer(
                 report.usage.seven_day,
                 old.as_ref().and_then(|e| e.limits.seven_day),
+                before.map(|b| b.seven_day),
                 SEVEN_DAYS,
             ),
         };
@@ -251,12 +266,32 @@ impl Book {
     }
 }
 
+/// How far apart two reports may put the reset of one window, in seconds.
+const SAME: u64 = 60;
+
 /// What a report says of a window `length` seconds long, else what was
 /// known: a terminal that still shows the window before the one known keeps
-/// the newer numbers.
-fn newer(reported: Option<Window>, known: Option<Window>, length: u64) -> Option<Window> {
+/// the newer numbers. Within one window use only rises, but for a limit that
+/// was raised, so a lower number is taken only from a terminal whose own
+/// number changed: `before` is what it said last. One that says the same
+/// again may be idle and changes nothing, be it lower or higher; so may one
+/// whose first number is lower.
+fn newer(
+    reported: Option<Window>,
+    known: Option<Window>,
+    before: Option<Option<Window>>,
+    length: u64,
+) -> Option<Window> {
     match (reported, known) {
         (Some(r), Some(k)) if k.resets_at > r.resets_at.saturating_add(length / 2) => Some(k),
+        (Some(r), Some(k)) if k.resets_at.abs_diff(r.resets_at) < SAME => {
+            let same = |b: Window| b.used == r.used && b.resets_at.abs_diff(r.resets_at) < SAME;
+            Some(match before.flatten() {
+                Some(b) if same(b) => k,
+                None if k.used > r.used => k,
+                _ => r,
+            })
+        }
         (r, k) => r.or(k),
     }
 }
@@ -336,6 +371,69 @@ mod tests {
         assert_eq!(work.seven_day.unwrap().used, 20);
         assert!(work.warning);
         assert_eq!(b.folder_of(7), Some(r"C:\Users\me\.claude-work"));
+    }
+
+    #[test]
+    fn an_old_number_shown_again_lifts_no_stop_and_repeats_no_event() {
+        let config = Config::from_json(
+            r#"{"accounts":{"work":{"claude":"C:\\Users\\me\\.claude-work",
+                "stop_at":[{"share":75}]}}}"#,
+        )
+        .unwrap();
+        let folder = r"C:\Users\me\.claude-work";
+        let time = LocalTime {
+            now: NOW + 20,
+            weekday: 0,
+            minute: 600,
+        };
+        let mut b = Book::default();
+        let mut events = Vec::new();
+        let mut used = Vec::new();
+        // Terminal 7 works, 8 is idle and shows its old number.
+        for (n, w) in [(60, 7), (80, 7), (30, 8), (81, 7), (30, 8), (82, 7)] {
+            b.note(&report(folder, Some(n), None), Some(w), stamp(NOW));
+            events.extend(b.watch(&config, time));
+            used.push(b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used);
+        }
+        assert_eq!(used, [60, 80, 80, 81, 81, 82]);
+        assert_eq!(events.len(), 1, "the stop is told once: {events:?}");
+        // A limit raised in the middle of the window: the terminal at work
+        // says less than it did, and that counts.
+        b.note(&report(folder, Some(41), None), Some(7), stamp(NOW));
+        assert_eq!(
+            b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used,
+            41
+        );
+        // Idle ones repeat what they showed before that.
+        for (n, w) in [(30, 8), (42, 7), (30, 8), (42, 7)] {
+            b.note(&report(folder, Some(n), None), Some(w), stamp(NOW));
+        }
+        b.note(&report(folder, Some(90), None), Some(9), stamp(NOW));
+        b.note(&report(folder, Some(43), None), Some(7), stamp(NOW));
+        b.note(&report(folder, Some(90), None), Some(9), stamp(NOW));
+        assert_eq!(
+            b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used,
+            43,
+            "an old high number does not come back"
+        );
+        // Neither does a first number that is lower, from a terminal or from
+        // none: who sent it may have been idle for long.
+        for w in [Some(10), None, None] {
+            b.note(&report(folder, Some(5), None), w, stamp(NOW));
+            assert_eq!(
+                b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used,
+                43,
+                "{w:?}"
+            );
+        }
+        // The next window starts low again.
+        let mut next = report(folder, Some(3), None);
+        next.usage.five_hour.as_mut().unwrap().resets_at += FIVE_HOURS;
+        assert!(b.note(&next, None, stamp(NOW)));
+        assert_eq!(
+            b.limits(Path::new(folder)).unwrap().five_hour.unwrap().used,
+            3
+        );
     }
 
     #[test]

@@ -47,6 +47,35 @@ impl Stamp {
     }
 }
 
+/// How a sign-in kept on disk compares with the one now. Signing out closes
+/// every window without a new start of Windows, so the boot id alone does not
+/// tell a window closed by hand from one the sign-out took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    /// The same, or a file from before sign-ins were kept.
+    Same,
+    /// An earlier one: its windows are gone, whatever has their numbers now.
+    Other,
+    /// One of the two did not read.
+    Unknown,
+}
+
+impl SignIn {
+    /// Compares the sign-in `then` a file names with the one `now`, each the
+    /// number of its Windows session, 0 for one that did not read: Windows
+    /// keeps session 0 for services, so nobody signs in to it.
+    #[must_use]
+    pub const fn of(then: Option<u32>, now: u32) -> Self {
+        match then {
+            None => Self::Same,
+            Some(0) => Self::Unknown,
+            Some(_) if now == 0 => Self::Unknown,
+            Some(n) if n == now => Self::Same,
+            Some(_) => Self::Other,
+        }
+    }
+}
+
 /// The daemon's state as written to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Saved {
@@ -56,6 +85,10 @@ pub struct Saved {
     pub boot_id: u64,
     /// The interrupt time of the save, in 100 ns ticks since Windows started.
     pub at: u64,
+    /// The sign-in its windows belong to, as [`SignIn`] numbers it, missing
+    /// in a save from a version that kept none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<u32>,
     /// Every agent session.
     pub agents: Agents<u64>,
     /// Every open fleet.
@@ -63,6 +96,45 @@ pub struct Saved {
     /// Since when each session has shown its state in its window, as an
     /// interrupt time.
     pub shown: Vec<SavedShown>,
+    /// The agents' own processes, missing in a save from a version that kept
+    /// none.
+    #[serde(default)]
+    pub processes: Vec<SavedProcess>,
+}
+
+/// One agent's process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProcess {
+    /// Its id, which Windows may have given to another one since.
+    pub pid: u32,
+    /// Which process of that id it was, by [`process_mark`].
+    pub mark: String,
+    /// The sessions it reported.
+    pub sessions: Vec<String>,
+    /// The ones another took the place of without a word that they ended,
+    /// each with the interrupt time it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub displaced: Vec<(String, u64)>,
+    /// Whether it is an agent for sure, not the shell of one.
+    #[serde(default)]
+    pub sure: bool,
+}
+
+/// Tells process `pid`, which started at `started`, from every other one that
+/// has its id in the start of Windows `boot_id`. When a process started is a
+/// clock time, which no file keeps: some four billion moments share each mark,
+/// so none can be read off it.
+#[must_use]
+pub fn process_mark(pid: u32, started: u64, boot_id: u64) -> String {
+    // The mixing step of the SplitMix64 generator.
+    const fn mix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let mixed = mix(mix(mix(boot_id) ^ started) ^ pid as u64);
+    format!("{:08x}", mixed >> 32)
 }
 
 /// One open fleet.
@@ -91,12 +163,14 @@ pub struct SavedShown {
 
 impl Saved {
     /// Whether a daemon may take this save back, at the interrupt time
-    /// `ticks` of the start of Windows `boot_id` names: the same start, and
-    /// a save younger than [`FRESH_SECONDS`].
+    /// `ticks` of the start of Windows `boot_id` names and in sign-in
+    /// `sign_in`: the same start, a save younger than [`FRESH_SECONDS`], and
+    /// no sign-out since, which took every window in it.
     #[must_use]
-    pub const fn usable(&self, boot_id: u64, ticks: u64) -> bool {
+    pub const fn usable(&self, boot_id: u64, sign_in: u32, ticks: u64) -> bool {
         let same_start = self.boot_id != 0 && self.boot_id == boot_id && self.at <= ticks;
-        same_start && ticks - self.at <= FRESH_SECONDS * TICKS_PER_SECOND
+        let signed_out = matches!(SignIn::of(self.sign_in, sign_in), SignIn::Other);
+        same_start && !signed_out && ticks - self.at <= FRESH_SECONDS * TICKS_PER_SECOND
     }
 }
 
@@ -107,33 +181,74 @@ mod tests {
 
     const HOUR: u64 = 3600 * TICKS_PER_SECOND;
 
+    #[test]
+    fn a_sign_in_is_compared_only_when_both_read() {
+        assert_eq!(SignIn::of(None, 3), SignIn::Same, "an older file");
+        assert_eq!(SignIn::of(Some(3), 3), SignIn::Same);
+        assert_eq!(SignIn::of(Some(2), 3), SignIn::Other);
+        assert_eq!(SignIn::of(Some(0), 3), SignIn::Unknown);
+        assert_eq!(SignIn::of(Some(3), 0), SignIn::Unknown);
+    }
+
+    #[test]
+    fn a_save_from_before_a_sign_out_is_not_taken_back() {
+        let in_sign_in = |sign_in| Saved {
+            sign_in,
+            ..saved(1_000, HOUR)
+        };
+        assert!(in_sign_in(Some(3)).usable(1_000, 3, HOUR));
+        assert!(!in_sign_in(Some(2)).usable(1_000, 3, HOUR));
+        assert!(in_sign_in(None).usable(1_000, 3, HOUR), "an older save");
+    }
+
     fn saved(boot_id: u64, at: u64) -> Saved {
         Saved {
             boot_id,
             at,
+            sign_in: None,
             agents: Agents::new(),
             fleets: Vec::new(),
             shown: Vec::new(),
+            processes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_process_mark_tells_two_starts_of_one_id_apart() {
+        let at = 134_109_000_000_000_000;
+        let mark = process_mark(4_200, at, 290);
+        assert_eq!(mark, process_mark(4_200, at, 290));
+        assert_ne!(mark, process_mark(4_200, at + 1, 290));
+        assert_ne!(mark, process_mark(4_204, at, 290));
+        assert_ne!(mark, process_mark(4_200, at, 291));
+        assert_eq!(mark.len(), 8, "{mark}: shorter than any moment");
+    }
+
+    #[test]
+    fn a_save_without_processes_reads() {
+        let mut old = serde_json::to_value(saved(1_000, HOUR)).unwrap();
+        old.as_object_mut().unwrap().remove("processes");
+        let back: Saved = serde_json::from_value(old).unwrap();
+        assert!(back.processes.is_empty());
     }
 
     #[test]
     fn a_fresh_save_from_this_start_of_windows_is_taken_back() {
         let s = saved(290, HOUR);
-        assert!(s.usable(290, HOUR));
-        assert!(s.usable(290, HOUR + 5 * TICKS_PER_SECOND));
+        assert!(s.usable(290, 3, HOUR));
+        assert!(s.usable(290, 3, HOUR + 5 * TICKS_PER_SECOND));
     }
 
     #[test]
     fn a_save_from_another_start_of_windows_is_not() {
         let s = saved(290, HOUR);
         // Windows started again; its interrupt time began anew.
-        assert!(!s.usable(291, 30 * TICKS_PER_SECOND));
+        assert!(!s.usable(291, 3, 30 * TICKS_PER_SECOND));
         // Started again, and already up longer than at the save.
-        assert!(!s.usable(291, HOUR + TICKS_PER_SECOND));
+        assert!(!s.usable(291, 3, HOUR + TICKS_PER_SECOND));
         // An interrupt time behind the save's is another start, whatever
         // the boot id says.
-        assert!(!s.usable(290, HOUR - 1));
+        assert!(!s.usable(290, 3, HOUR - 1));
     }
 
     #[test]
@@ -145,15 +260,15 @@ mod tests {
         assert!(text.contains(r#""boot":"#), "{text}");
         let old: Saved = serde_json::from_str(&text).unwrap();
         assert_eq!(old.boot_id, 0);
-        assert!(!old.usable(0, 1));
-        assert!(!saved(0, HOUR).usable(0, HOUR));
+        assert!(!old.usable(0, 3, 1));
+        assert!(!saved(0, HOUR).usable(0, 3, HOUR));
     }
 
     #[test]
     fn a_stale_save_is_not() {
         let s = saved(290, HOUR);
-        assert!(s.usable(290, HOUR + FRESH_SECONDS * TICKS_PER_SECOND));
-        assert!(!s.usable(290, HOUR + FRESH_SECONDS * TICKS_PER_SECOND + 1));
+        assert!(s.usable(290, 3, HOUR + FRESH_SECONDS * TICKS_PER_SECOND));
+        assert!(!s.usable(290, 3, HOUR + FRESH_SECONDS * TICKS_PER_SECOND + 1));
     }
 
     #[test]

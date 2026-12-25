@@ -35,12 +35,29 @@ fn enabled() -> bool {
     std::env::var("DAIFUKU_E2E").is_ok_and(|v| v == "1")
 }
 
+/// The `daifuku` the tests and the hooks in their terminals run: a copy in a
+/// folder without a daemon.
+///
+/// A hook or a command that finds no daemon starts the `daifukud.exe` next to
+/// it. In a terminal that outlives the test's daemon for a moment that would
+/// be a daemon on the installed config, which no test knows of and which
+/// stays after the run. The folder is this run's own, as Windows does not
+/// overwrite a copy that still runs from the run before.
 fn cli() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_daifuku"))
+    static COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    COPY.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("cli-alone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("daifuku.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_daifuku"), &copy).unwrap();
+        copy
+    })
+    .clone()
 }
 
 fn daemon_exe() -> PathBuf {
-    cli().with_file_name("daifukud.exe")
+    Path::new(env!("CARGO_BIN_EXE_daifuku")).with_file_name("daifukud.exe")
 }
 
 fn scratch() -> PathBuf {
@@ -248,10 +265,10 @@ fn a_hook_in_a_real_console_colours_its_window_and_the_border_follows_it_away() 
 
     let reply = Command::new(cli()).arg("stop").output().unwrap();
     assert!(String::from_utf8_lossy(&reply.stdout).contains("stopping"));
-    let mut daemon = cleanup.0.pop().unwrap();
     wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
+        cleanup.0.last_mut().unwrap().try_wait().ok().flatten()
     });
+    cleanup.0.pop();
     steps += 1;
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -501,11 +518,7 @@ fn a_fleet_opens_in_its_grid_snaps_back_and_closes() {
     assert!(again.contains("no fleet is open"), "{again}");
     steps += 1;
 
-    let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
-    wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
-    });
+    stop(&mut cleanup);
     let _ = std::fs::remove_dir_all(&dir);
     println!("e2e: {steps} steps passed");
 }
@@ -646,29 +659,22 @@ fn a_fleet_on_an_account_signs_every_terminal_in_to_it_and_no_other_fleet() {
     wait_for("the peer to close", Duration::from_secs(15), || {
         (!window::exists(peer)).then_some(())
     });
-    let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
-    wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
-    });
+    stop(&mut cleanup);
     let _ = std::fs::remove_dir_all(&dir);
     println!("e2e: {steps} steps passed");
 }
 
 /// What Claude Code hands its status line: the account has used `five_hour`
-/// percent of a 5-hour window an hour from its reset, and 35 of its week.
-fn status_line_input(dir: &Path, name: &str, five_hour: f64) -> PathBuf {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+/// percent of a 5-hour window that has an hour left at `now`, and `week` percent
+/// of its week.
+fn status_line_input(dir: &Path, name: &str, now: u64, five_hour: f64, week: u8) -> PathBuf {
     let file = dir.join(format!("{name}.json"));
     let json = serde_json::json!({
         "session_id": "e2e",
         "model": { "id": "e2e" },
         "rate_limits": {
             "five_hour": { "used_percentage": five_hour, "resets_at": now + 3600 },
-            "seven_day": { "used_percentage": 35, "resets_at": now + 3 * 86_400 }
+            "seven_day": { "used_percentage": week, "resets_at": now + 3 * 86_400 }
         }
     });
     std::fs::write(&file, json.to_string()).unwrap();
@@ -700,14 +706,21 @@ fn an_account_s_status_line_shows_its_use_and_warns_on_its_borders() {
 
     // An agent's console on the account: its hook says it works, then its
     // status line reports 80 % of the 5-hour window, past the warn at 77.
+    // It goes on with what the file `low` says, once that is there.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let low = dir.join("low.json");
     let tag = format!("daifuku-e2e-usage-{}", std::process::id());
     let printed = dir.join("line.txt");
     let script = format!(
-        "title {tag} & \"{h}\" hook < \"{k}\" & \"{h}\" status-line < \"{s}\" > \"{p}\" & ping -n 60 127.0.0.1 >nul",
+        "title {tag} & \"{h}\" hook < \"{k}\" & \"{h}\" status-line < \"{s}\" > \"{p}\" & for /l %i in (1,1,120) do @(if exist \"{l}\" \"{h}\" status-line --quiet < \"{l}\") & ping -n 2 127.0.0.1 >nul",
         h = cli().display(),
         k = event(&dir, "PreToolUse").display(),
-        s = status_line_input(&dir, "high", 80.4).display(),
+        s = status_line_input(&dir, "high", now, 80.4, 35).display(),
         p = printed.display(),
+        l = low.display(),
     );
     let console = Command::new("cmd.exe")
         .args(["/d", "/s", "/c"])
@@ -769,16 +782,32 @@ fn an_account_s_status_line_shows_its_use_and_warns_on_its_borders() {
     );
     steps += 1;
 
-    // A later report under the warn, from anywhere on the account, takes the
-    // warning off its agents; quiet, it prints nothing.
+    // A lower number from elsewhere on the account changes nothing, as it may
+    // be an old one shown again. The week it reports is higher and counts, so
+    // the daemon has read the report. Quiet, it prints nothing.
+    let elsewhere = status_line_input(&dir, "elsewhere", now, 10.0, 36);
     let quiet = Command::new(cli())
         .args(["status-line", "--quiet"])
         .env("CLAUDE_CONFIG_DIR", &account)
-        .stdin(std::fs::File::open(status_line_input(&dir, "low", 10.0)).unwrap())
+        .stdin(std::fs::File::open(elsewhere).unwrap())
         .output()
         .unwrap();
     assert!(quiet.status.success());
     assert!(quiet.stdout.is_empty(), "{quiet:?}");
+    let usage = wait_for("the week from elsewhere", Duration::from_secs(10), || {
+        status()?
+            .usage
+            .into_iter()
+            .find(|u| u.seven_day.is_some_and(|w| w.used == 36))
+    });
+    assert_eq!(usage.five_hour.unwrap().used, 80);
+    assert!(usage.warning);
+    steps += 1;
+
+    // The terminal that said 80 % says less, as after a limit that was raised:
+    // that counts and takes the warning off the account's agents.
+    let written = status_line_input(&dir, "low-soon", now, 10.0, 35);
+    std::fs::rename(written, &low).unwrap();
     wait_for("the warning to go", Duration::from_secs(10), || {
         let s = status()?;
         let agent = s.agents.iter().find(|a| a.title.contains(&tag))?;
@@ -1033,11 +1062,7 @@ fn next_brings_each_waiting_agent_up_and_enter_approves_it() {
     }
 
     let _ = run(&["close", "demo"]);
-    let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
-    wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
-    });
+    stop(&mut cleanup);
     let _ = std::fs::remove_dir_all(&dir);
     println!("e2e: {steps} steps passed");
 }
@@ -1110,13 +1135,14 @@ fn start_with(config: &Path, state: Option<&Path>, vars: &[(&str, &str)]) -> (Cl
     (cleanup, first)
 }
 
-/// Stops the test's daemon and waits for it to exit.
+/// Stops the test's daemon and waits for it to exit. The cleanup holds it
+/// until then, so one that does not stop is ended when the test fails.
 fn stop(cleanup: &mut Cleanup) {
     let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
     wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
+        cleanup.0.last_mut().unwrap().try_wait().ok().flatten()
     });
+    cleanup.0.pop();
 }
 
 /// A plain window of the test's own, on a thread of its own that answers its

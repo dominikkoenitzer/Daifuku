@@ -150,6 +150,22 @@ mod tests {
             device(pick(&single, &MonitorPick::Cursor, (-5000, -5000))),
             r"\\.\DISPLAY1"
         );
+        // Not to the first one listed.
+        let two = vec![
+            mon(r"\\.\DISPLAY2", Rect::new(-1920, 0, 0, 1080), false),
+            mon(r"\\.\DISPLAY1", Rect::new(0, 0, 2560, 1440), true),
+        ];
+        for choice in [
+            MonitorPick::Portrait,
+            MonitorPick::Cursor,
+            MonitorPick::Device(r"\\.\DISPLAY9".into()),
+        ] {
+            assert_eq!(
+                device(pick(&two, &choice, (9000, 9000))),
+                r"\\.\DISPLAY1",
+                "{choice}"
+            );
+        }
     }
 
     #[test]
