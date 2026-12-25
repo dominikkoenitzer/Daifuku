@@ -1213,12 +1213,25 @@ fn config_validate(file: Option<std::path::PathBuf>, json: bool) -> ExitCode {
             ExitCode::FAILURE
         }
     };
+    let installed = file.is_none();
     let file = match file.map_or_else(default_config_file, Ok) {
         Ok(file) => file,
         Err((code, message)) => return fail(code, &message),
     };
     let path = file.display().to_string();
-    match validate::file(&file) {
+    #[cfg(windows)]
+    let checked = if installed {
+        validate::read(&file, daifuku_win::setup::read_config)
+    } else {
+        validate::file(&file)
+    };
+    // There is no installed one here: the file was named.
+    #[cfg(not(windows))]
+    let checked = {
+        let _ = installed;
+        validate::file(&file)
+    };
+    match checked {
         Ok(()) if json => {
             output::print_json(&output::Validated { ok: true, path });
             ExitCode::SUCCESS

@@ -1124,6 +1124,11 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                 std::fs::write(file, starter_config())?;
                 println!("wrote config {}", file.display());
             }
+            if setup::others_may_write(file).unwrap_or(false) {
+                println!(
+                    "config       another account on this PC could change it until now: look through it with `daifuku config`. Their Daifuku runs on the defaults from here on"
+                );
+            }
             match setup::secure_config(file, writer.as_deref()) {
                 Ok(()) => {}
                 // Only the right to edit it without a prompt is missing.
@@ -1470,14 +1475,13 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
         "run `daifuku install` again",
     );
     // No file is the default config; a file that cannot be read is not.
-    let config =
-        paths::config_file().map(
-            |p| match std::fs::read(&p).and_then(|b| config::decode(&b)) {
-                Ok(text) => Config::from_json(&text).map_err(|e| e.to_string()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-                Err(e) => Err(format!("{}: {}", p.display(), config::io_reason(&e))),
-            },
-        );
+    let config = paths::config_file().map(|p| {
+        match setup::read_config(&p).and_then(|b| config::decode(&b)) {
+            Ok(text) => Config::from_json(&text).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("{}: {}", p.display(), config::io_reason(&e))),
+        }
+    });
     // Whether the config asks for an elevated daemon. Only an elevated daemon
     // keeps a logon task; the ordinary one starts on demand, so a missing
     // task is no fault there.
@@ -2222,7 +2226,7 @@ pub(crate) fn config_on_disk() -> Result<Config, String> {
     let Some(file) = paths::config_file() else {
         return Ok(Config::default());
     };
-    match std::fs::read(&file) {
+    match setup::read_config(&file) {
         Ok(bytes) => {
             let text = config::decode(&bytes).map_err(|e| e.to_string())?;
             Config::from_json(&text).map_err(|e| e.to_string())

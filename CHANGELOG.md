@@ -32,6 +32,11 @@
 - Updating with a mistake in the config of an elevated daemon keeps its logon
   task and the config's access list, and says where the mistake is. It took
   the task away and let your ordinary programs write the config.
+- A terminal whose agent ended stays open while a shell of your own runs in
+  another pane or tab of it.
+- On a PC with several users, Daifuku no longer runs a config that another
+  account may change: that person could choose what it starts as you. It runs
+  on the defaults and says why; `daifuku install` makes the config yours.
 
 ## 0.4.6, 2026-12-24
 

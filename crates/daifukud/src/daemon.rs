@@ -180,6 +180,9 @@ struct Peer {
 struct Daemon {
     config: Config,
     config_path: PathBuf,
+    /// Reads the config: [`setup::read_config`] for the installed one, which
+    /// is one for the whole PC, so another person's is not run as this user.
+    read_config: fn(&std::path::Path) -> std::io::Result<Vec<u8>>,
     config_error: Option<String>,
     agents: Agents<u64>,
     fleets: Vec<OpenFleet>,
@@ -354,6 +357,9 @@ pub fn run(config_override: Option<PathBuf>, state_dir: Option<PathBuf>) -> anyh
         d.usage.file = Some(files.usage);
         d.queue.file = Some(files.tasks);
     }
+    if keeps_state {
+        d.read_config = setup::read_config;
+    }
     d.load_config();
     d.usage.load(wall_seconds());
     d.queue
@@ -430,6 +436,7 @@ impl Daemon {
         Self {
             config: Config::default(),
             config_path,
+            read_config: |file| std::fs::read(file),
             config_error: None,
             agents: Agents::new(),
             fleets: Vec::new(),
@@ -510,7 +517,7 @@ impl Daemon {
 
     fn load_config(&mut self) {
         self.config_stamp = stamp(&self.config_path);
-        let text = match std::fs::read(&self.config_path)
+        let text = match (self.read_config)(&self.config_path)
             .and_then(|b| daifuku_core::config::decode(&b))
         {
             Ok(t) => {
@@ -2276,10 +2283,7 @@ impl Daemon {
                 .and_then(|&(pid, _)| job::members(pid));
             let mut still = still_running(&all, process::started, &left.chain, group);
             if still.is_empty() {
-                let desk = &self.desk;
-                still = other_shells(&all, process::started, &left.chain, window::pid(w), |pid| {
-                    desk.runs_in(pid, w)
-                });
+                still = self.desk.other_shells(w, &left.chain);
             }
             if still.is_empty() {
                 if close(w) {
@@ -4168,7 +4172,7 @@ fn still_running(
 /// of the window's process `terminal`, which can own other windows too, that
 /// are not of `chain` and run in this one as `here` says, or of which it
 /// cannot tell.
-fn other_shells(
+pub(crate) fn other_shells(
     all: &HashMap<u32, process::Proc>,
     started: impl Fn(u32) -> Option<u64>,
     chain: &[(u32, u64)],
@@ -5627,6 +5631,27 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert_eq!(close_left_after(&mut d, LEFT_GRACE), [7]);
+    }
+
+    #[test]
+    fn a_terminal_waits_for_someone_s_own_shell_as_for_what_its_agent_started() {
+        let (mut d, notes) = with_snaps(r#"{"fleets":[{"name":"crew","count":1}]}"#);
+        let mut record = OpenFleet::new("crew");
+        record.slots = vec![Some(7)];
+        d.fleets.push(record);
+        let (mut agent, mut mine) = (sleeper(), sleeper());
+        notes.panes.borrow_mut().push(mine.id());
+        resident(&mut d, 7, agent.id());
+        let _ = agent.kill();
+        let _ = agent.wait();
+        let _ = close_left_after(&mut d, std::time::Duration::ZERO);
+        let long = LEFT_GRACE + std::time::Duration::from_secs(1);
+        assert!(close_left_after(&mut d, long).is_empty(), "theirs runs");
+        assert!(close_left_after(&mut d, long).is_empty(), "and still does");
+        let _ = mine.kill();
+        let _ = mine.wait();
+        notes.panes.borrow_mut().clear();
+        assert_eq!(close_left_after(&mut d, long), [7]);
     }
 
     #[test]
@@ -7481,6 +7506,39 @@ mod tests {
     }
 
     #[test]
+    fn a_config_another_account_may_change_is_not_used() {
+        let folder = tempfile::Folder::new();
+        let mut d = daemon();
+        d.config_path = folder.0.join("daifuku.json");
+        let write = |name: &str| {
+            let text = format!(r#"{{"fleets":[{{"name":"{name}","command":"{name}"}}]}}"#);
+            std::fs::write(folder.0.join("daifuku.json"), text).unwrap();
+        };
+        let theirs: fn(&std::path::Path) -> std::io::Result<Vec<u8>> = |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "another account on this PC may change it",
+            ))
+        };
+        // At the start: the defaults, and `status` says why.
+        write("theirs");
+        d.read_config = theirs;
+        d.load_config();
+        assert!(d.on_defaults());
+        let error = d.status().config;
+        assert!(error.contains("another account on this PC"), "{error}");
+        // Later: the one it has.
+        write("mine");
+        d.read_config = |file| std::fs::read(file);
+        d.load_config();
+        write("theirs");
+        d.read_config = theirs;
+        d.load_config();
+        assert_eq!(d.config.fleets[0].name, "mine");
+        assert!(d.status().config.contains("another account on this PC"));
+    }
+
+    #[test]
     fn an_unreadable_config_is_read_once_more_per_save() {
         use std::time::{Duration, UNIX_EPOCH};
         let first = Some(UNIX_EPOCH + Duration::from_secs(1));
@@ -7723,6 +7781,8 @@ mod tests {
         late: Noted<String>,
         /// The shells Windows Terminal runs, with their marks.
         shells: Noted<(u32, String)>,
+        /// The shells in other panes of a terminal.
+        panes: Noted<u32>,
         /// The terminals there are before one is started.
         before: Noted<u64>,
         /// Which process runs in which window.
@@ -7860,6 +7920,14 @@ mod tests {
         fn shells(&self) -> Vec<(u32, String)> {
             self.shells.borrow().clone()
         }
+
+        fn other_shells(&self, _: u64, _: &[(u32, u64)]) -> Vec<(process::Proc, u64)> {
+            let shell = |&pid: &u32| {
+                let (parent, name) = (1, "pwsh.exe".to_owned());
+                Some((process::Proc { pid, parent, name }, process::started(pid)?))
+            };
+            self.panes.borrow().iter().filter_map(shell).collect()
+        }
     }
 
     /// A daemon on `config` whose desktop is a stand-in, and the windows it
@@ -7887,6 +7955,7 @@ mod tests {
         late: Noted<String>,
         shells: Noted<(u32, String)>,
         before: Noted<u64>,
+        panes: Noted<u32>,
         holds: Noted<(u32, u64)>,
     }
 
@@ -7904,6 +7973,7 @@ mod tests {
             late: std::rc::Rc::default(),
             shells: std::rc::Rc::default(),
             before: std::rc::Rc::default(),
+            panes: std::rc::Rc::default(),
             holds: std::rc::Rc::default(),
         };
         d.desk = Box::new(StandIn {
@@ -7917,6 +7987,7 @@ mod tests {
             late: std::rc::Rc::clone(&notes.late),
             shells: std::rc::Rc::clone(&notes.shells),
             before: std::rc::Rc::clone(&notes.before),
+            panes: std::rc::Rc::clone(&notes.panes),
             holds: std::rc::Rc::clone(&notes.holds),
             own: None,
         });
@@ -7939,6 +8010,7 @@ mod tests {
             late: std::rc::Rc::default(),
             shells: std::rc::Rc::default(),
             before: std::rc::Rc::default(),
+            panes: std::rc::Rc::default(),
             holds: std::rc::Rc::default(),
             own: Some(Vec::new()),
         });

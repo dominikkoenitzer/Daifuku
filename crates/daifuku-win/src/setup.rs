@@ -379,12 +379,64 @@ pub fn config_is_locked(file: &Path) -> std::io::Result<bool> {
 /// When `path` cannot be opened or its security cannot be read.
 pub fn file_sddl(path: &Path) -> std::io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
 
     let file = std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
+    sddl_of(&file)
+}
+
+/// The accounts besides Administrators, SYSTEM and this user that may change
+/// the open `file`, as [`daifuku_core::access::others_who_may_write`] says.
+/// When it cannot be told, someone may.
+fn others_who_may_write(file: &std::fs::File) -> Vec<String> {
+    // The user as Windows writes them in a list: the built-in Administrator
+    // goes by a short name there.
+    let own = user_sid()
+        .and_then(|sid| canonical_sddl(&format!("O:{sid}D:P")).ok())
+        .and_then(|s| Some(s.strip_prefix("O:")?.split("D:").next()?.to_owned()));
+    match (sddl_of(file), own) {
+        (Ok(sddl), Some(own)) => daifuku_core::access::others_who_may_write(&sddl, &own),
+        _ => vec!["?".to_owned()],
+    }
+}
+
+/// Whether anyone but Administrators, SYSTEM and this user may change the
+/// config at `file`.
+///
+/// # Errors
+///
+/// When `file` cannot be opened, `NotFound` when there is nothing there.
+pub fn others_may_write(file: &Path) -> std::io::Result<bool> {
+    Ok(!others_who_may_write(&std::fs::File::open(file)?).is_empty())
+}
+
+/// Reads the installed config at `file`, which says what runs as this user:
+/// not one that another account may change. The access list and the text are
+/// of the one file opened, so none can be put in its place in between.
+///
+/// # Errors
+///
+/// When `file` cannot be read, `NotFound` when there is nothing there, and
+/// when another account may change it.
+pub fn read_config(file: &Path) -> std::io::Result<Vec<u8>> {
+    let mut open = std::fs::File::open(file)?;
+    if !others_who_may_write(&open).is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "another account on this PC may change it, so it is not used: run `daifuku install` to make it yours",
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut open, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// The owner and access list of the open `file`, as [`file_sddl`] gives them.
+fn sddl_of(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: the handle is open for the call; sd is freed after its last use.
     unsafe {
@@ -1084,6 +1136,32 @@ mod tests {
         let e = secure_config(&file, Some("WD")).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_config_is_read_only_while_nobody_else_may_change_it() {
+        let file = std::env::temp_dir().join(format!("daifuku-others-{}.json", std::process::id()));
+        let sid = user_sid().unwrap();
+        for (more, read) in [("", true), ("(A;;FR;;;WD)", true), ("(A;;FW;;;WD)", false)] {
+            let _ = std::fs::remove_file(&file);
+            let sddl = format!("{}{more}", private_file_sddl(Some(&sid), false));
+            let mut made = create_private_file(&file, &sddl).unwrap();
+            std::io::Write::write_all(&mut made, b"{}").unwrap();
+            drop(made);
+            assert_eq!(others_may_write(&file).unwrap(), !read, "{more}");
+            match read_config(&file) {
+                Ok(bytes) => assert!(read && bytes == b"{}", "{more}"),
+                Err(e) => {
+                    assert!(!read, "{more}: {e}");
+                    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            read_config(&file).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[test]

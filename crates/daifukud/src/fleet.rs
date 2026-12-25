@@ -10,6 +10,7 @@ use daifuku_core::config::{Area, Config, Fleet, MonitorPick};
 use daifuku_core::grid::{Grid, Shape};
 use daifuku_core::monitor::{MonitorInfo, pick};
 use daifuku_core::peer::{Cell, Spawn, resume_command};
+use daifuku_win::process::Proc;
 use daifuku_win::terminal::{self, Launch, WINDOW_CLASS};
 use daifuku_win::{monitor, window};
 
@@ -143,6 +144,10 @@ pub trait Desk {
 
     /// The shells Windows Terminal runs, each with its process mark.
     fn shells(&self) -> Vec<(u32, String)>;
+
+    /// The shells in terminal `w` that are not of `chain`, each with when it
+    /// started: see [`crate::daemon::other_shells`].
+    fn other_shells(&self, w: u64, chain: &[(u32, u64)]) -> Vec<(Proc, u64)>;
 }
 
 /// Why a terminal that was started is not one yet: its window did not show
@@ -228,6 +233,13 @@ impl Desk for Live {
 
     fn terminals(&self) -> Vec<u64> {
         terminals().into_iter().collect()
+    }
+
+    fn other_shells(&self, w: u64, chain: &[(u32, u64)]) -> Vec<(Proc, u64)> {
+        use daifuku_win::process;
+        let all = process::snapshot();
+        let here = |pid| self.runs_in(pid, w);
+        crate::daemon::other_shells(&all, process::started, chain, window::pid(w), here)
     }
 
     fn shells(&self) -> Vec<(u32, String)> {
