@@ -1313,6 +1313,8 @@ impl Daemon {
             self.desk.focus(first);
         }
         let opened = record.windows().next().is_some();
+        // Fewer than asked for is no success, whatever did open.
+        let short = record.slots.iter().any(Option::is_none);
         if opened {
             self.fleets.push(record);
         }
@@ -1323,7 +1325,11 @@ impl Daemon {
             Ok(message) => {
                 tracing::info!(%message);
                 let said: Vec<String> = std::iter::once(message).chain(notes).collect();
-                Response::said(said.join("; "))
+                if short {
+                    Response::error(said.join("; "))
+                } else {
+                    Response::said(said.join("; "))
+                }
             }
             Err(e) => {
                 let said: Vec<String> = std::iter::once(format!("{e:#}")).chain(notes).collect();
@@ -1497,7 +1503,7 @@ impl Daemon {
         };
         let name = self.fleets[index].name.clone();
         let (closed, open) = self.close_fleets(&[index]);
-        Response::said(closed_message(Some(&name), closed, open))
+        closed_answer(Some(&name), closed, open)
     }
 
     fn close_all(&mut self) -> Response {
@@ -1506,7 +1512,7 @@ impl Daemon {
         }
         let every: Vec<usize> = (0..self.fleets.len()).collect();
         let (closed, open) = self.close_fleets(&every);
-        Response::said(closed_message(None, closed, open))
+        closed_answer(None, closed, open)
     }
 
     /// Closes the one terminal `target` names, by its window or its label,
@@ -3942,6 +3948,16 @@ fn closed_message(name: Option<&str>, closed: usize, open: usize) -> String {
         fleet::terminals_count(closed + open),
         fleet::terminals_count(open)
     )
+}
+
+/// What `close` answers: an error while a terminal is still open.
+fn closed_answer(name: Option<&str>, closed: usize, open: usize) -> Response {
+    let message = closed_message(name, closed, open);
+    if open == 0 {
+        Response::said(message)
+    } else {
+        Response::error(message)
+    }
 }
 
 /// A colour at `k` of its brightness.
@@ -7616,7 +7632,7 @@ mod tests {
         let (mut d, notes, folder) = waiting_crew(&["b"]);
         let said = d.open(Some("crew"), true);
         let text = text(&said);
-        assert!(matches!(said, Response::Ok { .. }), "{said:?}");
+        assert!(matches!(said, Response::Error { .. }), "{said:?}");
         assert!(
             text.contains("cell 2 stays empty: there is no folder"),
             "{text}"
@@ -7638,6 +7654,20 @@ mod tests {
         assert_eq!(*notes.opened.borrow(), ["a", "c", "b"]);
         assert_eq!(crew_cells(&d), [true; 3]);
         assert!(d.dormant.is_empty());
+    }
+
+    #[test]
+    fn opening_or_closing_only_some_of_the_terminals_is_an_error_that_counts_them() {
+        let (mut d, _, _folder) = waiting_crew(&["b"]);
+        assert!(matches!(d.open(None, false), Response::Error { .. }));
+        assert!(matches!(
+            closed_answer(Some("crew"), 3, 0),
+            Response::Ok { .. }
+        ));
+        let Response::Error { message } = closed_answer(Some("crew"), 1, 2) else {
+            panic!("two are still open");
+        };
+        assert!(message.starts_with("closed 1 of 3 terminals"), "{message}");
     }
 
     #[test]

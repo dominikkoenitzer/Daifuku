@@ -22,7 +22,7 @@ for a person and may change. Read the fields you need and ignore the rest.
 
 | Command | Prints |
 |---|---|
-| `daifuku status --json` | the status, below; from a terminal that is not elevated, when the daemon does not answer it, the local status |
+| `daifuku status --json` | the status, below; from a terminal that is not elevated, when the daemon turns it away or does not run, the local status |
 | `daifuku doctor --json` | the doctor's report, below |
 | `daifuku config --path --json` | `{"path": "C:\\ProgramData\\Daifuku\\daifuku.json"}` |
 | `daifuku schema --json` | the config's JSON schema, the same as without `--json` |
@@ -59,7 +59,9 @@ may use it, `status` included
 ([security](security.md#talking-to-the-daemon)). From any other terminal
 they fail with `not_elevated`, and the message ends with the command to run
 in an administrator terminal. `status` is the exception: turned away there,
-it prints the local status instead, with exit code 0.
+it prints the local status instead, with exit code 0. `open` fails with code
+`daemon` when it started fewer terminals than the fleet has, and `close`
+when one is still open after the wait; the message counts them.
 `daifuku doctor --json` works from any terminal and says whether the daemon
 runs.
 
@@ -390,7 +392,7 @@ Fleets, agents and hotkeys come only from the daemon, so they are not in it;
 | `config_exists` | boolean | Whether the config file exists. Without one the defaults apply. |
 | `config_valid` | boolean | Whether the daemon would load it, read the way `config validate` reads it; `true` when there is no file. |
 | `config_error` | string or null | What is wrong with the config, on one line; `null` when it is valid. |
-| `live_state` | string | `"not_running"` when Daifuku is installed, the config asks for an ordinary daemon and none runs: the next `daifuku` command or agent hook starts it. Otherwise `"needs_administrator_terminal"`: fleets, agents and hotkeys need an administrator terminal. |
+| `live_state` | string | `"not_running"` when Daifuku is installed, the config asks for an ordinary daemon and none answers: none runs, and the next `daifuku` command or agent hook starts it, or it is starting or stopping. Otherwise `"needs_administrator_terminal"`: fleets, agents and hotkeys need an administrator terminal. |
 | `message` | string | The same for a person, ending in the command to run. |
 
 The exit code is 0 whatever the fields say. Without `--json` it prints the
@@ -519,7 +521,7 @@ with a non-zero exit code:
 | `usage` | 2 | The command line did not parse and had `--json` in it, such as `--json` before the command's name or on `install` without `--dry-run`. `--help` and `--version` print their text as always. |
 | `daemon_not_running` | 1 | No daemon answers in this session. `status` says so only from an administrator terminal; from any other it prints the local status. |
 | `not_elevated` | 1 | The terminal is not elevated, and the daemon runs elevated, so only an elevated process may talk to it. The message ends with `run: ` and the command to run in an administrator terminal, such as `daifuku open --json`. Not from `status`, which prints the local status instead. |
-| `ipc` | 1 | The pipe to the daemon failed, or the daemon's answer was missing or did not read. |
+| `ipc` | 1 | The pipe to the daemon failed, it was busy with another command, or its answer was missing or did not read. `wait` goes on while the daemon is busy, and `status` asks it for six seconds. |
 | `daemon` | 1 | The daemon answered that the request did not work, such as a fleet name the config does not have. |
 | `timeout` | 1 | `wait` gave up: the terminal did not get to the state within `--timeout` seconds. |
 | `config` | 1 | There is no config file to open or check, it could not be read, there is no ProgramData folder, no editor started, or Windows was not given permission to start one. |

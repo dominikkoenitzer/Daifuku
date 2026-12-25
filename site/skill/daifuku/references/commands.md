@@ -13,9 +13,9 @@ daifuku: Daifuku is not running; `daifuku doctor` says why
 
 | Command | Does |
 |---|---|
-| `daifuku open [fleet]` | Open a fleet, or bring it back if it is open. Without a name, the first fleet in the config. |
+| `daifuku open [fleet]` | Open a fleet, or bring it back if it is open. Without a name, the first fleet in the config. Fails, with the count, when it started fewer terminals than the fleet has. |
 | `daifuku snap` | Put every fleet terminal back in its cell. |
-| `daifuku close [fleet]` | Close a fleet's terminals. Without a name, the first fleet. |
+| `daifuku close [fleet]` | Close a fleet's terminals. Without a name, the first fleet. Fails, with the count, when one is still open after the wait. |
 | `daifuku close --all` | Close every open fleet. |
 | `daifuku close --terminal <window or label>` | Close one terminal Daifuku knows: a fleet's, a spawned one or one an agent reports from. A label is looked for first, then a window handle. Fails when the terminal is still open after the wait, as when Windows Terminal asks about closing its tabs. |
 | `daifuku next` | Focus the agent that has waited longest, then the failed ones. |

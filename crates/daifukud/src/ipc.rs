@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, s
 use std::time::Duration;
 
 use daifuku_core::protocol::{
-    HookAnswer, HookLine, HookMessage, Request, Response, UsageReport, from_line, to_line,
+    HookAnswer, HookLine, HookMessage, Request, Response, UsageReport, WAS_BUSY, from_line, to_line,
 };
 use daifuku_win::pipe::{Instance, Pipe, instances};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -320,12 +320,7 @@ fn await_reply(
 ) -> (Response, bool) {
     match answer.recv_timeout(queued) {
         Ok(response) => (response, true),
-        Err(RecvTimeoutError::Timeout) if claim(claimed) => (
-            Response::error(
-                "the daemon was busy with an earlier command; nothing was done, try again",
-            ),
-            false,
-        ),
+        Err(RecvTimeoutError::Timeout) if claim(claimed) => (Response::error(WAS_BUSY), false),
         Err(RecvTimeoutError::Timeout) => (
             answer
                 .recv_timeout(running)

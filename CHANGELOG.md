@@ -23,6 +23,12 @@
   `daifuku restore` to it.
 - A window you open while a fleet with a `priority` opens is no longer taken
   for one of its terminals, put into a cell and closed with them.
+- `daifuku wait` goes on when the daemon is busy with another command, such
+  as opening a fleet, instead of giving up on the agent. `daifuku status`
+  asks a busy daemon again for a few seconds and then says that it is busy,
+  not that you need an administrator terminal.
+- `daifuku open` that starts fewer terminals than asked, and `daifuku close`
+  that leaves one open, fail and say how many, with `--json` too.
 
 ## 0.4.6, 2026-12-24
 

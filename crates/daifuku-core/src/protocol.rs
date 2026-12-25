@@ -226,6 +226,11 @@ pub enum Response {
     },
 }
 
+/// What the daemon answers a command it did not take up in time: it never
+/// runs, so asking again is safe.
+pub const WAS_BUSY: &str =
+    "the daemon was busy with an earlier command; nothing was done, try again";
+
 impl Response {
     /// A plain success.
     #[must_use]

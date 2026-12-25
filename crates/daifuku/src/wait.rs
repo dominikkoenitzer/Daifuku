@@ -4,9 +4,13 @@
 //! It asks the daemon for its status twice a second, so it needs what every
 //! command that talks to the daemon needs: an administrator terminal.
 
+use std::time::Duration;
+
 use daifuku_core::protocol::Status;
 use daifuku_core::state::AgentState;
 use serde::Serialize;
+
+use crate::output::ErrorCode;
 
 /// The state to wait for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -144,6 +148,67 @@ pub fn step(status: &Status, target: &str, until: Until, seen: &mut Seen) -> Ste
     }
 }
 
+/// Why the daemon gave no status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unanswered {
+    pub code: ErrorCode,
+    pub message: String,
+    /// It is only busy with another command, such as opening a fleet, and
+    /// says nothing about the agent waited for.
+    pub busy: bool,
+}
+
+/// Asks for the status with `ask` until `target` reaches `until`, its
+/// terminal closes or its agent ends, with `pause` between two asks, for as
+/// long as `waited` says less than `timeout`. A daemon that is only busy is
+/// asked again.
+///
+/// # Errors
+///
+/// When the daemon does not answer for another reason, no terminal is called
+/// `target`, or the time is up.
+pub fn follow(
+    target: &str,
+    until: Until,
+    timeout: Duration,
+    mut ask: impl FnMut() -> Result<Status, Unanswered>,
+    mut pause: impl FnMut(),
+    waited: impl Fn() -> Duration,
+) -> Result<Step, Unanswered> {
+    let failed = |code, message| Unanswered {
+        code,
+        message,
+        busy: false,
+    };
+    let mut seen = Seen::default();
+    loop {
+        match ask() {
+            Ok(status) => match step(&status, target, until, &mut seen) {
+                Step::Waiting => {}
+                Step::Unknown => {
+                    return Err(failed(
+                        ErrorCode::Daemon,
+                        format!("no agent terminal is called `{target}`"),
+                    ));
+                }
+                there => return Ok(there),
+            },
+            Err(e) if e.busy => {}
+            Err(e) => return Err(e),
+        }
+        if waited() >= timeout {
+            return Err(failed(
+                ErrorCode::Timeout,
+                format!(
+                    "`{target}` did not get there in {} seconds",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        pause();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +230,59 @@ mod tests {
             account: None,
             warning: false,
         }
+    }
+
+    /// [`follow`] on `answers`, one each half second, for four seconds.
+    fn follow_all(answers: Vec<Result<Status, Unanswered>>) -> (Result<Step, Unanswered>, usize) {
+        let left = std::cell::RefCell::new(answers.into_iter());
+        let asked = std::cell::Cell::new(0);
+        let half = |n: usize| Duration::from_millis(500 * u64::try_from(n).unwrap());
+        let end = follow(
+            "site qa",
+            Until::Turn,
+            Duration::from_secs(4),
+            || {
+                asked.set(asked.get() + 1);
+                left.borrow_mut().next().unwrap()
+            },
+            || {},
+            || half(asked.get()),
+        );
+        (end, asked.get())
+    }
+
+    fn unanswered(busy: bool) -> Result<Status, Unanswered> {
+        Err(Unanswered {
+            code: ErrorCode::Ipc,
+            message: "why".into(),
+            busy,
+        })
+    }
+
+    #[test]
+    fn a_wait_outlasts_a_daemon_that_is_busy_and_no_other_failure() {
+        let done = || {
+            let mut s = status();
+            s.agents[0].state = AgentState::Done;
+            Ok(s)
+        };
+        let (end, _) = follow_all(vec![
+            unanswered(true),
+            Ok(status()),
+            unanswered(true),
+            unanswered(true),
+            done(),
+        ]);
+        assert!(
+            matches!(end, Ok(Step::Reached(10, AgentState::Done, ..))),
+            "{end:?}"
+        );
+        // One that is not running ends it at once.
+        let (end, asked) = follow_all(vec![Ok(status()), unanswered(false)]);
+        assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Ipc, 2));
+        // Busy to the end is still held to the time given.
+        let (end, asked) = follow_all((0..8).map(|_| unanswered(true)).collect());
+        assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Timeout, 8));
     }
 
     fn status() -> Status {

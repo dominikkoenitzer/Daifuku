@@ -1431,26 +1431,47 @@ fn read_reply(reply: &str) -> Result<daifuku_core::protocol::Response, String> {
 
 /// `daifuku status`. A daemon with the user's own rights answers any of the
 /// user's terminals; an elevated one only an administrator terminal. So from
-/// a terminal that is not elevated, when the daemon does not answer it, this
-/// reports what it can tell without the pipe and exits 0.
+/// a terminal that is not elevated, when the daemon refuses it or does not
+/// run, this reports what it can tell without the pipe and exits 0. One that
+/// is busy with another command is asked again for a few seconds.
 #[cfg(windows)]
 fn status_cmd(json: bool) -> ExitCode {
     use daifuku_core::protocol::to_line;
     use daifuku_win::pipe::{Pipe, send};
 
+    /// How often a busy daemon is asked, two seconds each.
+    const TRIES: u32 = 3;
     let request = Request::Status;
     if daifuku_win::process::current_is_elevated() {
         return control(&request, json);
     }
-    if let Ok(line) = to_line(&request)
-        && let Ok(Some(reply)) = send(Pipe::Control, &line, std::time::Duration::from_secs(2))
-    {
-        return answer(&reply, &request, json);
+    let Ok(line) = to_line(&request) else {
+        return control_failed(json, ErrorCode::Internal, "could not write the request");
+    };
+    let mut asked = 1;
+    loop {
+        let e = match send(Pipe::Control, &line, std::time::Duration::from_secs(2)) {
+            Ok(Some(reply)) => return answer(&reply, &request, json),
+            Ok(None) => {
+                return control_failed(json, ErrorCode::Ipc, "the daemon did not answer");
+            }
+            Err(e) => e,
+        };
+        let command = command_line(&request, json);
+        match local::unreached(e.kind(), refused_by_windows(&e, false), asked < TRIES) {
+            local::Unreached::Again => asked += 1,
+            local::Unreached::Local { refused } => {
+                let status = local::gather(&install::Here, &command, refused);
+                let (text, code) = local::report(&status, json);
+                println!("{text}");
+                return ExitCode::from(code);
+            }
+            local::Unreached::Failed => {
+                let message = control_error(&e, false, &command);
+                return control_failed(json, control_code(&e, false), &message);
+            }
+        }
     }
-    let status = local::gather(&install::Here, &command_line(&request, json));
-    let (text, code) = local::report(&status, json);
-    println!("{text}");
-    ExitCode::from(code)
 }
 
 #[cfg(not(windows))]
@@ -1864,98 +1885,100 @@ fn parse_digits<T: std::str::FromStr<Err = std::num::ParseIntError>>(
 fn ask(
     request: &Request,
     asked: &str,
-) -> Result<daifuku_core::protocol::Response, (ErrorCode, String)> {
+) -> Result<daifuku_core::protocol::Response, wait::Unanswered> {
     use daifuku_core::protocol::to_line;
     use daifuku_win::pipe::{Pipe, send};
 
+    let failed = |code, message| wait::Unanswered {
+        code,
+        message,
+        busy: false,
+    };
     let line = to_line(request).map_err(|_| {
-        (
+        failed(
             ErrorCode::Internal,
             "could not write the request".to_owned(),
         )
     })?;
     let reply = match send(Pipe::Control, &line, std::time::Duration::from_secs(2)) {
         Ok(Some(reply)) => reply,
-        Ok(None) => return Err((ErrorCode::Ipc, "the daemon did not answer".to_owned())),
-        Err(e) => {
-            let elevated = daifuku_win::process::current_is_elevated();
-            return Err((
-                control_code(&e, elevated),
-                control_error(&e, elevated, asked),
+        Ok(None) => {
+            return Err(failed(
+                ErrorCode::Ipc,
+                "the daemon did not answer".to_owned(),
             ));
         }
+        Err(e) => {
+            let elevated = daifuku_win::process::current_is_elevated();
+            return Err(wait::Unanswered {
+                code: control_code(&e, elevated),
+                message: control_error(&e, elevated, asked),
+                busy: e.kind() == std::io::ErrorKind::TimedOut,
+            });
+        }
     };
-    read_reply(&reply).map_err(|message| (ErrorCode::Ipc, message))
+    read_reply(&reply).map_err(|message| failed(ErrorCode::Ipc, message))
 }
 
 /// `daifuku wait`: asks for the status once a second until `target` reaches
 /// `until`, its terminal closes, or `timeout` seconds pass.
 #[cfg(windows)]
 fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitCode {
-    use daifuku_core::protocol::Response;
-    use wait::Step;
+    use daifuku_core::protocol::{Response, WAS_BUSY};
+    use wait::{Step, Unanswered};
 
-    let fail = |code: ErrorCode, message: &str| {
-        if json {
-            fail_json(code, message)
-        } else {
-            eprintln!("daifuku: {message}");
-            ExitCode::FAILURE
-        }
-    };
     let asked = wait_line(target, until, timeout, json);
     let start = std::time::Instant::now();
-    let mut seen = wait::Seen::default();
-    loop {
-        let status = match ask(&Request::Status, &asked) {
-            Ok(Response::Status(s)) => s,
-            Ok(Response::Error { message }) => return fail(ErrorCode::Daemon, &message),
-            Ok(_) => return fail(ErrorCode::Ipc, "the daemon did not answer with its status"),
-            Err((code, message)) => return fail(code, &message),
-        };
-        let done = |window, state: &'static str, label, session_id| {
-            let waited = wait::Waited {
-                result: "waited",
-                window,
-                state,
-                label,
-                session_id,
-                seconds: start.elapsed().as_secs(),
-            };
-            if json {
-                println!("{}", output::ascii_json(&output::to_json(&waited)));
-            } else {
-                let name = waited
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| format!("{window:#010x}"));
-                println!("{name} is {state}");
-            }
-            ExitCode::SUCCESS
-        };
-        match wait::step(&status, target, until, &mut seen) {
-            Step::Reached(window, state, label, session_id) => {
-                return done(window, state.name(), label, session_id);
-            }
-            Step::Closed(window) => return done(window, "closed", None, None),
-            Step::Exited(window) => return done(window, "exited", None, None),
-            Step::Waiting => {}
-            Step::Unknown => {
-                return fail(
-                    ErrorCode::Daemon,
-                    &format!("no agent terminal is called `{target}`"),
-                );
-            }
-        }
-        if start.elapsed().as_secs() >= timeout {
-            return fail(
-                ErrorCode::Timeout,
-                &format!("`{target}` did not get there in {timeout} seconds"),
-            );
-        }
+    let status = || match ask(&Request::Status, &asked)? {
+        Response::Status(s) => Ok(s),
+        Response::Error { message } => Err(Unanswered {
+            busy: message == WAS_BUSY,
+            code: ErrorCode::Daemon,
+            message,
+        }),
+        _ => Err(Unanswered {
+            code: ErrorCode::Ipc,
+            message: "the daemon did not answer with its status".to_owned(),
+            busy: false,
+        }),
+    };
+    let end = wait::follow(
+        target,
+        until,
+        std::time::Duration::from_secs(timeout),
+        status,
         // Twice a second, so a short turn is seen working.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        || std::thread::sleep(std::time::Duration::from_millis(500)),
+        || start.elapsed(),
+    );
+    let (window, state, label, session_id) = match end {
+        Ok(Step::Reached(window, state, label, session_id)) => {
+            (window, state.name(), label, session_id)
+        }
+        Ok(Step::Closed(window)) => (window, "closed", None, None),
+        Ok(Step::Exited(window)) => (window, "exited", None, None),
+        // `follow` goes on from the one and fails on the other.
+        Ok(Step::Waiting | Step::Unknown) => return ExitCode::FAILURE,
+        Err(e) => return control_failed(json, e.code, &e.message),
+    };
+    let waited = wait::Waited {
+        result: "waited",
+        window,
+        state,
+        label,
+        session_id,
+        seconds: start.elapsed().as_secs(),
+    };
+    if json {
+        println!("{}", output::ascii_json(&output::to_json(&waited)));
+    } else {
+        let name = waited
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("{window:#010x}"));
+        println!("{name} is {state}");
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(not(windows))]
@@ -2002,7 +2025,7 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
             }) => (events, last, started_at),
             Ok(Response::Error { message }) => return fail(ErrorCode::Daemon, &message),
             Ok(_) => return fail(ErrorCode::Ipc, "the daemon did not answer with its events"),
-            Err((code, message)) => return fail(code, &message),
+            Err(e) => return fail(e.code, &e.message),
         };
         if daemon.replace(started_at).is_some_and(|d| d != started_at) {
             after = Some(0);
