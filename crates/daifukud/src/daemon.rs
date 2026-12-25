@@ -2199,7 +2199,8 @@ impl Daemon {
     /// one again, and nothing the agent or its shell started still runs, as
     /// that would end with it. One that holds such a process waits for it;
     /// one Windows Terminal keeps open when asked is left open. Nothing
-    /// closes while Windows signs out or shuts down, `ending`, so that
+    /// closes while someone's own shell runs in another tab or pane of it, nor
+    /// while Windows signs out or shuts down, `ending`, so that
     /// `daifuku restore` still has the peers. `terminal` tells a window that
     /// is still a terminal, `close` asks one to close.
     fn close_left(
@@ -2273,7 +2274,13 @@ impl Daemon {
                 .last()
                 .filter(|&&(pid, at)| process::runs(pid, at))
                 .and_then(|&(pid, _)| job::members(pid));
-            let still = still_running(&all, process::started, &left.chain, group);
+            let mut still = still_running(&all, process::started, &left.chain, group);
+            if still.is_empty() {
+                let desk = &self.desk;
+                still = other_shells(&all, process::started, &left.chain, window::pid(w), |pid| {
+                    desk.runs_in(pid, w)
+                });
+            }
             if still.is_empty() {
                 if close(w) {
                     tracing::info!(
@@ -4155,6 +4162,28 @@ fn still_running(
         .collect()
 }
 
+/// The other shells in the window of a terminal whose agent ended, each with
+/// when it started by `started`: in a second tab or pane, someone's own work
+/// ends with the window as much as the agent's. Those are the shells in `all`
+/// of the window's process `terminal`, which can own other windows too, that
+/// are not of `chain` and run in this one as `here` says, or of which it
+/// cannot tell.
+fn other_shells(
+    all: &HashMap<u32, process::Proc>,
+    started: impl Fn(u32) -> Option<u64>,
+    chain: &[(u32, u64)],
+    terminal: u32,
+    here: impl Fn(u32) -> Option<bool>,
+) -> Vec<(process::Proc, u64)> {
+    shells_in(all)
+        .into_iter()
+        .filter(|pid| all[pid].parent == terminal)
+        .filter_map(|pid| Some((all[&pid].clone(), started(pid)?)))
+        .filter(|(p, at)| !chain.contains(&(p.pid, *at)))
+        .filter(|(p, _)| here(p.pid) != Some(false))
+        .collect()
+}
+
 /// The agent `agent` and the processes it runs under, each with when it
 /// started by `started`, from `sender`, a hook's chain of processes, the
 /// hook first: from the agent up to `terminal`, the process that shows its
@@ -5598,6 +5627,37 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert_eq!(close_left_after(&mut d, LEFT_GRACE), [7]);
+    }
+
+    #[test]
+    fn a_shell_in_another_pane_of_the_window_keeps_it_open() {
+        let proc = |pid, parent, name: &str| {
+            let name = name.to_owned();
+            (pid, process::Proc { pid, parent, name })
+        };
+        // The agent's shell 12, someone's 13, and the shell of a terminal of
+        // another process.
+        let all = HashMap::from([
+            proc(10, 1, "WindowsTerminal.exe"),
+            proc(11, 10, "OpenConsole.exe"),
+            proc(12, 10, "pwsh.exe"),
+            proc(13, 10, "pwsh.exe"),
+            proc(20, 1, "WindowsTerminal.exe"),
+            proc(21, 20, "pwsh.exe"),
+        ]);
+        let at = |pid: u32| Some(u64::from(pid) * 100);
+        let chain = [(30, 3_000), (12, 1_200)];
+        let kept = |here: Option<bool>| {
+            let shells = other_shells(&all, at, &chain, 10, |pid| {
+                assert_eq!(pid, 13, "only this one is asked about");
+                here
+            });
+            shells.iter().map(|(p, _)| p.pid).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(Some(true)), [13], "in this window");
+        assert!(kept(Some(false)).is_empty(), "in another of its windows");
+        assert_eq!(kept(None), [13], "nobody can tell");
+        assert!(other_shells(&all, at, &chain, 0, |_| None).is_empty());
     }
 
     #[test]
@@ -7789,8 +7849,8 @@ mod tests {
             }
         }
 
-        fn holds(&self, pid: u32, w: u64) -> bool {
-            self.holds.borrow().contains(&(pid, w))
+        fn runs_in(&self, pid: u32, w: u64) -> Option<bool> {
+            Some(self.holds.borrow().contains(&(pid, w)))
         }
 
         fn terminals(&self) -> Vec<u64> {

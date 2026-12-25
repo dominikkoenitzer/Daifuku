@@ -128,8 +128,15 @@ pub trait Desk {
     /// `on`, as [`window::mark`] does, and takes it off otherwise.
     fn mark(&mut self, w: u64, on: bool);
 
-    /// Whether process `pid` runs in the terminal that is window `w`.
-    fn holds(&self, pid: u32, w: u64) -> bool;
+    /// Whether process `pid` runs in the terminal that is window `w`, `None`
+    /// when that cannot be told.
+    fn runs_in(&self, pid: u32, w: u64) -> Option<bool>;
+
+    /// Whether process `pid` is known to run in the terminal that is window
+    /// `w`.
+    fn holds(&self, pid: u32, w: u64) -> bool {
+        self.runs_in(pid, w) == Some(true)
+    }
 
     /// Every terminal window there is.
     fn terminals(&self) -> Vec<u64>;
@@ -215,8 +222,8 @@ impl Desk for Live {
         }
     }
 
-    fn holds(&self, pid: u32, w: u64) -> bool {
-        crate::daemon::in_terminal(pid, w) == Some(true)
+    fn runs_in(&self, pid: u32, w: u64) -> Option<bool> {
+        crate::daemon::in_terminal(pid, w)
     }
 
     fn terminals(&self) -> Vec<u64> {
