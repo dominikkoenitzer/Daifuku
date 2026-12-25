@@ -172,6 +172,10 @@ struct Daemon {
     /// Peers closed with their fleet or by a sign-out in this start of
     /// Windows, which `daifuku restore` opens again with the dormant ones.
     closed: Vec<Spawn>,
+    /// The terminals asked to close with their fleet or by `stop-agents`
+    /// that are still open, and what `daifuku restore` opens for each once it
+    /// went, as after an answer to Windows Terminal's question.
+    asked: std::collections::BTreeMap<u64, Spawn>,
     /// The sessions of those two whose terminal has yet to show.
     openings: Vec<Opening>,
     /// Where the peers are kept across a restart of Windows, `None` when
@@ -389,6 +393,7 @@ impl Daemon {
             dormant: Vec::new(),
             dormant_boot_id: 0,
             closed: Vec::new(),
+            asked: std::collections::BTreeMap::new(),
             openings: Vec::new(),
             peers_file: None,
             borders: None,
@@ -657,6 +662,17 @@ impl Daemon {
         let session = &message.event.session_id;
         let agent = trusted_agent(message.pid, sender);
         self.note_peer_session(w, session, agent);
+        if message.event.hook_event_name == "UserPromptSubmit"
+            && message.event.agent_id.is_none()
+            && self
+                .asked
+                .get(&w)
+                .is_some_and(|s| s.resume.as_deref() == Some(session))
+        {
+            // Kept open on purpose: closed later, it is closed by hand.
+            self.asked.remove(&w);
+            self.save_peers();
+        }
         let before = self.agents.session_state(session);
         let changed = self.agents.apply_from(w, agent, &message.event);
         let now = self.agents.session_state(session);
@@ -1389,6 +1405,8 @@ impl Daemon {
         if !window::close(w) {
             return Response::error(format!("Windows refused to close {name}"));
         }
+        // Closed on its own, whatever was asked of it before.
+        self.asked.remove(&w);
         let start = std::time::Instant::now();
         while window::exists(w) && start.elapsed() < CLOSE_WAIT {
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1427,6 +1445,7 @@ impl Daemon {
             record.prune();
             asked.extend(record.windows().filter(|&w| window::close(w)));
         }
+        self.note_asked(&asked);
         // Windows Terminal asks before it closes a window with several
         // tabs. A terminal still open after that stays in its fleet, in its
         // own cell, and is counted as open rather than closed.
@@ -1492,6 +1511,12 @@ impl Daemon {
             .copied()
             .filter(|&w| window::close(w))
             .collect();
+        self.note_asked(&asked);
+        for (&w, keep) in targets.iter().zip(&keeps) {
+            if let Some(spawn) = keep.as_ref().filter(|_| asked.contains(&w)) {
+                self.asked.insert(w, spawn.clone());
+            }
+        }
         let start = std::time::Instant::now();
         while asked.iter().any(|&w| window::exists(w)) && start.elapsed() < CLOSE_WAIT {
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1507,6 +1532,7 @@ impl Daemon {
             if t.closed
                 && let Some(spawn) = keep
             {
+                self.asked.remove(&t.window);
                 self.keep_closed(spawn);
                 kept = true;
             }
@@ -2369,9 +2395,13 @@ impl Daemon {
             self.snap_sharing(&before, &[]);
         }
         let before = self.peers.len();
-        self.peers
-            .retain(|p| window::exists(p.window) && window::class(p.window) == WINDOW_CLASS);
-        if self.peers.len() != before {
+        let open = |w: u64| window::exists(w) && window::class(w) == WINDOW_CLASS;
+        self.peers.retain(|p| open(p.window));
+        let went: Vec<u64> = self.asked.keys().copied().filter(|&w| !open(w)).collect();
+        for w in &went {
+            self.keep_asked(*w);
+        }
+        if self.peers.len() != before || !went.is_empty() {
             self.save_peers();
         }
         // A handle Windows hands to a new window must not bring a label.
@@ -2391,7 +2421,7 @@ impl Daemon {
         }
         let peers = self.peers.len();
         self.peers.retain(|p| p.window != w);
-        if self.peers.len() != peers {
+        if self.keep_asked(w) || self.peers.len() != peers {
             self.save_peers();
         }
         self.labels.remove(&w);
@@ -2862,7 +2892,22 @@ impl Daemon {
                     closed_with_fleet: false,
                     in_cell: self.cell_of(p.window),
                     sign_in,
+                    asked: self.asked.contains_key(&p.window),
                 })
+                .chain(
+                    self.asked
+                        .iter()
+                        .filter(|(w, _)| !self.peers.iter().any(|p| p.window == **w))
+                        .map(|(&window, spawn)| Kept {
+                            spawn: spawn.clone(),
+                            window,
+                            boot_id,
+                            closed_with_fleet: true,
+                            in_cell: None,
+                            sign_in,
+                            asked: true,
+                        }),
+                )
                 .chain(self.dormant.iter().map(|spawn| Kept {
                     spawn: spawn.clone(),
                     window: 0,
@@ -2870,6 +2915,7 @@ impl Daemon {
                     closed_with_fleet: false,
                     in_cell: None,
                     sign_in: None,
+                    asked: false,
                 }))
                 .chain(self.closed.iter().map(|spawn| Kept {
                     spawn: spawn.clone(),
@@ -2878,6 +2924,7 @@ impl Daemon {
                     closed_with_fleet: true,
                     in_cell: None,
                     sign_in: None,
+                    asked: false,
                 }))
                 .collect(),
         };
@@ -2934,6 +2981,7 @@ impl Daemon {
             open,
             dormant,
             closed,
+            asked,
             from: dormant_boot_id,
         } = sort_kept(kept, clock::boot_id(), process::session(), |w| {
             window::exists(w) && window::class(w) == WINDOW_CLASS
@@ -2949,6 +2997,7 @@ impl Daemon {
         self.dormant = dormant;
         self.dormant_boot_id = dormant_boot_id;
         self.closed = closed;
+        self.asked = asked.into_iter().collect();
         self.rejoin_fleets(seats);
         self.drop_unresumed();
         self.save_peers();
@@ -3093,14 +3142,8 @@ impl Daemon {
             let w = self.peers[i].window;
             if asked.contains(&w) && !window::exists(w) {
                 let peer = self.peers.remove(i);
-                // One a fleet kept goes only while that fleet resumes.
-                if peer
-                    .spawn
-                    .resume
-                    .as_deref()
-                    .is_some_and(peer::session_id_ok)
-                    && (!peer.spawn.adopted || self.resumes(peer.spawn.fleet.as_deref()))
-                {
+                self.asked.remove(&w);
+                if self.restorable(&peer.spawn) {
                     self.keep_closed(peer.spawn);
                     kept = true;
                 }
@@ -3108,9 +3151,45 @@ impl Daemon {
                 i += 1;
             }
         }
-        if kept {
+        // One still open is kept once it goes, also by the next daemon.
+        if kept || !self.asked.is_empty() {
             self.save_peers();
         }
+    }
+
+    /// Whether a peer closed with its fleet is kept for `daifuku restore`:
+    /// one with a session to resume, and one a fleet kept only while that
+    /// fleet resumes.
+    fn restorable(&self, spawn: &Spawn) -> bool {
+        spawn.resume.as_deref().is_some_and(peer::session_id_ok)
+            && (!spawn.adopted || self.resumes(spawn.fleet.as_deref()))
+    }
+
+    /// Notes the peers among `asked`, terminals just asked to close with
+    /// their fleet or by `stop-agents`, with what is kept of each. Worked out
+    /// now: by the time a terminal goes, its agent has ended.
+    fn note_asked(&mut self, asked: &[u64]) {
+        let keep: Vec<(u64, Spawn)> = self
+            .peers
+            .iter()
+            .filter(|p| asked.contains(&p.window) && self.restorable(&p.spawn))
+            .map(|p| (p.window, p.spawn.clone()))
+            .collect();
+        self.asked.extend(keep);
+    }
+
+    /// Keeps terminal `w`, which went, for `daifuku restore` when it was
+    /// asked to close with its fleet. Says whether it was.
+    fn keep_asked(&mut self, w: u64) -> bool {
+        let Some(spawn) = self.asked.remove(&w) else {
+            return false;
+        };
+        tracing::info!(
+            window = format!("{w:#x}"),
+            "a terminal asked to close went later"
+        );
+        self.keep_closed(spawn);
+        true
     }
 
     /// Keeps `spawn` for `daifuku restore`, in place of any peer kept before
@@ -3844,7 +3923,8 @@ fn shown_session(agents: &Agents<u64>, w: u64, state: AgentState) -> Option<Stri
 /// start before is dormant. One that was open in an earlier sign-in than
 /// `sign_in` of this start of Windows went with the sign-out, not by hand:
 /// it stays as those closed with their fleet do, and so does one that is
-/// gone when either sign-in does not read. Of all these, only the ones with a
+/// gone when either sign-in does not read. One asked to close with its fleet
+/// that went since is closed with it. Of all these, only the ones with a
 /// session to resume. Everything else is dropped: older peers, and peers of
 /// this sign-in whose terminal closed otherwise.
 fn sort_kept(file: KeptFile, boot_id: u64, sign_in: u32, alive: impl Fn(u64) -> bool) -> Sorted {
@@ -3859,13 +3939,20 @@ fn sort_kept(file: KeptFile, boot_id: u64, sign_in: u32, alive: impl Fn(u64) -> 
     let mut open = Vec::new();
     let mut dormant = Vec::new();
     let mut closed = Vec::new();
+    let mut asked = Vec::new();
     for k in file.peers {
         let now = k.of_start(boot_id);
         let was = SignIn::of(k.sign_in, sign_in);
         let signed_out = k.window != 0 && was != SignIn::Same;
         if k.window != 0 && (now || !known) && was != SignIn::Other && alive(k.window) {
-            open.push((k.window, k.spawn, k.in_cell));
-        } else if k.resumable() && (k.closed_with_fleet || signed_out) && now {
+            if k.asked && k.resumable() {
+                asked.push((k.window, k.spawn.clone()));
+            }
+            // Asked and no peer: a terminal of its fleet, not one of these.
+            if !(k.asked && k.closed_with_fleet) {
+                open.push((k.window, k.spawn, k.in_cell));
+            }
+        } else if k.resumable() && (k.closed_with_fleet || k.asked || signed_out) && now {
             closed.push(k.spawn);
         } else if k.resumable() && !now && k.of_start(from) {
             dormant.push(k.spawn);
@@ -3875,6 +3962,7 @@ fn sort_kept(file: KeptFile, boot_id: u64, sign_in: u32, alive: impl Fn(u64) -> 
         open,
         dormant,
         closed,
+        asked,
         from,
     }
 }
@@ -3889,6 +3977,8 @@ struct Sorted {
     /// The ones closed with their fleet or by a sign-out in this start of
     /// Windows.
     closed: Vec<Spawn>,
+    /// The ones still open that were asked to close, by their window.
+    asked: Vec<(u64, Spawn)>,
     /// The start of Windows the dormant ones are from.
     from: u64,
 }
@@ -5042,6 +5132,7 @@ mod tests {
             closed_with_fleet: false,
             in_cell: None,
             sign_in: None,
+            asked: false,
         }
     }
 
@@ -5154,6 +5245,7 @@ mod tests {
             dormant,
             closed,
             from,
+            ..
         } = sort_kept(left, 1_000, HERE, |w| w == 1);
         assert!(open.is_empty(), "another sign-in's window is not ours");
         assert_eq!(sessions(&closed), ["a", "b", "with-fleet"]);
@@ -5247,6 +5339,7 @@ mod tests {
                 dormant,
                 closed,
                 from,
+                ..
             } = sort_kept(file, boot_id, HERE, |w| w == 1);
             let windows: Vec<_> = open.iter().map(|(w, _, _)| *w).collect();
             assert_eq!(windows, [1]);
@@ -5656,6 +5749,7 @@ mod tests {
                 closed_with_fleet: false,
                 in_cell: None,
                 sign_in: None,
+                asked: false,
             }],
         };
         let held = serde_json::to_string(&dormant).unwrap();
@@ -5698,6 +5792,7 @@ mod tests {
                 closed_with_fleet: false,
                 in_cell: None,
                 sign_in: None,
+                asked: false,
             }],
         };
         std::fs::write(&file, serde_json::to_string(&kept).unwrap()).unwrap();
@@ -5806,6 +5901,93 @@ mod tests {
         assert_eq!(peers[0].session_id, "s1");
         d.restore_peers(false, true);
         assert!(d.closed.is_empty() && d.dormant.is_empty());
+    }
+
+    /// A daemon with two peers, `asked` and `other`, the first in a window it
+    /// was just asked to close with its fleet, and that is still open.
+    fn asked_to_close(dir: &std::path::Path) -> (Daemon, u64) {
+        let (asked, other) = (0x7fff_fff1, 0x7fff_fff2);
+        let mut d = daemon();
+        d.peers_file = Some(dir.join("peers.json"));
+        for (window, session) in [(asked, "asked"), (other, "other")] {
+            d.peers.push(Peer {
+                window,
+                spawn: kept(Some(session), window, 0).spawn,
+            });
+        }
+        d.note_asked(&[asked]);
+        d.save_peers();
+        (d, asked)
+    }
+
+    /// An event of session `session`'s main thread, from no process.
+    fn event(session: &str, name: &str) -> HookMessage {
+        HookMessage {
+            window: 0,
+            event: daifuku_core::state::HookEvent {
+                session_id: session.into(),
+                hook_event_name: name.into(),
+                ..daifuku_core::state::HookEvent::default()
+            },
+            pid: None,
+            ask: false,
+        }
+    }
+
+    #[test]
+    fn a_terminal_that_goes_after_the_wait_is_closed_with_its_fleet() {
+        let folder = tempfile::Folder::new();
+        let (mut d, w) = asked_to_close(&folder.0);
+        // The turn it was in still ends meanwhile.
+        d.report(w, &event("asked", "PostToolUse"), &[], None);
+        d.report(w, &event("asked", "Stop"), &[], None);
+        d.window_destroyed(w);
+        assert_eq!(sessions(&d.closed), ["asked"]);
+        assert_eq!(waiting_in_file(&d), ["asked"]);
+        assert!(d.asked.is_empty());
+        // The other was closed by hand.
+        d.window_destroyed(0x7fff_fff2);
+        assert_eq!(sessions(&d.closed), ["asked"]);
+    }
+
+    #[test]
+    fn a_terminal_its_owner_goes_on_with_is_closed_by_hand_again() {
+        let folder = tempfile::Folder::new();
+        let (mut d, w) = asked_to_close(&folder.0);
+        // Another session's prompt, as an agent run by this one sends, says
+        // nothing.
+        d.report(w, &event("inner", "UserPromptSubmit"), &[], None);
+        assert!(d.asked.contains_key(&w));
+        d.report(w, &event("asked", "UserPromptSubmit"), &[], None);
+        assert!(d.asked.is_empty());
+        d.window_destroyed(w);
+        assert!(d.closed.is_empty());
+    }
+
+    #[test]
+    fn a_daemon_that_starts_in_between_knows_what_was_asked_to_close() {
+        let folder = tempfile::Folder::new();
+        let (mut d, w) = asked_to_close(&folder.0);
+        // A fleet's own terminal, no peer, that `stop-agents` asked.
+        let stopped = 0x7fff_fff3;
+        d.asked
+            .insert(stopped, kept(Some("stopped"), stopped, 0).spawn);
+        d.save_peers();
+        let text = std::fs::read_to_string(d.peers_file.as_ref().unwrap()).unwrap();
+        let read = |alive: &[u64]| {
+            let file = peer::read_kept(&text).unwrap();
+            sort_kept(file, clock::boot_id(), process::session(), |w| {
+                alive.contains(&w)
+            })
+        };
+        let still = read(&[w, stopped]);
+        let peers: Vec<u64> = still.open.iter().map(|(w, _, _)| *w).collect();
+        assert_eq!(peers, [w], "a fleet's own terminal is no peer");
+        let asked: Vec<u64> = still.asked.iter().map(|(w, _)| *w).collect();
+        assert_eq!(asked, [w, stopped]);
+        assert!(still.closed.is_empty());
+        let went = read(&[]);
+        assert_eq!(sessions(&went.closed), ["asked", "stopped"]);
     }
 
     #[test]

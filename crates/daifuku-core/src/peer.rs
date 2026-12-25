@@ -373,6 +373,11 @@ pub struct Kept {
     /// [`SignIn`]: crate::saved::SignIn
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<u32>,
+    /// Asked to close with its fleet or by `daifuku stop-agents`, and still
+    /// open then: once it goes, it counts as closed so. One that is no peer
+    /// has [`Kept::closed_with_fleet`] set as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
 
 /// A cell of an open fleet.
@@ -499,6 +504,7 @@ mod tests {
             closed_with_fleet: false,
             in_cell: None,
             sign_in: None,
+            asked: false,
         }
     }
 

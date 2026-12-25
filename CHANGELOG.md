@@ -9,6 +9,9 @@
   did not open, such as one in a folder on a drive that is not there yet. Its
   cell stays empty, the answer says why, and the next `open` tries it again.
   A session whose window is late is not started a second time.
+- A terminal that closes only after you answered Windows Terminal's question
+  is kept for `daifuku restore` like the others its fleet, or `daifuku
+  stop-agents`, closed. After five seconds it counted as closed by hand.
 
 ## 0.4.6, 2026-12-24
 
