@@ -3801,6 +3801,9 @@ impl Daemon {
             .map(|p| (p.window, p.spawn.clone()))
             .collect();
         self.asked.extend(keep);
+        // Closed on purpose, however their Windows Terminal ends. One that
+        // stays open is watched again from the next sweep on.
+        self.host_of.retain(|w, _| !asked.contains(w));
     }
 
     /// Keeps terminal `w`, which went, for `daifuku restore` when it was
