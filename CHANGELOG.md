@@ -18,6 +18,9 @@
   process only once its next hook ran.
 - A line in a backlog that starts with inline code in three backticks no
   longer hides every task below it.
+- An agent that runs another one in a tool, as with `claude -p` or `codex
+  exec`, no longer loses its next task, its state, its label or its place in
+  `daifuku restore` to it.
 
 ## 0.4.6, 2026-12-24
 
