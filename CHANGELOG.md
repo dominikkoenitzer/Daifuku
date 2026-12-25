@@ -27,8 +27,8 @@
   for one of its terminals, put into a cell and closed with them.
 - `daifuku wait` goes on when the daemon is busy with another command, such
   as opening a fleet, instead of giving up on the agent. `daifuku status`
-  asks a busy daemon again for a few seconds and then says that it is busy,
-  not that you need an administrator terminal.
+  waits for a busy daemon, up to half a minute, and then says that it is
+  busy, not that you need an administrator terminal.
 - `daifuku open` that starts fewer terminals than asked, and `daifuku close`
   that leaves one open, fail and say how many, with `--json` too.
 - Updating with a mistake in the config of an elevated daemon keeps its logon

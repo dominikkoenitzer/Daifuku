@@ -85,7 +85,7 @@ path to check another file first.
 | `hotkey` | `"ctrl + alt + return"` | the key that opens this fleet; a second fleet needs its own, or `null` |
 | `shape` | automatic | force a grid, `{ "columns": 3, "rows": 2 }` |
 | `with` | none | other fleets, by name, that open with this one |
-| `priority` | none | `idle`, `below-normal` or `normal`; the whole tree in each terminal runs at it and ends with it |
+| `priority` | none | `idle`, `below-normal` or `normal`; the whole tree in each terminal runs at it and ends with it, but for a program that asks Windows to leave |
 
 Gaps are in `gaps`, the look of the borders in `border`, the global keys in
 `hotkeys`, and `"sound": true` plays Windows' Asterisk sound when an agent
@@ -153,12 +153,12 @@ once Claude Code reports its prompt idle, about a minute later.
 | `daifuku status-line [--quiet]` | report an account's limits from Claude Code's status line |
 | `daifuku demo` | six scripted agents |
 | `daifuku spawn [--dir] [--label] [--resume] [--cell]` | one agent terminal on its own, in a folder, or in a cell of a fleet |
-| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals from before Windows restarted again |
+| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals again that were open when Windows restarted or you signed out |
 | `daifuku label <window> [label]` | give an agent's terminal a label |
 | `daifuku wait <window or label> [--until done]` | wait until an agent stops working, or reaches one state |
 | `daifuku task [release <id>]` | each backlog's open tasks and who has which, or take one back |
 | `daifuku events [--follow]` | limits reached or reset, and agents idle while a task waits |
-| `daifuku group [--priority] -- <program>` | run a program and all it starts at one priority, ending together |
+| `daifuku group [--priority] -- <program>` | run a program and all it starts at one priority, ending together, but for a program that asks Windows to leave |
 | `daifuku heavy -- <program>` | run a build at idle priority, one at a time with the other heavy jobs |
 | `daifuku reload` | re-read the config |
 | `daifuku stop` | stop the daemon |
@@ -210,8 +210,9 @@ daifuku status --json
 ```
 
 `wait` returns when the agent's next turn ends, with the state it ended in.
-After Windows restarts or you signed out, `daifuku restore` opens the spawned
-terminals that were open again, each resuming its session in its own folder.
+After Windows restarts, you signed out or Windows Terminal itself ended,
+`daifuku restore` opens the spawned terminals that were open again, each
+resuming its session in its own folder.
 
 A lead with a crew: with a fleet `crew` of three stacked on the right half,
 `--cell` puts each spawned terminal in the next free cell of its grid, where
@@ -220,7 +221,8 @@ restarts, and `restore` puts it back in the same cell. While the crew is
 open, a spawn from it with none of `--cell`, `--monitor` and `--area` takes
 a free cell too; with every cell taken, or the crew closed, it fills the
 right half. A terminal whose agent ended closes by itself once nothing
-the agent started still runs in it; `close --terminal` closes one at any
+the agent started, and no shell of your own in another pane or tab, still
+runs in it; `close --terminal` closes one at any
 time, and ends what its agent left running.
 A fleet with `"resume": true` keeps every one of its terminals that way, so
 its key opens each back in its cell, resuming, after the fleet was closed;
