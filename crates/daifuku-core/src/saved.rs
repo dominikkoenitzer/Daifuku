@@ -96,6 +96,38 @@ pub struct Saved {
     /// Since when each session has shown its state in its window, as an
     /// interrupt time.
     pub shown: Vec<SavedShown>,
+    /// The agents' own processes, missing in a save from a version that kept
+    /// none.
+    #[serde(default)]
+    pub processes: Vec<SavedProcess>,
+}
+
+/// One agent's process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProcess {
+    /// Its id, which Windows may have given to another one since.
+    pub pid: u32,
+    /// Which process of that id it was, by [`process_mark`].
+    pub mark: String,
+    /// The sessions it reported.
+    pub sessions: Vec<String>,
+}
+
+/// Tells process `pid`, which started at `started`, from every other one that
+/// has its id in the start of Windows `boot_id`. When a process started is a
+/// clock time, which no file keeps: some four billion moments share each mark,
+/// so none can be read off it.
+#[must_use]
+pub fn process_mark(pid: u32, started: u64, boot_id: u64) -> String {
+    // The mixing step of the SplitMix64 generator.
+    const fn mix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let mixed = mix(mix(mix(boot_id) ^ started) ^ pid as u64);
+    format!("{:08x}", mixed >> 32)
 }
 
 /// One open fleet.
@@ -170,7 +202,27 @@ mod tests {
             agents: Agents::new(),
             fleets: Vec::new(),
             shown: Vec::new(),
+            processes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_process_mark_tells_two_starts_of_one_id_apart() {
+        let at = 134_109_000_000_000_000;
+        let mark = process_mark(4_200, at, 290);
+        assert_eq!(mark, process_mark(4_200, at, 290));
+        assert_ne!(mark, process_mark(4_200, at + 1, 290));
+        assert_ne!(mark, process_mark(4_204, at, 290));
+        assert_ne!(mark, process_mark(4_200, at, 291));
+        assert_eq!(mark.len(), 8, "{mark}: shorter than any moment");
+    }
+
+    #[test]
+    fn a_save_without_processes_reads() {
+        let mut old = serde_json::to_value(saved(1_000, HOUR)).unwrap();
+        old.as_object_mut().unwrap().remove("processes");
+        let back: Saved = serde_json::from_value(old).unwrap();
+        assert!(back.processes.is_empty());
     }
 
     #[test]

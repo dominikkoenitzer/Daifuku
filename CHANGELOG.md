@@ -12,6 +12,9 @@
 - A terminal that closes only after you answered Windows Terminal's question
   is kept for `daifuku restore` like the others its fleet, or `daifuku
   stop-agents`, closed. After five seconds it counted as closed by hand.
+- `daifuku stop-agents` right after an update keeps the sessions of idle
+  agents and ends what they left running. The new daemon knew an agent's
+  process only once its next hook ran.
 
 ## 0.4.6, 2026-12-24
 

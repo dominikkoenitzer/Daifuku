@@ -11,7 +11,9 @@ use daifuku_core::protocol::{
     LoggedEvent, PeerStatus, QueuedTask, Request, Response, RestoredPeer, Status, StoppedTerminal,
     TerminalStatus, UsageReport,
 };
-use daifuku_core::saved::{Saved, SavedFleet, SavedShown, SignIn, Stamp};
+use daifuku_core::saved::{
+    Saved, SavedFleet, SavedProcess, SavedShown, SignIn, Stamp, process_mark,
+};
 use daifuku_core::state::{AgentState, Agents};
 use daifuku_render::{BorderConfig, BorderManager, BorderSpec, WindowHandle};
 use daifuku_win::terminal::WINDOW_CLASS;
@@ -91,6 +93,29 @@ struct Left {
     wait: Leaving,
 }
 
+/// An agent's own process, as its hooks name it.
+struct AgentProcess {
+    watch: process::Watch,
+    /// Which process of its id it is, for the next daemon: see
+    /// [`process_mark`]. `None` when its start does not read.
+    mark: Option<String>,
+    /// The sessions it reported.
+    sessions: std::collections::BTreeSet<String>,
+}
+
+impl AgentProcess {
+    /// Process `pid` as it runs now, with no session yet.
+    fn open(pid: u32) -> Option<Self> {
+        // Held first, so its id stays its own while its start is read.
+        let watch = process::Watch::open(pid)?;
+        Some(Self {
+            watch,
+            mark: process::started(pid).map(|at| process_mark(pid, at, clock::boot_id())),
+            sessions: std::collections::BTreeSet::new(),
+        })
+    }
+}
+
 /// A session whose terminal was started and did not show in time. It may
 /// still come up with the session in it, so the session is not started again
 /// before that is settled.
@@ -147,8 +172,7 @@ struct Daemon {
     /// each one reported. An agent whose process ended is gone even when its
     /// terminal stays open, as a Windows Terminal tab does when its shell is
     /// killed: nothing else would tell the daemon.
-    agent_processes:
-        std::collections::HashMap<u32, (process::Watch, std::collections::BTreeSet<String>)>,
+    agent_processes: std::collections::HashMap<u32, AgentProcess>,
     /// The agents of the terminals Daifuku opened to run one, by process.
     residents: std::collections::HashMap<u32, Resident>,
     /// The terminals Daifuku opened whose agent ended, by window, until
@@ -1607,7 +1631,7 @@ impl Daemon {
                     && self
                         .agent_processes
                         .iter()
-                        .filter(|(_, (_, sessions))| sessions.contains(&session))
+                        .filter(|(_, a)| a.sessions.contains(&session))
                         .any(|(&pid, _)| self.desk.holds(pid, w)) =>
             {
                 Some(Spawn {
@@ -1654,7 +1678,7 @@ impl Daemon {
             let mut roots: Vec<u32> = self
                 .agent_processes
                 .iter()
-                .filter(|(_, (_, s))| s.iter().any(|id| sessions.contains(id.as_str())))
+                .filter(|(_, a)| a.sessions.iter().any(|id| sessions.contains(id.as_str())))
                 .map(|(&pid, _)| pid)
                 .filter(|&pid| pid != window::pid(w) && !windowed.contains(&pid))
                 .filter(|&pid| self.desk.holds(pid, w))
@@ -1860,24 +1884,24 @@ impl Daemon {
     /// watched for the last process it reported from only: one resumed in a
     /// new process outlives the old one.
     fn watch_agent(&mut self, pid: u32, session: &str) {
-        self.agent_processes.retain(|&other, (_, sessions)| {
+        self.agent_processes.retain(|&other, a| {
             if other != pid {
-                sessions.remove(session);
+                a.sessions.remove(session);
             }
-            !sessions.is_empty()
+            !a.sessions.is_empty()
         });
-        if let Some((_, sessions)) = self.agent_processes.get_mut(&pid) {
-            if sessions.len() < MAX_SESSIONS {
-                sessions.insert(session.to_owned());
+        if let Some(a) = self.agent_processes.get_mut(&pid) {
+            if a.sessions.len() < MAX_SESSIONS {
+                a.sessions.insert(session.to_owned());
             }
             return;
         }
         if self.agent_processes.len() >= MAX_SESSIONS {
             return;
         }
-        if let Some(watch) = process::Watch::open(pid) {
-            self.agent_processes
-                .insert(pid, (watch, std::iter::once(session.to_owned()).collect()));
+        if let Some(mut a) = AgentProcess::open(pid) {
+            a.sessions.insert(session.to_owned());
+            self.agent_processes.insert(pid, a);
         }
     }
 
@@ -1888,12 +1912,12 @@ impl Daemon {
         let ended: Vec<u32> = self
             .agent_processes
             .iter()
-            .filter(|(_, (watch, _))| watch.ended())
+            .filter(|(_, a)| a.watch.ended())
             .map(|(&pid, _)| pid)
             .collect();
         let mut forgot = false;
         for pid in ended {
-            if let Some((_, sessions)) = self.agent_processes.remove(&pid) {
+            if let Some(AgentProcess { sessions, .. }) = self.agent_processes.remove(&pid) {
                 for session in &sessions {
                     forgot |= self.agents.forget_session(session);
                 }
@@ -1902,7 +1926,7 @@ impl Daemon {
         }
         let agents = &self.agents;
         self.agent_processes
-            .retain(|_, (_, sessions)| sessions.iter().any(|s| agents.knows(s)));
+            .retain(|_, a| a.sessions.iter().any(|s| agents.knows(s)));
         if forgot {
             self.note_states();
             self.refresh_borders();
@@ -2206,7 +2230,9 @@ impl Daemon {
             .iter()
             .map(|s| (&s.session, s.window, s.state))
             .collect();
-        let Ok(key) = serde_json::to_string(&(&saved.agents, &saved.fleets, shown)) else {
+        let Ok(key) =
+            serde_json::to_string(&(&saved.agents, &saved.fleets, shown, &saved.processes))
+        else {
             return;
         };
         let (last, at) = &self.last_saved;
@@ -2244,6 +2270,18 @@ impl Daemon {
             .collect();
         // In a set order, so a state that did not change saves the same.
         shown.sort_by(|a, b| (&a.session, a.window).cmp(&(&b.session, b.window)));
+        let mut processes: Vec<SavedProcess> = self
+            .agent_processes
+            .iter()
+            .filter_map(|(&pid, a)| {
+                Some(SavedProcess {
+                    pid,
+                    mark: a.mark.clone()?,
+                    sessions: a.sessions.iter().cloned().collect(),
+                })
+            })
+            .collect();
+        processes.sort_by_key(|p| p.pid);
         Saved {
             boot_id: 0,
             at: 0,
@@ -2259,6 +2297,7 @@ impl Daemon {
                 })
                 .collect(),
             shown,
+            processes,
         }
     }
 
@@ -2304,8 +2343,8 @@ impl Daemon {
     }
 
     /// Puts `saved` in place at interrupt time `ticks`, keeping only the
-    /// agents whose window passes `alive`, and only the fleet terminals that
-    /// are still terminals.
+    /// agents whose window passes `alive` and whose process still runs, where
+    /// it is known, and only the fleet terminals that are still terminals.
     fn take_back(&mut self, saved: Saved, ticks: u64, alive: impl Fn(u64) -> bool) {
         self.agents = saved.agents;
         let gone: Vec<u64> = self
@@ -2316,6 +2355,25 @@ impl Daemon {
             .collect();
         for w in gone {
             self.agents.forget_window(w);
+        }
+        for p in saved.processes {
+            let same = |a: &AgentProcess| a.mark.as_ref() == Some(&p.mark) && !a.watch.ended();
+            let running = AgentProcess::open(p.pid).filter(same);
+            let (known, _): (Vec<String>, Vec<String>) =
+                p.sessions.into_iter().partition(|s| self.agents.knows(s));
+            match running {
+                Some(mut a) if !known.is_empty() => {
+                    a.sessions.extend(known);
+                    self.agent_processes.insert(p.pid, a);
+                }
+                Some(_) => {}
+                // It ended while no daemon ran, and its sessions with it.
+                None => {
+                    for session in known {
+                        self.agents.forget_session(&session);
+                    }
+                }
+            }
         }
         self.fleets = saved
             .fleets
@@ -4989,6 +5047,58 @@ mod tests {
     }
 
     #[test]
+    fn stop_after_a_daemon_restart_still_keeps_an_idle_agent_s_session() {
+        let config = r#"{"fleets":[{"name":"crew","count":1,"hotkey":null}]}"#;
+        let (mut before, _) = with_snaps(config);
+        let mut runs = sleeper();
+        let pid = runs.id();
+        let mut record = OpenFleet::new("crew");
+        record.slots = vec![Some(7)];
+        let folder = std::env::temp_dir();
+        before.config.fleets[0].directory = Some(folder.clone());
+        let mut idle = session_start(7, pid, "idle", "startup");
+        idle.event.cwd = Some(folder.display().to_string());
+        before.fleets.push(record.clone());
+        before.report(7, &idle, &[1, pid], None);
+        let saved = before.to_saved(clock::ticks());
+
+        let take = |saved: &Saved| {
+            let (mut d, notes) = with_snaps(config);
+            d.config.fleets[0].directory = Some(folder.clone());
+            d.take_back(saved.clone(), clock::ticks(), |w| w == 7);
+            // Its made-up window is no terminal, so the fleet let go of it.
+            d.fleets = vec![record.clone()];
+            notes.holds.borrow_mut().push((pid, 7));
+            d
+        };
+        let after = take(&saved);
+        let (t, keep) = after.stop_plan(7);
+        assert!(t.kept, "{t:?}");
+        assert_eq!(keep.unwrap().resume.as_deref(), Some("idle"));
+
+        // The same id on a process that started at another moment: the agent
+        // is gone, and its session with it.
+        let mut other = saved.clone();
+        other.processes[0].mark = process_mark(pid, 1, clock::boot_id());
+        let after = take(&other);
+        assert!(after.agent_processes.is_empty());
+        assert!(!after.agents.knows("idle"));
+
+        // A save from before processes were kept takes the session back, as
+        // it always did, and knows no process.
+        let mut old = saved.clone();
+        old.processes.clear();
+        let after = take(&old);
+        assert!(after.agents.knows("idle"));
+        assert!(!after.stop_plan(7).0.kept);
+
+        let _ = runs.kill();
+        let _ = runs.wait();
+        let after = take(&saved);
+        assert!(!after.agents.knows("idle"), "it ended in between");
+    }
+
+    #[test]
     fn a_session_reported_again_from_a_new_process_stays_when_the_old_one_ends() {
         use daifuku_core::state::HookEvent;
         let mut d = daemon();
@@ -6224,6 +6334,9 @@ mod tests {
             serde_json::Value::Number(n) if key != "resets_at" => {
                 out.extend(n.as_u64().map(|n| (key.to_owned(), n)));
             }
+            serde_json::Value::String(s) => {
+                out.extend(s.parse().ok().map(|n| (key.to_owned(), n)));
+            }
             serde_json::Value::Array(a) => a.iter().for_each(|v| numbers(v, key, out)),
             serde_json::Value::Object(o) => o.iter().for_each(|(k, v)| numbers(v, k, out)),
             _ => {}
@@ -6252,6 +6365,7 @@ mod tests {
                 ..HookEvent::default()
             },
         );
+        d.watch_agent(process::current(), "s");
         d.note_states();
         d.save(true);
         d.peers.push(Peer {
@@ -6283,7 +6397,10 @@ mod tests {
         });
         d.queue.save(&d.saved_access);
 
+        // Either way Windows counts a clock time: in seconds since 1970, or in
+        // 100 ns ticks since 1601, as the start of a process.
         let now = wall_seconds();
+        let ticks = file_time_now();
         let mut clock_times = Vec::new();
         for name in ["state.json", "peers.json", "usage.json", "tasks.json"] {
             let text = std::fs::read_to_string(dir.join(name)).unwrap();
@@ -6292,7 +6409,9 @@ mod tests {
             clock_times.extend(
                 found
                     .into_iter()
-                    .filter(|(_, n)| n.abs_diff(now) < WEEK)
+                    .filter(|(_, n)| {
+                        n.abs_diff(now) < WEEK || n.abs_diff(ticks) < WEEK * 10_000_000
+                    })
                     .map(|(key, n)| format!("{name}: {key} {n}")),
             );
         }
@@ -6325,6 +6444,7 @@ mod tests {
                 ..HookEvent::default()
             },
         );
+        d.watch_agent(process::current(), "s");
         d.note_states();
         d.save(true);
         d.peers.push(Peer {
