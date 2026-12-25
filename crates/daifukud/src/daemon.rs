@@ -827,8 +827,17 @@ impl Daemon {
         // it when it is killed right after.
         let sure = |p: &u32| self.agent_processes.get(p).is_some_and(|a| a.sure);
         let named = sender.iter().position(|&p| p == pid).unwrap_or(0);
+        // One that has yet to report again since it got its place back is one.
+        let waiting = |p: &u32| {
+            let runs = self.agent_processes.get(p);
+            runs.is_some_and(|a| !a.watch.ended())
+                && self
+                    .displaced
+                    .get(p)
+                    .is_some_and(|left| waits(left, session))
+        };
         let mut above = sender.iter().skip(named + 1).filter(|&&p| p != pid);
-        if above.any(|p| sure(p) && other(*p).is_some()) {
+        if above.any(|p| sure(p) && (other(*p).is_some() || waiting(p))) {
             if event.hook_event_name == "SessionEnd" {
                 self.inner.remove(session);
             }
@@ -876,6 +885,10 @@ impl Daemon {
             }
             // Sent before it lost the place, or after its end.
             if left[i].1 == u64::MAX || event.daifuku_at.is_some_and(|at| at <= left[i].1) {
+                return true;
+            }
+            // An inner agent whose place a typed `/clear` took.
+            if between {
                 return true;
             }
             left.remove(i);
@@ -2120,9 +2133,13 @@ impl Daemon {
                 tracing::info!(pid, sessions = sessions.len(), "an agent's process ended");
             }
         }
-        let agents = &self.agents;
-        self.agent_processes
-            .retain(|_, a| a.sessions.iter().any(|s| agents.knows(s)));
+        // One whose place waits for the next report of a displaced session is
+        // still an agent, though none of its sessions is known meanwhile.
+        let (agents, displaced) = (&self.agents, &self.displaced);
+        self.agent_processes.retain(|pid, a| {
+            a.sessions.iter().any(|s| agents.knows(s))
+                || displaced.get(pid).is_some_and(|left| waits(left, ""))
+        });
         let known = &self.agent_processes;
         self.inner.retain(|_, (pid, _)| known.contains_key(pid));
         self.displaced.retain(|pid, _| known.contains_key(pid));
@@ -4244,6 +4261,12 @@ pub(crate) fn in_terminal(pid: u32, w: u64) -> Option<bool> {
     out.trim().parse::<u64>().ok().map(|found| found == w)
 }
 
+/// Whether one of the sessions `left` displaced, other than `session`, has not
+/// ended and so may still have its place back.
+fn waits(left: &[(String, u64)], session: &str) -> bool {
+    left.iter().any(|(s, at)| *at != u64::MAX && s != session)
+}
+
 /// The session whose state window `w` shows as `state`: of the sessions in
 /// it, the latest to enter that state.
 fn shown_session(agents: &Agents<u64>, w: u64, state: AgentState) -> Option<String> {
@@ -4996,6 +5019,43 @@ mod tests {
             assert_eq!(c.d.label_of(7).as_deref(), Some("site"), "{source}");
             assert!(c.outer("Stop", ""), "{source}: the task is the outer one's");
         }
+    }
+
+    #[test]
+    fn a_sweep_between_two_hooks_of_an_inner_agent_gives_it_nothing() {
+        // The outer agent waits for its tool, so it is silent all the while.
+        let mut c = Crew::new();
+        c.outer("PreToolUse", "");
+        c.named_outer("inner", "SessionStart", "resume", false);
+        for _ in 0..3 {
+            assert!(!c.named_outer("inner", "Stop", "", true));
+            c.d.reap_agents();
+            assert!(!c.d.agents.knows("inner"));
+        }
+        // One with a process of its own, before the outer one reports again.
+        assert!(!c.inner(true, "SessionStart", "startup"));
+        assert!(!c.inner(true, "Stop", ""));
+        assert!(!c.d.agents.knows("inner"));
+        assert_eq!(c.kept(), Some("outer"));
+        assert!(c.outer("Stop", ""), "the task is the outer one's");
+        // Once the process ended nothing waits for it.
+        c.named_outer("inner", "SessionStart", "resume", false);
+        c.outer.kill().unwrap();
+        c.outer.wait().unwrap();
+        c.d.reap_agents();
+        c.d.reap_agents();
+        assert!(c.d.agent_processes.is_empty() && c.d.displaced.is_empty());
+    }
+
+    #[test]
+    fn an_inner_agent_whose_place_a_clear_took_does_not_take_it_back() {
+        let mut c = Crew::new();
+        c.named_outer("inner", "SessionStart", "resume", false);
+        c.named_outer("next", "SessionStart", "clear", false);
+        assert!(!c.named_outer("inner", "PreToolUse", "", true));
+        assert_eq!(c.kept(), Some("next"));
+        assert!(c.d.agents.knows("next") && !c.d.agents.knows("inner"));
+        assert!(c.named_outer("next", "Stop", "", false), "it gets the task");
     }
 
     #[test]
