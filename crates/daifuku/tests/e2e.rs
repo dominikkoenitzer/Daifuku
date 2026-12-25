@@ -35,12 +35,27 @@ fn enabled() -> bool {
     std::env::var("DAIFUKU_E2E").is_ok_and(|v| v == "1")
 }
 
+/// The `daifuku` the tests and the hooks in their terminals run: a copy in a
+/// folder without a daemon.
+///
+/// A hook or a command that finds no daemon starts the `daifukud.exe` next to
+/// it. In a terminal that outlives the test's daemon for a moment that would
+/// be a daemon on the installed config, which no test knows of and which
+/// stays after the run.
 fn cli() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_daifuku"))
+    static COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    COPY.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-alone");
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("daifuku.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_daifuku"), &copy).unwrap();
+        copy
+    })
+    .clone()
 }
 
 fn daemon_exe() -> PathBuf {
-    cli().with_file_name("daifukud.exe")
+    Path::new(env!("CARGO_BIN_EXE_daifuku")).with_file_name("daifukud.exe")
 }
 
 fn scratch() -> PathBuf {
@@ -248,10 +263,10 @@ fn a_hook_in_a_real_console_colours_its_window_and_the_border_follows_it_away() 
 
     let reply = Command::new(cli()).arg("stop").output().unwrap();
     assert!(String::from_utf8_lossy(&reply.stdout).contains("stopping"));
-    let mut daemon = cleanup.0.pop().unwrap();
     wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
+        cleanup.0.last_mut().unwrap().try_wait().ok().flatten()
     });
+    cleanup.0.pop();
     steps += 1;
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -501,11 +516,7 @@ fn a_fleet_opens_in_its_grid_snaps_back_and_closes() {
     assert!(again.contains("no fleet is open"), "{again}");
     steps += 1;
 
-    let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
-    wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
-    });
+    stop(&mut cleanup);
     let _ = std::fs::remove_dir_all(&dir);
     println!("e2e: {steps} steps passed");
 }
@@ -646,11 +657,7 @@ fn a_fleet_on_an_account_signs_every_terminal_in_to_it_and_no_other_fleet() {
     wait_for("the peer to close", Duration::from_secs(15), || {
         (!window::exists(peer)).then_some(())
     });
-    let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
-    wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
-    });
+    stop(&mut cleanup);
     let _ = std::fs::remove_dir_all(&dir);
     println!("e2e: {steps} steps passed");
 }
@@ -1053,11 +1060,7 @@ fn next_brings_each_waiting_agent_up_and_enter_approves_it() {
     }
 
     let _ = run(&["close", "demo"]);
-    let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
-    wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
-    });
+    stop(&mut cleanup);
     let _ = std::fs::remove_dir_all(&dir);
     println!("e2e: {steps} steps passed");
 }
@@ -1130,13 +1133,14 @@ fn start_with(config: &Path, state: Option<&Path>, vars: &[(&str, &str)]) -> (Cl
     (cleanup, first)
 }
 
-/// Stops the test's daemon and waits for it to exit.
+/// Stops the test's daemon and waits for it to exit. The cleanup holds it
+/// until then, so one that does not stop is ended when the test fails.
 fn stop(cleanup: &mut Cleanup) {
     let _ = run(&["stop"]);
-    let mut daemon = cleanup.0.pop().unwrap();
     wait_for("the daemon to exit", Duration::from_secs(10), || {
-        daemon.try_wait().ok().flatten()
+        cleanup.0.last_mut().unwrap().try_wait().ok().flatten()
     });
+    cleanup.0.pop();
 }
 
 /// A plain window of the test's own, on a thread of its own that answers its
