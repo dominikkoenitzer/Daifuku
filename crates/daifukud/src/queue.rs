@@ -39,6 +39,14 @@ pub struct Claim {
     /// did not keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet: Option<String>,
+    /// The backlog its agent was told of, once the claim moved on to another
+    /// file: what it marks there counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<PathBuf>,
+    /// Its agent marked it finished there. It is no longer that agent's, and
+    /// not given out again while the other file still lists it as open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
 }
 
 /// A backlog as read.
@@ -64,6 +72,17 @@ pub fn read(path: &Path, elevated: bool) -> Result<Backlog, String> {
             .map_err(|e| format!("could not read it with your rights: {}", io_reason(&e)))?
     } else {
         read_as_user(path)
+    }
+}
+
+/// Whether there is no file at `path`, asked with the same rights as [`read`]:
+/// an elevated daemon does not see a drive the user mapped.
+pub fn gone(path: &Path, elevated: bool) -> bool {
+    let gone = || std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if elevated {
+        daifuku_win::process::as_shell_user(gone).unwrap_or(false)
+    } else {
+        gone()
     }
 }
 
@@ -140,7 +159,9 @@ impl Queue {
                         .iter()
                         .find(|(k, id, _)| *k == key && *id == c.id)
                         .map_or(self.look, |&(_, _, look)| look);
-                    let again = first < self.look;
+                    // A sweep can come right after the read, so one more has
+                    // to lie between.
+                    let again = first + 1 < self.look;
                     if !again {
                         missing_now.push((key.clone(), c.id.clone(), first));
                     }
@@ -162,26 +183,60 @@ impl Queue {
         self.look += 1;
     }
 
-    /// The backlogs whose last read lacked a task that is handed out.
+    /// The backlogs to read again now: the ones that lacked a task that is
+    /// handed out two sweeps ago. Only then, so one that stays empty or away
+    /// is not read on every sweep.
     pub fn in_doubt(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = Vec::new();
         for c in &self.claims {
             let key = folder_key(&c.backlog);
-            let lacks = |(k, id, _): &(Vec<String>, String, u64)| *k == key && *id == c.id;
-            if self.missing.iter().any(lacks) && !paths.contains(&c.backlog) {
+            let due = |(k, id, look): &(Vec<String>, String, u64)| {
+                *k == key && *id == c.id && look + 2 == self.look
+            };
+            if self.missing.iter().any(due) && !paths.contains(&c.backlog) {
                 paths.push(c.backlog.clone());
             }
         }
         paths
     }
 
+    /// Every file a task handed out is in, or its agent was told of.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for f in self
+            .claims
+            .iter()
+            .flat_map(|c| std::iter::once(&c.backlog).chain(&c.was))
+        {
+            if !files.contains(f) {
+                files.push(f.clone());
+            }
+        }
+        files
+    }
+
+    /// Takes over what the backlog at `path`, which claims moved away from,
+    /// says is finished. True when anything is.
+    pub fn finish(&mut self, path: &Path, backlog: &Backlog) -> bool {
+        let key = folder_key(path);
+        let mut changed = false;
+        for c in &mut self.claims {
+            let told = c.was.as_ref().is_some_and(|w| folder_key(w) == key);
+            let done = |t: &&Task| t.id == c.id && t.is_finished();
+            if told && !c.over && backlog.tasks.iter().any(|t| done(&t)) {
+                c.over = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Takes the claims of `fleets`, each with the backlog its config names
     /// now, along when that is another file than the one they were handed out
     /// from and no fleet names the old one any more. `read` reads a backlog,
     /// `None` for one that is gone. A claim moves when the old file is gone or
-    /// has the task under the same title as the new one; the same id in
-    /// another project's file is another task. Else it stays with the old
-    /// file, which is settled here as it is no longer read elsewhere. True
+    /// has the same line for the task as the new one; the same id in another
+    /// project's file is another task. Else it stays with the old file. True
     /// when any claim changed.
     pub fn follow(
         &mut self,
@@ -199,10 +254,9 @@ impl Queue {
         let mut changed = false;
         for old in olds {
             let there = read(&old);
-            let titled = |b: &Option<Result<Backlog, String>>, id: &str| {
+            let line = |b: &Option<Result<Backlog, String>>, id: &str| {
                 let tasks = &b.as_ref()?.as_ref().ok()?.tasks;
-                let task = tasks.iter().find(|t| t.id == id)?;
-                Some(task.title.clone())
+                tasks.iter().find(|t| t.id == id).cloned()
             };
             let claims = std::mem::take(&mut self.claims);
             let taken = |all: &[Claim], path: &Path, id: &str| {
@@ -223,19 +277,17 @@ impl Queue {
                         return c;
                     };
                     let same = || {
-                        let before = titled(&there, &c.id);
-                        before.is_some() && before == titled(&read(to), &c.id)
+                        let before = line(&there, &c.id);
+                        before.is_some() && before == line(&read(to), &c.id)
                     };
                     if (there.is_none() || same()) && !taken(&all, to, &c.id) {
+                        c.was = there.is_some().then(|| c.backlog.clone());
                         c.backlog.clone_from(to);
                         changed = true;
                     }
                     c
                 })
                 .collect();
-            if let Some(Ok(backlog)) = &there {
-                changed |= self.settle(&old, backlog);
-            }
         }
         changed
     }
@@ -246,6 +298,7 @@ impl Queue {
     pub fn held(&self, w: u64, session: &str, running: impl Fn(&str) -> bool) -> Option<&Claim> {
         self.claims
             .iter()
+            .filter(|c| !c.over)
             .find(|c| c.session == session || (w != 0 && c.window == w && !running(&c.session)))
     }
 
@@ -431,6 +484,8 @@ mod tests {
             session: session.to_owned(),
             since: Stamp::default(),
             fleet: None,
+            was: None,
+            over: false,
         }
     }
 
@@ -476,6 +531,7 @@ mod tests {
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(left, ["A1", "A3"]);
         q.next_look();
+        q.next_look();
         assert!(q.settle(Path::new(FILE), &backlog(now)));
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(left, ["A1"]);
@@ -497,6 +553,7 @@ mod tests {
         // Once the file lists tasks again, a dropped one is let go on the
         // second read that agrees.
         assert!(!q.settle(Path::new(FILE), &backlog(&TEXT.replace("A2", "B2"))));
+        q.next_look();
         q.next_look();
         assert!(q.settle(Path::new(FILE), &backlog(&TEXT.replace("A2", "B2"))));
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
@@ -520,8 +577,12 @@ mod tests {
         assert_eq!(q.claims.len(), 2);
         // A read right after may catch the same rewrite.
         assert!(!q.settle(Path::new(FILE), &backlog(cut)));
-        assert_eq!(q.in_doubt(), [PathBuf::from(FILE)]);
+        // The sweep can come right after it, so the one after that decides.
         q.next_look();
+        assert!(q.in_doubt().is_empty());
+        assert!(!q.settle(Path::new(FILE), &backlog(cut)));
+        q.next_look();
+        assert_eq!(q.in_doubt(), [PathBuf::from(FILE)]);
         // Missing on the next look too: now it really went.
         assert!(q.settle(Path::new(FILE), &backlog(cut)));
         let left: Vec<&str> = q.claims.iter().map(|c| c.id.as_str()).collect();
@@ -560,7 +621,7 @@ mod tests {
         assert_eq!(follow(Some(TEXT), "", mine("A1")), here);
         // It waits for its own file to say that it is finished.
         let done = TEXT.replace("status: open", "status: done");
-        assert!(follow(Some(&done), &other, mine("A1")).is_empty());
+        assert_eq!(follow(Some(&done), TEXT, mine("A1")), here);
         // One that does not say whose it is stays, and so does one whose
         // file a fleet still names.
         assert_eq!(follow(None, TEXT, claim("A1", 7, "s1")), here);
@@ -580,6 +641,42 @@ mod tests {
         });
         q.follow(&fleets, |_| None);
         assert_eq!(q.claims_in(Path::new(NEW)).count(), 1);
+    }
+
+    #[test]
+    fn a_backlog_in_doubt_is_read_again_once() {
+        let mut q = Queue::default();
+        q.claim(claim("A9", 7, "s1"));
+        assert!(!q.settle(Path::new(FILE), &backlog(TEXT)));
+        let due: Vec<usize> = (0..4)
+            .map(|_| {
+                q.next_look();
+                q.in_doubt().len()
+            })
+            .collect();
+        assert_eq!(due, [0, 1, 0, 0], "also when it could not be read then");
+    }
+
+    #[test]
+    fn what_an_agent_marks_in_the_file_it_was_told_of_counts() {
+        const NEW: &str = r"D:\new\BACKLOG.md";
+        let mut q = Queue::default();
+        q.claim(Claim {
+            fleet: Some("crew".into()),
+            ..claim("A1", 7, "s1")
+        });
+        let fleets = [("crew".to_owned(), PathBuf::from(NEW))];
+        assert!(q.follow(&fleets, |_| Some(Ok(backlog(TEXT)))), "copied");
+        assert_eq!(q.files(), [PathBuf::from(NEW), PathBuf::from(FILE)]);
+        assert!(!q.finish(Path::new(FILE), &backlog(TEXT)), "still open");
+        assert!(q.held(7, "s1", |_| true).is_some());
+        let done = TEXT.replacen("status: open", "status: done", 1);
+        assert!(q.finish(Path::new(FILE), &backlog(&done)));
+        // Its agent is free, and nobody else is given it from the copy.
+        assert!(q.held(7, "s1", |_| true).is_none());
+        let next = backlog(TEXT);
+        assert_eq!(q.next(Path::new(NEW), &next).unwrap().id, "A2");
+        assert!(!q.finish(Path::new(FILE), &backlog(&done)), "said once");
     }
 
     #[test]

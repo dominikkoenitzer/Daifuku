@@ -221,16 +221,45 @@ pub fn resume_command(command: &str, id: &str) -> String {
 /// Which of `words`, the ones after `claude`, resume a session, in order:
 /// `--continue` or `-c`, and `--resume` or `-r` with the session it names.
 fn claude_resumes(words: &[Word]) -> Vec<usize> {
+    /// The options that take the word after them, whatever it says.
+    const WITH_VALUE: [&str; 16] = [
+        "--append-system-prompt",
+        "--append-system-prompt-file",
+        "--system-prompt",
+        "--system-prompt-file",
+        "--model",
+        "--fallback-model",
+        "--permission-mode",
+        "--settings",
+        "--setting-sources",
+        "--session-id",
+        "--agent",
+        "--agents",
+        "--output-format",
+        "--input-format",
+        "--max-turns",
+        "--json-schema",
+    ];
     let mut gone = Vec::new();
     let mut i = 0;
     while i < words.len() && words[i].text != "--" {
         match words[i].text.as_str() {
+            w if WITH_VALUE.contains(&w) => i += 1,
             "--continue" | "-c" => gone.push(i),
             "--resume" | "-r" => {
                 gone.push(i);
                 if words.get(i + 1).is_some_and(|w| !w.text.starts_with('-')) {
-                    i += 1;
-                    gone.push(i);
+                    // A value worked out in brackets is several words.
+                    let mut open = 0_usize;
+                    loop {
+                        i += 1;
+                        gone.push(i);
+                        open += words[i].text.matches('(').count();
+                        open = open.saturating_sub(words[i].text.matches(')').count());
+                        if open == 0 || i + 1 == words.len() {
+                            break;
+                        }
+                    }
                 }
             }
             w if w.starts_with("--resume=") => gone.push(i),
@@ -287,8 +316,9 @@ fn codex_resumes(words: &[Word]) -> Vec<usize> {
         return Vec::new();
     };
     let last = (command + 1..words.len()).find(|&i| words[i].text == "--last");
-    // With --last, a word after it is a prompt.
-    let session = last.or_else(|| next(command + 1).filter(|&i| session_id_ok(&words[i].text)));
+    // With --last, a word after it is a prompt; without, it is the session,
+    // by its id or its name.
+    let session = last.or_else(|| next(command + 1));
     std::iter::once(command).chain(session).collect()
 }
 
@@ -369,8 +399,9 @@ struct Word {
 
 /// The statements of a PowerShell line, each as its words with where each
 /// word stands in the line. Quotes hold a word together and are not part of
-/// it; `;`, `|`, `&&` and `||` outside them end a statement, and `&` alone
-/// is the call operator, no word.
+/// it; `;`, `|`, `&&`, `||` and the end of a line outside them end a
+/// statement, but for a line that ends with a backtick, and `&` alone is the
+/// call operator, no word.
 fn statements(line: &str) -> Vec<Vec<Word>> {
     let mut all: Vec<Vec<Word>> = vec![Vec::new()];
     let mut word: Option<Word> = None;
@@ -414,6 +445,10 @@ fn statements(line: &str) -> Vec<Vec<Word>> {
                 if chars.next_if(|&(_, n)| n == '&').is_some() {
                     all.push(Vec::new());
                 }
+            }
+            '\n' if !line[..i].trim_end_matches('\r').ends_with('`') => {
+                finish(&mut all, &mut word);
+                all.push(Vec::new());
             }
             c if c.is_whitespace() => finish(&mut all, &mut word),
             c => {
@@ -647,6 +682,20 @@ mod tests {
                 "codex -c model=x resume --last",
                 "codex resume ID -c model=x",
             ),
+            (
+                "codex resume 'my thread' --search",
+                "codex resume ID --search",
+            ),
+            (
+                "claude --append-system-prompt '--continue' -c",
+                "claude --resume ID --append-system-prompt '--continue'",
+            ),
+            (
+                "claude --resume (Get-Content id.txt) --verbose",
+                "claude --resume ID --verbose",
+            ),
+            ("claude\nother -c", "claude --resume ID\nother -c"),
+            ("claude `\n  -c", "claude --resume ID `"),
             (
                 "codex -c resume=1 --search",
                 "codex resume ID -c resume=1 --search",

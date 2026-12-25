@@ -313,6 +313,8 @@ struct Daemon {
     idle_stale: bool,
     /// When each backlog last changed, as last seen.
     backlog_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    /// The same of each file a task handed out is in.
+    claim_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// Where fleets and peers open and terminals come to the front.
     desk: Box<dyn fleet::Desk>,
     /// Above 0 while a caller that snaps once at its end runs, so no step
@@ -499,6 +501,7 @@ impl Daemon {
             idle: Vec::new(),
             idle_stale: false,
             backlog_stamps: HashMap::new(),
+            claim_stamps: HashMap::new(),
             desk: Box::new(fleet::Live),
             snaps_held: 0,
             marked: std::collections::BTreeSet::new(),
@@ -1002,6 +1005,8 @@ impl Daemon {
             session: event.session_id.clone(),
             since: now_stamp(),
             fleet: Some(fleet.name.clone()),
+            was: None,
+            over: false,
         });
         if !claimed {
             tracing::warn!("handed out no task: too many are out");
@@ -1112,9 +1117,7 @@ impl Daemon {
             .collect();
         let elevated = self.elevated;
         let changed = self.queue.follow(&fleets, |path| {
-            let gone =
-                std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            (!gone).then(|| queue::read(path, elevated))
+            (!queue::gone(path, elevated)).then(|| queue::read(path, elevated))
         });
         if changed {
             self.queue.save(&self.saved_access);
@@ -1122,15 +1125,27 @@ impl Daemon {
         }
     }
 
-    /// Reads again each backlog that lacked a task handed out, a sweep after
-    /// that read: a task its agent took out of the file is let go of then, and
-    /// the agent, which got nothing at its stop, told as idle.
+    /// Reads each backlog with a task handed out when it changed, and again
+    /// two sweeps after it lacked one: a task its agent took out of the file,
+    /// or marked in a file no fleet names any more, is let go of then, and the
+    /// agent, which got nothing at its stop, told as idle.
     fn settle_backlogs(&mut self) {
         self.queue.next_look();
+        let files = self.queue.files();
+        self.claim_stamps.retain(|f, _| files.contains(f));
+        let mut read = self.queue.in_doubt();
+        for path in files {
+            let now = stamp(&path);
+            let before = self.claim_stamps.insert(path.clone(), now);
+            if now.is_some() && before != Some(now) && !read.contains(&path) {
+                read.push(path);
+            }
+        }
         let mut changed = false;
-        for path in self.queue.in_doubt() {
+        for path in read {
             if let Ok(backlog) = queue::read(&path, self.elevated) {
                 changed |= self.queue.settle(&path, &backlog);
+                changed |= self.queue.finish(&path, &backlog);
             }
         }
         if changed {
@@ -2299,6 +2314,9 @@ impl Daemon {
             return;
         }
         let windows: Vec<u64> = self.left.keys().copied().collect();
+        // Finding the other shells of a window takes a helper program for each
+        // shell there is, so one terminal has its turn in a sweep.
+        let mut asked = false;
         for w in windows {
             let in_use = self.agents.sessions().any(|(_, window, _)| window == w)
                 || self.residents.values().any(|r| r.window == w);
@@ -2337,6 +2355,10 @@ impl Daemon {
                 .and_then(|&(pid, _)| job::members(pid));
             let mut still = still_running(&all, process::started, &left.chain, group);
             if still.is_empty() {
+                if asked {
+                    continue;
+                }
+                asked = true;
                 still = self.desk.other_shells(w, &left.chain);
             }
             if still.is_empty() {
@@ -3342,6 +3364,17 @@ impl Daemon {
                     asked: false,
                     opening: opening(spawn),
                 }))
+                // Not known yet whether it was closed by hand: kept until then.
+                .chain(self.went.iter().map(|(_, spawn, _)| Kept {
+                    spawn: spawn.clone(),
+                    window: 0,
+                    boot_id,
+                    closed_with_fleet: true,
+                    in_cell: None,
+                    sign_in: None,
+                    asked: false,
+                    opening: None,
+                }))
                 .chain(self.closed.iter().map(|spawn| Kept {
                     spawn: spawn.clone(),
                     window: 0,
@@ -3607,17 +3640,12 @@ impl Daemon {
             .retain(|w, _| peers.iter().any(|p| p.window == *w));
         for p in &self.peers {
             let host = window::pid(p.window);
-            if host != 0
-                && self
-                    .host_of
-                    .insert(p.window, host)
-                    .is_none_or(|h| h != host)
+            let moved = host != 0 && self.host_of.insert(p.window, host) != Some(host);
+            if moved
+                && let std::collections::hash_map::Entry::Vacant(e) = self.hosts.entry(host)
+                && let Some(watch) = process::Watch::open(host)
             {
-                if let std::collections::hash_map::Entry::Vacant(e) = self.hosts.entry(host)
-                    && let Some(watch) = process::Watch::open(host)
-                {
-                    e.insert(watch);
-                }
+                e.insert(watch);
             }
         }
         let (host_of, went) = (&self.host_of, &self.went);
@@ -3645,7 +3673,9 @@ impl Daemon {
     /// so each is looked at twice.
     fn settle_went(&mut self) {
         let went = std::mem::take(&mut self.went);
-        let mut kept = false;
+        if went.is_empty() {
+            return;
+        }
         for (host, spawn, looked) in &went {
             let watch = self.hosts.get(host);
             let ended = watch.is_some_and(process::Watch::ended);
@@ -3654,14 +3684,11 @@ impl Daemon {
             if died(ended, code, others) {
                 tracing::info!(host, code, session = ?spawn.resume, "a terminal went with its Windows Terminal, kept for restore");
                 self.keep_closed(spawn.clone());
-                kept = true;
             } else if !ended && !looked {
                 self.went.push((*host, spawn.clone(), true));
             }
         }
-        if kept {
-            self.save_peers();
-        }
+        self.save_peers();
     }
 
     /// Whether a peer closed with its fleet is kept for `daifuku restore`:
@@ -4292,12 +4319,12 @@ fn trusted_agent(named: Option<u32>, sender: &[u32]) -> Option<u32> {
 }
 
 /// What still runs in a terminal whose agent ended, each with when it
-/// started by `started`, of the processes in `all`: the members of its
-/// group's job, `group`, short of `chain`, the agent and what it ran under.
-/// That finds a dev server whose parent ended as well. With no job to ask,
-/// or one the group, the last of `chain`, does not run in, so someone else
-/// made it under the group's name, what `chain` started, down the process
-/// tree.
+/// started by `started`, of the processes in `all`: what `chain`, the agent
+/// and what it ran under, started, down the process tree, and the members of
+/// its group's job, `group`. The job knows a dev server whose parent ended as
+/// well, the tree a program that asked to leave the job. A job the group, the
+/// last of `chain`, does not run in was made under its name by someone else
+/// and is not asked.
 fn still_running(
     all: &HashMap<u32, process::Proc>,
     started: impl Fn(u32) -> Option<u64>,
@@ -4305,16 +4332,17 @@ fn still_running(
     group: Option<Vec<u32>>,
 ) -> Vec<(process::Proc, u64)> {
     let ours = |members: &Vec<u32>| chain.last().is_some_and(|(g, _)| members.contains(g));
-    let Some(mut members) = group.filter(ours) else {
-        return process::started_by(all, started, chain, |_| false);
-    };
-    members.sort_unstable();
-    members.dedup();
-    members
-        .into_iter()
-        .filter_map(|pid| Some((all.get(&pid)?.clone(), started(pid)?)))
-        .filter(|(p, at)| !chain.contains(&(p.pid, *at)))
-        .collect()
+    let mut still = process::started_by(all, &started, chain, |_| false);
+    let members = group.filter(ours).unwrap_or_default();
+    still.extend(
+        members
+            .into_iter()
+            .filter_map(|pid| Some((all.get(&pid)?.clone(), started(pid)?)))
+            .filter(|(p, at)| !chain.contains(&(p.pid, *at))),
+    );
+    still.sort_by_key(|(p, _)| p.pid);
+    still.dedup_by_key(|(p, _)| p.pid);
+    still
 }
 
 /// The other shells in the window of a terminal whose agent ended, each with
@@ -5150,12 +5178,56 @@ mod tests {
         assert!(c.d.events.is_empty());
         c.d.settle_backlogs();
         c.d.watch_idle();
+        assert!(c.d.events.is_empty(), "nor is one right after it");
+        c.d.settle_backlogs();
+        c.d.watch_idle();
         let (_, _, event) = c.d.events.back().expect("told");
         assert!(
             matches!(event, FleetEvent::Idle { task, .. } if task == "A2"),
             "{event:?}"
         );
         assert!(c.outer("Stop", ""), "and its next stop gets the next one");
+    }
+
+    #[test]
+    fn a_change_to_a_file_with_a_task_handed_out_is_seen_without_a_stop() {
+        let write = |c: &Crew, text: &str| {
+            // Past any clock's step, so the change shows.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(c.d.config.fleets[0].backlog.as_ref().unwrap(), text).unwrap();
+        };
+        let idle = |c: &mut Crew| {
+            c.d.settle_backlogs();
+            c.d.watch_idle();
+            c.d.events.len()
+        };
+        let mut c = Crew::new();
+        write(&c, "### A1. One | status: open\n");
+        assert!(c.outer("Stop", ""));
+        // It takes its last task out, which leaves a file without any.
+        write(&c, "# Nothing\n");
+        assert!(!c.outer("Stop", ""));
+        assert_eq!((0..4).map(|_| idle(&mut c)).max(), Some(0));
+        assert!(c.d.queue.in_doubt().is_empty(), "read once, not for ever");
+        write(&c, "### B1. New | status: open\n");
+        assert_eq!((0..3).map(|_| idle(&mut c)).max(), Some(1), "told idle");
+
+        // Another fleet still names the old file, and its own moved on.
+        let mut c = Crew::new();
+        assert!(c.outer("Stop", ""));
+        let old = c.d.config.fleets[0].backlog.clone().unwrap();
+        let mut docs = c.d.config.fleets[0].clone();
+        docs.name = "docs".into();
+        c.d.config.fleets.push(docs);
+        let new = old.with_file_name("OTHER.md");
+        std::fs::write(&new, "### C1. Else | status: open\n").unwrap();
+        c.d.config.fleets[0].backlog = Some(new);
+        idle(&mut c);
+        let text = std::fs::read_to_string(&old).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&old, text.replacen("status: open", "status: done", 1)).unwrap();
+        assert_eq!(idle(&mut c), 1, "its agent marked it done there");
+        assert!(c.outer("Stop", ""), "and gets C1");
     }
 
     #[test]
@@ -5722,7 +5794,11 @@ mod tests {
             )),
             [40, 50]
         );
-        assert!(still_running(&all, started, &chain, Some(vec![30, 20])).is_empty());
+        // One that left the group is still the terminal's.
+        assert_eq!(
+            pids(still_running(&all, started, &chain, Some(vec![30, 20]))),
+            [40]
+        );
         // A process given the shell's id after it ended is not the shell.
         assert_eq!(
             pids(still_running(
@@ -5854,6 +5930,26 @@ mod tests {
         let _ = mine.wait();
         notes.panes.borrow_mut().clear();
         assert_eq!(close_left_after(&mut d, long), [7]);
+    }
+
+    #[test]
+    fn terminals_whose_agents_ended_together_are_looked_at_one_a_sweep() {
+        let (mut d, _) = with_snaps(r#"{"fleets":[{"name":"crew","count":2}]}"#);
+        let mut record = OpenFleet::new("crew");
+        record.slots = vec![Some(7), Some(8)];
+        d.fleets.push(record);
+        for w in [7, 8] {
+            let mut agent = sleeper();
+            resident(&mut d, w, agent.id());
+            let _ = agent.kill();
+            let _ = agent.wait();
+        }
+        let _ = close_left_after(&mut d, std::time::Duration::ZERO);
+        let mut closed = close_left_after(&mut d, LEFT_GRACE);
+        assert_eq!(closed.len(), 1, "finding the other shells takes a while");
+        closed.extend(close_left_after(&mut d, LEFT_GRACE));
+        closed.sort_unstable();
+        assert_eq!(closed, [7, 8]);
     }
 
     #[test]
@@ -6769,6 +6865,8 @@ mod tests {
             session: "s".into(),
             since: now_stamp(),
             fleet: None,
+            was: None,
+            over: false,
         });
         d.queue.save(&d.saved_access);
         let access = setup::canonical_sddl(&setup::private_file_sddl(Some(&sid), false)).unwrap();
@@ -7209,6 +7307,19 @@ mod tests {
     }
 
     #[test]
+    fn what_is_not_known_yet_is_kept_when_the_daemon_stops() {
+        let mut host = sleeper();
+        let (mut d, windows, _folder) = hosted(1, host.id());
+        d.window_destroyed(windows[0]);
+        assert_eq!(waiting_in_file(&d).len(), 1, "it may have gone with it");
+        d.settle_went();
+        d.settle_went();
+        assert!(waiting_in_file(&d).is_empty(), "closed by hand");
+        let _ = host.kill();
+        let _ = host.wait();
+    }
+
+    #[test]
     fn a_terminal_closed_by_hand_is_let_go_also_as_the_last_one() {
         // One of three: the process runs on.
         let mut host = sleeper();
@@ -7625,6 +7736,8 @@ mod tests {
             session: "s".into(),
             since: now_stamp(),
             fleet: None,
+            was: None,
+            over: false,
         });
         d.queue.save(&d.saved_access);
 
@@ -7705,6 +7818,8 @@ mod tests {
             session: "s".into(),
             since: now_stamp(),
             fleet: None,
+            was: None,
+            over: false,
         });
         d.queue.save(&d.saved_access);
         // A daemon that starts again reads every file back.
@@ -7805,6 +7920,8 @@ mod tests {
             session: session.to_owned(),
             since: Stamp::default(),
             fleet: None,
+            was: None,
+            over: false,
         };
         d.queue.claim(claim("A1", 7, "s1"));
         d.queue.claim(claim("A2", 8, "s2"));
@@ -7982,6 +8099,8 @@ mod tests {
             session: "s1".into(),
             since: Stamp::default(),
             fleet: None,
+            was: None,
+            over: false,
         });
         // Both fleets read the backlog in one listing; A2 is missing from both
         // reads, which is one moment, not two reads in a row.
@@ -7997,6 +8116,7 @@ mod tests {
             1,
             "two listings in a row are one moment as well"
         );
+        d.settle_backlogs();
         d.settle_backlogs();
         assert_eq!(
             d.queue.claims_in(&backlog).count(),
@@ -8035,6 +8155,8 @@ mod tests {
             session: "s9".into(),
             since: Stamp::default(),
             fleet: None,
+            was: None,
+            over: false,
         });
         let stop = |session: &str| HookEvent {
             session_id: session.into(),
@@ -8069,6 +8191,8 @@ mod tests {
             session: format!("s{window}"),
             since: Stamp::default(),
             fleet: None,
+            was: None,
+            over: false,
         };
         d.queue.claim(claim(r"C:\work\BACKLOG.md", "A1", 1));
         d.queue.claim(claim(r"C:\docs\BACKLOG.md", "A1", 2));

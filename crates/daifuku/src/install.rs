@@ -1174,7 +1174,7 @@ fn run(step: &Step) -> anyhow::Result<bool> {
             }
             if setup::others_may_write(file).unwrap_or(false) {
                 println!(
-                    "config       another account on this PC could change it until now: look through it with `daifuku config`. Their Daifuku runs on the defaults from here on"
+                    "config       another account on this PC could change it until now: look through it with `daifuku config`, then run `daifuku install` again if it names accounts, for their hooks. Their Daifuku runs on the defaults from here on"
                 );
             }
             match setup::secure_config(file, writer.as_deref()) {
