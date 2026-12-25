@@ -53,7 +53,7 @@ within two seconds; `daifuku reload` from an administrator terminal applies
 it at once.
 
 Do not take ownership of the folder or give your account write access to it:
-the next install would delete it, config and all. An editor that reads the
+the next install would set it aside and start a new one. An editor that reads the
 linked schema completes and checks the keys, and `daifuku config validate`
 checks the file the way the daemon reads it, from any terminal; give it a
 path to check another file first.
@@ -285,8 +285,10 @@ state and its log, in a `logs` folder, in
 To update, download the new `daifuku.exe` and double-click it again; your
 config and hooks are kept. A `ProgramData\Daifuku` folder that is
 not locked to administrators the way install leaves it, such as one another
-program made or one whose owner or access list was changed so that someone
-else may write it, is deleted with any config in it and made anew.
+program made or one whose owner or access list was changed, is renamed to
+`Daifuku-set-aside` next to it, with everything in it, and a new one takes its
+place. Install warns before it does that, and copies your config into the new
+folder unless another account may have written it or it is behind a link.
 
 To remove Daifuku, open Settings > Apps > Installed apps, click the three
 dots next to Daifuku and choose Uninstall (on Windows 10, Settings > Apps >

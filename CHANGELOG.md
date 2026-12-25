@@ -63,6 +63,11 @@
   that ran went out a second time, and its agent got no other. An agent that
   takes its finished task out of the file is told as idle, not left without a
   word.
+- Updating no longer deletes a `ProgramData\Daifuku` folder whose rights were
+  changed, with the config in it. It warns before it touches anything, renames
+  the folder to `Daifuku-set-aside` and copies your config into the new one,
+  unless another account may have written it or it is behind a link. In the `install --dry-run
+  --json` plan, `set_aside_folder` takes the place of `replace_folder`.
 
 ## 0.4.6, 2026-12-24
 

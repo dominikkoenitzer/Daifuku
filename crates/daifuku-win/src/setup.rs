@@ -68,47 +68,40 @@ pub fn user_sid() -> Option<String> {
 /// `%ProgramData%`, which lets every user create files.
 const FOLDER_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
-/// Makes `dir` a folder only administrators can change, and returns whether
-/// what was already there had to be removed.
+/// Makes sure that `dir` is a folder only administrators can change: keeps one
+/// that is, with everything in it, and creates one where there is none.
 ///
 /// `%ProgramData%` lets every user create folders, so an ordinary process may
 /// have made `dir` before the install, filled it with a config of its own, or
 /// made it a link to somewhere else. Taking such a folder over would keep what
 /// it holds, and changing the security of a link changes whatever it points
-/// to. So a folder is kept, with everything in it, only when it is a real
-/// folder that an administrator owns and no one else may write: one this
-/// installer made before. Anything else at `dir` is deleted without following
-/// links in it, and a new folder is created with the access list already in
-/// place, so it is never open to anyone.
+/// to. So only a real folder that an administrator owns and no one else may
+/// write is kept: one this installer made before. Anything else at `dir` is
+/// refused and left as it is; install renames it out of the way first. A new
+/// folder has its access list from the start, so it is never open to anyone.
 ///
 /// # Errors
 ///
-/// When the old folder cannot be removed, the new one cannot be created
-/// (also when something appeared at `dir` in between), or a security call is
-/// refused.
-pub fn harden_dir(dir: &Path) -> std::io::Result<bool> {
-    let removed = match trusted(dir) {
-        Ok(true) => return Ok(false),
+/// When something else is at `dir`, the folder cannot be created (also when
+/// something appeared there in between), or a security call is refused.
+pub fn harden_dir(dir: &Path) -> std::io::Result<()> {
+    match trusted(dir) {
+        Ok(true) => return Ok(()),
         Ok(false) => {
-            // Does not follow links: a link is removed, not its target.
-            match std::fs::remove_dir_all(dir) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
-                    std::fs::remove_file(dir)?;
-                }
-                r => r?,
-            }
-            true
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "what is there is not locked to administrators",
+            ));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
-    };
+    }
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Fails when anything exists at the path, so a folder someone made after
-    // the removal above is never taken over.
-    create_dir_with(dir, FOLDER_SDDL)?;
-    Ok(removed)
+    // Fails when anything exists at the path, so a folder someone made in the
+    // meantime is never taken over.
+    create_dir_with(dir, FOLDER_SDDL)
 }
 
 /// Creates the folder `dir` with the owner and access list `sddl` in place
@@ -421,7 +414,32 @@ pub fn others_may_write(file: &Path) -> std::io::Result<bool> {
 /// When `file` cannot be read, `NotFound` when there is nothing there, and
 /// when another account may change it.
 pub fn read_config(file: &Path) -> std::io::Result<Vec<u8>> {
-    let mut open = std::fs::File::open(file)?;
+    read_own(std::fs::File::open(file)?)
+}
+
+/// [`read_config`] for a file in a folder others may write: a link there is
+/// refused, as it could lead to any file only this user may read.
+///
+/// # Errors
+///
+/// As [`read_config`], and when `file` is a link.
+pub fn read_config_itself(file: &Path) -> std::io::Result<Vec<u8>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(file)?;
+    if open.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "it is a link",
+        ));
+    }
+    read_own(open)
+}
+
+/// What `open` holds, unless another account may change it.
+fn read_own(mut open: std::fs::File) -> std::io::Result<Vec<u8>> {
     if !others_who_may_write(&open).is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1052,9 +1070,14 @@ mod tests {
             .unwrap();
         assert!(made.status.success(), "{made:?}");
         assert!(!trusted(&link).unwrap());
-        // What harden_dir removes: the junction goes, its target stays.
-        std::fs::remove_dir_all(&link).unwrap();
-        assert!(!link.exists());
+        // Refused and left alone, and renamed as install does: the junction
+        // moves, its target stays.
+        let refused = harden_dir(&link).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        let aside = base.join("aside");
+        std::fs::rename(&link, &aside).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        std::fs::remove_dir(&aside).unwrap();
         assert!(target.join("daifuku.json").is_file());
         std::fs::remove_dir_all(&base).unwrap();
     }

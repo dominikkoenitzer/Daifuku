@@ -489,7 +489,7 @@ real command's other options: `--no-hooks` and `--no-start` for install,
 | `add_to_path` | install | Add the install folder to the machine `PATH`. |
 | `keep_path` | install | It is on the machine `PATH` already. |
 | `create_folder` | install | Create the data folder, locked to administrators. |
-| `replace_folder` | install | Delete a data folder that is not locked, config and all, and create it anew. |
+| `set_aside_folder` | install | Rename a data folder that is not locked, with everything in it; `detail` has the new name, and `create_folder` follows. |
 | `keep_folder` | both | Keep the data folder as it is. |
 | `write_config` | install | Write the starter config; `detail` is `the starter config, writable by you` or `the starter config, writable by administrators only`. |
 | `keep_config` | both | Keep the config there is; `detail` is `writable by you` or `writable by administrators only`, and in an uninstall `no longer writable by you`. |

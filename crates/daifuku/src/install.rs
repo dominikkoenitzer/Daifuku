@@ -136,6 +136,11 @@ pub struct Facts {
     pub data_locked: Option<bool>,
     /// Whether the data folder holds a config.
     pub config_exists: bool,
+    /// Whether the config there is the one after the install as well: not
+    /// when the folder was not locked and another account may have written it.
+    pub config_kept: bool,
+    /// Whether the data folder holds sessions, as an elevated daemon's does.
+    pub sessions: bool,
     /// Whether the config kept could be written by someone other than
     /// administrators, as install leaves an ordinary daemon's for its user.
     pub config_open: bool,
@@ -204,7 +209,13 @@ pub enum Step {
     /// Put `dir` on the machine `PATH`; `present` when it is there already.
     AddToPath { dir: PathBuf, present: bool },
     /// Lock the data folder to administrators; `found` as [`Facts::data_locked`].
-    DataFolder { dir: PathBuf, found: Option<bool> },
+    /// One that was not locked is set aside whole, never deleted, and with
+    /// `config` its config is copied into the new one.
+    DataFolder {
+        dir: PathBuf,
+        found: Option<bool>,
+        config: bool,
+    },
     /// Keep the config, or write the starter one when there is none, and
     /// let `writer`, a user's SID, write it as well as administrators.
     Config {
@@ -339,14 +350,18 @@ impl Facts {
             )
             .collect();
         let config_exists = data.join("daifuku.json").is_file();
-        let kept = config_exists && data_locked == Some(true);
-        // One that cannot be read counts as open.
+        let locked = data_locked == Some(true);
+        // Out of a folder that was not locked only one that nobody else may
+        // change is carried over.
+        let kept = config_exists && (locked || config_to_carry(&data).is_ok());
+        // One that cannot be read counts as open, and so does one in a folder
+        // where it could have been put.
         let config_open = kept
-            && !matches!(
-                setup::config_is_locked(&data.join("daifuku.json")),
-                Ok(true)
-            );
-        // A folder that is not locked goes, config and all.
+            && !(locked
+                && matches!(
+                    setup::config_is_locked(&data.join("daifuku.json")),
+                    Ok(true)
+                ));
         let config = if kept {
             read_config(&data.join("daifuku.json")).ok()
         } else {
@@ -367,6 +382,8 @@ impl Facts {
             exe: this,
             installed: to.is_dir(),
             config_exists,
+            config_kept: kept,
+            sessions: sessions_file(&data, &sid).is_file(),
             config_open,
             config,
             terminal: terminal::find().is_some(),
@@ -465,6 +482,17 @@ fn predict_edit(
 /// these, and `install --dry-run` prints them.
 pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
     let mut steps = vec![Step::StopDaemon];
+    let mut data_folder = Some(Step::DataFolder {
+        dir: facts.data.clone(),
+        found: facts.data_locked,
+        config: facts.config_kept,
+    });
+    // One to set aside comes first: should it not move, the old programs are
+    // still in place. Not when the copy below will fail for want of a daemon.
+    let copies = facts.from == facts.to || facts.daemon.is_some();
+    if facts.data_locked == Some(false) && copies {
+        steps.extend(data_folder.take());
+    }
     if facts.from != facts.to {
         steps.push(Step::Binaries {
             exe: facts.exe.clone(),
@@ -489,10 +517,7 @@ pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
         dir: facts.to.clone(),
         present: facts.on_path,
     });
-    steps.push(Step::DataFolder {
-        dir: facts.data.clone(),
-        found: facts.data_locked,
-    });
+    steps.extend(data_folder);
     if setup_held(facts) {
         // The task starts the daemon as it was set up to; nothing here says
         // that it should change.
@@ -513,8 +538,7 @@ pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
     let asked = facts.config.as_ref().is_some_and(|c| c.elevated);
     steps.push(Step::Config {
         file: facts.data.join("daifuku.json"),
-        // A folder that is not locked goes, config and all.
-        write: !(facts.config_exists && facts.data_locked == Some(true)),
+        write: !facts.config_kept,
         // The user may change what a daemon with their own rights starts,
         // never what an elevated one does.
         writer: (!asked).then(|| facts.sid.clone()),
@@ -732,6 +756,7 @@ impl Step {
             Self::DataFolder {
                 dir,
                 found: Some(true),
+                ..
             } => vec![at(
                 "keep_folder",
                 dir,
@@ -740,12 +765,24 @@ impl Step {
             Self::DataFolder {
                 dir,
                 found: Some(false),
+                config,
             } => vec![at(
-                "replace_folder",
+                "set_aside_folder",
                 dir,
-                Some("not locked to administrators, so it is deleted and made anew, locked".into()),
+                Some(format!(
+                    "not locked to administrators, so it is renamed to {} and nothing in it is deleted",
+                    set_aside_path(dir).display()
+                )),
+            ), at(
+                "create_folder",
+                dir,
+                Some(if *config {
+                    "locked to administrators, with your config copied from the old one"
+                } else {
+                    "locked to administrators"
+                }.into()),
             )],
-            Self::DataFolder { dir, found: None } => vec![at(
+            Self::DataFolder { dir, found: None, .. } => vec![at(
                 "create_folder",
                 dir,
                 Some("locked to administrators".into()),
@@ -951,6 +988,7 @@ fn install_notes(facts: &Facts, options: &Options) -> Vec<String> {
         notes.push(note.into());
     }
     notes.extend(setup_held_note(facts));
+    notes.extend(loosened_note(facts));
     notes
 }
 
@@ -980,6 +1018,84 @@ fn elevation_held_back(facts: &Facts) -> Option<&'static str> {
     (facts.config_open && facts.config.as_ref().is_some_and(|c| c.elevated)).then_some(
         "the config asks for \"elevated\": true but could be changed without administrator rights, so this install only locks it to administrators and starts no daemon: check it with `daifuku config`, then run `daifuku install` again",
     )
+}
+
+/// Where a data folder that was not locked goes: beside it, under a name no
+/// other one has.
+fn set_aside_path(dir: &Path) -> PathBuf {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let mut to = dir.with_file_name(format!("{name}-set-aside"));
+    let mut n = 1;
+    // A link that leads nowhere counts as something there.
+    while to.symlink_metadata().is_ok() {
+        n += 1;
+        to = dir.with_file_name(format!("{name}-set-aside-{n}"));
+    }
+    to
+}
+
+/// Renames the data folder `dir` to [`set_aside_path`]. A link is renamed, not
+/// what it leads to.
+fn set_aside(dir: &Path) -> std::io::Result<PathBuf> {
+    let to = set_aside_path(dir);
+    let start = Instant::now();
+    loop {
+        match std::fs::rename(dir, &to) {
+            Ok(()) => return Ok(to),
+            // The daemon that was just stopped may still hold a file in it.
+            Err(e)
+                if e.kind() != std::io::ErrorKind::NotFound
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Where an elevated daemon of user `sid` keeps its sessions in the data
+/// folder.
+fn sessions_file(data: &Path, sid: &str) -> PathBuf {
+    data.join(format!("peers-{sid}.json"))
+}
+
+/// The config in `folder`, a data folder others may write, when it may go
+/// into the new one, which every user may read: no other account may change
+/// it, and neither it nor the folder is a link, which could lead to a private
+/// file of this user's.
+fn config_to_carry(folder: &Path) -> std::io::Result<Vec<u8>> {
+    if folder.is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the folder is a link",
+        ));
+    }
+    setup::read_config_itself(&folder.join("daifuku.json"))
+}
+
+/// The warning that comes before an install touches a data folder that
+/// someone besides administrators may change; `None` for any other.
+fn loosened_note(facts: &Facts) -> Option<String> {
+    (facts.data_locked == Some(false)).then(|| {
+        let config = match (facts.config_exists, facts.config_kept) {
+            (true, true) => ", your config is copied into the new one",
+            (true, false) => {
+                ", and the config in it is not used, as another account may have written it or it is behind a link"
+            }
+            (false, _) => "",
+        };
+        format!(
+            "{} can be changed without administrator rights, as when its owner or its access list was changed. It is renamed to {} and nothing in it is deleted; a new one, locked, takes its place{config}{}",
+            facts.data.display(),
+            set_aside_path(&facts.data).display(),
+            if facts.sessions {
+                ", and the sessions kept for `daifuku restore` stay in the old folder"
+            } else {
+                ""
+            }
+        )
+    })
 }
 
 /// The config in `file`, as the daemon reads it.
@@ -1028,6 +1144,9 @@ pub fn install(options: &Options) -> anyhow::Result<()> {
         "install from an administrator terminal of the account that runs the agents",
     )?;
     let facts = Facts::gather()?;
+    if let Some(note) = loosened_note(&facts) {
+        println!("Warning: {note}.\n");
+    }
     // Until the new binaries are in place, no hook starts the old daemon.
     let installing = setup::installing();
     let mut started = true;
@@ -1150,21 +1269,39 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                 config::io_reason(&e)
             ),
         },
-        Step::DataFolder { dir, .. } => {
-            let removed = setup::harden_dir(dir).map_err(|e| {
+        Step::DataFolder { dir, found, config } => {
+            let aside = (*found == Some(false))
+                .then(|| set_aside(dir))
+                .transpose()
+                .map_err(|e| {
+                    anyhow!(
+                        "{}; close what uses it and install again. The daemon is stopped, nothing else was changed",
+                        config::failed(&format!("could not rename {}", dir.display()), &e)
+                    )
+                })?;
+            if let Some(aside) = &aside {
+                println!("set aside    {}", aside.display());
+            }
+            setup::harden_dir(dir).map_err(|e| {
                 anyhow!(config::failed(
                     &format!("could not lock {}", dir.display()),
                     &e
                 ))
             })?;
-            if removed {
-                println!(
-                    "removed      {} (it was not locked to administrators, so anyone could have written what was in it)",
-                    dir.display()
-                );
+            if let Some(aside) = aside.filter(|_| *config) {
+                // Asked again whose it is, of the file that is read.
+                let copied = config_to_carry(&aside)
+                    .and_then(|bytes| std::fs::write(dir.join("daifuku.json"), bytes));
+                if let Err(e) = copied {
+                    println!(
+                        "config       not copied from {}: {}",
+                        aside.display(),
+                        config::io_reason(&e)
+                    );
+                }
             }
         }
-        // Asked again: the folder may just have gone, config and all.
+        // Asked again: the folder may be a new one.
         Step::Config { file, writer, .. } => {
             if file.is_file() {
                 println!("kept config  {}", file.display());
@@ -2556,6 +2693,8 @@ mod tests {
             on_path: false,
             installed: false,
             data_locked: None,
+            config_kept: false,
+            sessions: false,
             config_exists: false,
             config_open: false,
             config: Some(Config::default()),
@@ -2602,6 +2741,7 @@ mod tests {
         f.app_entry = true;
         f.data_locked = Some(true);
         f.config_exists = true;
+        f.config_kept = true;
         for h in &mut f.hooks {
             h.exists = true;
             h.install = Ok((0, 0));
@@ -2766,11 +2906,11 @@ mod tests {
         assert!(steps.contains(&"register_task"), "{steps:?}");
         assert!(steps.contains(&"start_task"), "{steps:?}");
         assert!(!steps.contains(&"start_daemon"), "{steps:?}");
-        // A folder that is not locked goes, and its config with it: the
-        // starter config asks for nothing, so no task.
+        // Out of a folder that was not locked it is trusted with nothing yet.
         f.data_locked = Some(false);
-        f.config = Some(Config::default());
+        f.config_open = true;
         assert_eq!(task_of(&f), None);
+        assert!(elevation_held_back(&f).is_some());
     }
 
     /// Whom the plan lets write the config besides administrators.
@@ -2939,15 +3079,155 @@ mod tests {
         assert!(!names.contains(&"register_task"), "{names:?}");
     }
 
+    /// An empty folder of this test's own.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("daifuku-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn a_folder_not_locked_is_replaced_and_its_config_written_anew() {
+    fn an_update_warns_before_it_moves_a_folder_whose_rights_were_loosened() {
         let mut f = installed();
+        assert_eq!(loosened_note(&f), None);
         f.data_locked = Some(false);
+        let note = loosened_note(&f).unwrap();
+        assert!(note.contains(&f.data.display().to_string()), "{note}");
+        assert!(note.contains("nothing in it is deleted"), "{note}");
+        assert!(note.contains("your config is copied"), "{note}");
+        assert!(!note.contains("sessions"), "{note}");
+        f.sessions = true;
+        let with = loosened_note(&f).unwrap();
+        assert!(with.contains("`daifuku restore` stay in the old"), "{with}");
+        f.sessions = false;
+        assert!(install_notes(&f, &ALL).contains(&note), "the dry run too");
+        // First of all, so that a folder that cannot be moved stops the
+        // install with the old programs in place.
         let steps = install_plan(&f, &ALL);
-        let names = names(&steps);
-        assert!(names.contains(&"replace_folder"), "{names:?}");
-        assert!(names.contains(&"write_config"), "{names:?}");
-        assert!(!names.contains(&"keep_config"), "{names:?}");
+        let all = names(&steps);
+        assert_eq!(
+            all[..3],
+            ["stop_daemon", "set_aside_folder", "create_folder"]
+        );
+        assert!(all.contains(&"keep_config"), "{all:?}");
+        // Not before a copy that will fail.
+        let mut g = installed();
+        g.data_locked = Some(false);
+        g.from = PathBuf::from(r"C:\Users\u\Downloads");
+        g.daemon = None;
+        assert_eq!(names(&install_plan(&g, &ALL))[1], "copy");
+        // One that another account may change is not carried over.
+        f.config_exists = true;
+        f.config_kept = false;
+        let all = names(&install_plan(&f, &ALL));
+        assert!(all.contains(&"write_config"), "{all:?}");
+        let note = loosened_note(&f).unwrap();
+        assert!(note.contains("another account"), "{note}");
+        f.config_exists = false;
+        assert!(!loosened_note(&f).unwrap().contains("config"));
+    }
+
+    #[test]
+    fn a_folder_whose_rights_were_loosened_is_set_aside_whole() {
+        // The new folder is given to the administrators.
+        if !process::current_is_elevated() {
+            return;
+        }
+        let dir = scratch("aside");
+        let data = dir.join("Daifuku");
+        let fill = |config: &str| {
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(data.join("daifuku.json"), config).unwrap();
+            std::fs::write(data.join("peers.json"), "sessions").unwrap();
+        };
+        let step = |config: bool| Step::DataFolder {
+            dir: data.clone(),
+            found: Some(false),
+            config,
+        };
+        let text = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        fill("mine");
+        run(&step(true)).unwrap();
+        let aside = dir.join("Daifuku-set-aside");
+        assert_eq!(text(aside.join("daifuku.json")), "mine");
+        assert_eq!(text(aside.join("peers.json")), "sessions");
+        assert_eq!(text(data.join("daifuku.json")), "mine");
+        assert!(!data.join("peers.json").exists());
+        // Again: the first one stays as it is, and a config of someone else's
+        // is not taken over.
+        std::fs::remove_dir_all(&data).unwrap();
+        fill("theirs");
+        run(&step(false)).unwrap();
+        assert_eq!(text(aside.join("daifuku.json")), "mine");
+        let second = dir.join("Daifuku-set-aside-2");
+        assert_eq!(text(second.join("daifuku.json")), "theirs");
+        assert!(!data.join("daifuku.json").exists());
+        // Nor what a link in its place leads to, also when the step is told so.
+        std::fs::remove_dir_all(&data).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let private = aside.join("daifuku.json");
+        if std::os::windows::fs::symlink_file(private, data.join("daifuku.json")).is_ok() {
+            run(&step(true)).unwrap();
+            assert!(!data.join("daifuku.json").exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_kept_sessions_are_looked_for_under_the_daemons_name_for_them() {
+        // The daemon's own tests hold it to the same name.
+        assert_eq!(
+            sessions_file(Path::new("data"), "S-1-5-21-1"),
+            Path::new("data").join("peers-S-1-5-21-1.json")
+        );
+    }
+
+    #[test]
+    fn a_config_behind_a_link_is_not_carried_over() {
+        let dir = scratch("link");
+        let theirs = dir.join("theirs");
+        let real = dir.join("real");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("daifuku.json"), "private").unwrap();
+        assert_eq!(config_to_carry(&real).unwrap(), b"private");
+        let file = theirs.join("daifuku.json");
+        let folder = dir.join("Daifuku");
+        // Anyone may make a junction, a link to a file not everyone.
+        let junction = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&folder)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        assert!(folder.join("daifuku.json").is_file());
+        let made = std::os::windows::fs::symlink_file(real.join("daifuku.json"), &file).is_ok();
+        if made {
+            assert!(config_to_carry(&theirs).is_err());
+        }
+        assert!(config_to_carry(&folder).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_set_aside_is_left_and_stops_the_install() {
+        let dir = scratch("stuck");
+        // Nothing there to move, as when it is held: the error names it.
+        let data = dir.join("gone").join("Daifuku");
+        let step = Step::DataFolder {
+            dir: data.clone(),
+            found: Some(false),
+            config: false,
+        };
+        let error = format!("{:#}", run(&step).unwrap_err());
+        assert!(error.contains(&data.display().to_string()), "{error}");
+        assert!(
+            error.contains("daemon is stopped, nothing else was changed"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
