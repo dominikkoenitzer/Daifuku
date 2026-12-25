@@ -67,13 +67,27 @@ test.describe("retired page", () => {
 
 test.describe("links", () => {
   test("every download address leads to a release file that keeps its name", async ({ request }) => {
+    const release = "https://github.com/dominikkoenitzer/Daifuku/releases/latest/download/";
+    const expected = {
+      "/download/windows": `${release}daifuku.exe`,
+      "/download/windows-arm64": `${release}daifuku-arm64.exe`,
+      "/download/windows-arm": `${release}daifuku-arm64.exe`,
+      "/download/zip": `${release}daifuku-windows-x64.zip`,
+      "/download/zip-arm64": `${release}daifuku-windows-arm64.zip`,
+      "/download/windows.sha256": `${release}daifuku.exe.sha256`,
+      "/download/windows-arm64.sha256": `${release}daifuku-arm64.exe.sha256`,
+      "/download/zip.sha256": `${release}daifuku-windows-x64.zip.sha256`,
+      "/download/zip-arm64.sha256": `${release}daifuku-windows-arm64.zip.sha256`,
+      "/schema.json": "https://raw.githubusercontent.com/dominikkoenitzer/Daifuku/main/schema.json",
+    };
     const linked = [...html.matchAll(/href="(\/download\/[^"#?]+)"/g)].map((m) => m[1]);
-    const paths = [...new Set([...Object.keys(platforms).map((k) => `/download/${k}`), ...linked])];
+    const paths = [...new Set([...Object.keys(platforms).map((k) => `/download/${k}`), ...linked, ...Object.keys(expected)])];
     const wrong = [];
     for (const path of paths) {
       const res = await request.get(path, { maxRedirects: 0 });
       const location = res.headers().location;
-      if (res.status() !== 307 || !stableAsset(location)) wrong.push(`${path}: ${res.status()} ${location ?? ""}`);
+      const stable = path === "/schema.json" || stableAsset(location);
+      if (res.status() !== 307 || !stable || location !== expected[path]) wrong.push(`${path}: ${res.status()} ${location ?? ""}`);
     }
     expect(wrong).toEqual([]);
   });
