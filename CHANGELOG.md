@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.7, 2026-12-25
 
 - Signing out of Windows no longer loses the terminals `daifuku restore` and
   a fleet with `resume` open again. Windows does not restart then, so each of
