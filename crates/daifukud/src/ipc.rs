@@ -69,7 +69,7 @@ pub enum Inbound {
     /// ancestors were when it connected, itself first: what the daemon
     /// knows of who sent it, as the message itself can say anything. When
     /// the hook asks, where it waits for the answer and the claim on it.
-    Hook(HookMessage, Vec<u32>, Option<Asked>),
+    Hook(HookMessage, Chain, Option<Asked>),
     /// A status line reported its account's limits.
     Usage(UsageReport),
     /// A command, where to send the answer, and the claim on it: see
@@ -203,6 +203,14 @@ fn serve_hook(
         .iter()
         .map(|p| p.pid)
         .collect();
+    let starts: Vec<Option<u64>> = chain
+        .iter()
+        .map(|&p| daifuku_win::process::started(p))
+        .collect();
+    let chain = Chain {
+        young: young(&starts),
+        processes: chain,
+    };
     let Ok(line) = connection.read_line(HOOK_READ) else {
         return;
     };
@@ -231,6 +239,29 @@ fn serve_hook(
             let _ = connection.write_line(&line, ANSWER_WRITE);
         }
     }
+}
+
+/// The processes a hook ran under as it connected.
+pub struct Chain {
+    /// Itself first, then its parent, and so on up.
+    pub processes: Vec<u32>,
+    /// How many of them, from the hook up, started less than a second before
+    /// it: itself and what was started only to run it.
+    pub young: usize,
+}
+
+/// [`Chain::young`] of a chain whose processes started at `starts`, in 100 ns
+/// ticks. One whose start does not read counts as young, and all do when the
+/// hook's own does not.
+fn young(starts: &[Option<u64>]) -> usize {
+    const SECOND: u64 = 10_000_000;
+    let Some(&Some(hook)) = starts.first() else {
+        return starts.len();
+    };
+    starts
+        .iter()
+        .take_while(|s| s.is_none_or(|s| s.saturating_add(SECOND) > hook))
+        .count()
 }
 
 /// Waits for the main thread's answer to a hook that asks. One still waiting
@@ -336,6 +367,18 @@ fn await_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_started_only_for_a_hook_is_told_from_an_agent() {
+        let at = |tenths: u64| Some(1_000_000_000 - tenths * 1_000_000);
+        // The hook, its shell, the agent, the terminal's shell.
+        assert_eq!(young(&[at(0), at(1), at(300), at(400)]), 2);
+        // An agent that has just started is as young.
+        assert_eq!(young(&[at(0), at(1), at(9), at(400)]), 3);
+        assert_eq!(young(&[at(0), None, at(10)]), 2, "a second is old");
+        assert_eq!(young(&[None, at(300)]), 2, "nothing to compare with");
+        assert_eq!(young(&[]), 0);
+    }
 
     const SHORT: Duration = Duration::from_millis(50);
     const LONG: Duration = Duration::from_secs(10);

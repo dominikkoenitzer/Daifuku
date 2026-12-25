@@ -111,9 +111,13 @@ pub struct SavedProcess {
     pub mark: String,
     /// The sessions it reported.
     pub sessions: Vec<String>,
-    /// The ones another took the place of without a word that they ended.
+    /// The ones another took the place of without a word that they ended,
+    /// each with the interrupt time it did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub displaced: Vec<String>,
+    pub displaced: Vec<(String, u64)>,
+    /// Whether it is an agent for sure, not the shell of one.
+    #[serde(default)]
+    pub sure: bool,
 }
 
 /// Tells process `pid`, which started at `started`, from every other one that

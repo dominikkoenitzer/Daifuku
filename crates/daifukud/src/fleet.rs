@@ -216,7 +216,7 @@ impl Desk for Live {
     }
 
     fn holds(&self, pid: u32, w: u64) -> bool {
-        crate::daemon::in_terminal(pid, w)
+        crate::daemon::in_terminal(pid, w) == Some(true)
     }
 
     fn terminals(&self) -> Vec<u64> {
@@ -897,29 +897,31 @@ fn wait_for_new(
 /// waited for, as every new one is where nothing can be proven.
 const PROOF_WAIT: Duration = Duration::from_secs(1);
 
-/// Whose a new terminal window is, as the shell in it says: a launch that runs
+/// Whose a new terminal window is, as the shells in it say: a launch that runs
 /// its shell in a group starts `daifuku.exe` in the window, and no window a
 /// person opens does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Whose {
     /// The launch's.
     Ours,
-    /// Someone else's.
+    /// Someone else's, or not known while the launch's own shell runs: that
+    /// one is asked for its window until it says.
     Other,
-    /// No shell runs in it yet, or it does not say.
+    /// Nothing tells, and the launch's own shell does not run yet.
     Unknown,
 }
 
 impl Whose {
-    /// Told by the names of the shells that run in the window and came with
-    /// the launch or after it, and by whether an `old` one does.
-    fn of(shells: &[String], old: bool) -> Self {
-        if shells.is_empty() {
-            if old { Self::Other } else { Self::Unknown }
-        } else if shells.iter().any(|s| s.eq_ignore_ascii_case(GROUP)) {
+    /// Told by where each group's shell that came with the launch or after it
+    /// runs, in this window or another one, `None` while it does not say, and
+    /// by whether another shell does run in this window.
+    fn of(groups: &[Option<bool>], other: bool) -> Self {
+        if groups.contains(&Some(true)) {
             Self::Ours
-        } else {
+        } else if other || !groups.is_empty() {
             Self::Other
+        } else {
+            Self::Unknown
         }
     }
 }
@@ -928,28 +930,30 @@ impl Whose {
 const GROUP: &str = "daifuku.exe";
 
 /// Asks whose a window is, for a launch when the shells `before` ran. Which
-/// window a shell is in takes a helper program to find out, so that is asked
-/// once for each shell and window. A window still without a new shell after
-/// [`PROOF_WAIT`] may hold an old one, as a tab a person dragged out does.
+/// window a shell is in takes a helper program to find out, so once it said
+/// that is not asked again. The other shells are asked only where no group
+/// runs yet after [`PROOF_WAIT`]: old ones too, as in a tab a person dragged
+/// out.
 fn whose_since(before: Vec<u32>) -> impl FnMut(u64, Duration) -> Whose {
-    let mut asked: BTreeMap<(u32, u64), bool> = BTreeMap::new();
+    let mut said: BTreeMap<(u32, u64), bool> = BTreeMap::new();
     move |w, waited| {
         let all = daifuku_win::process::snapshot();
-        let mut here = |pid: u32| {
-            *asked
-                .entry((pid, w))
-                .or_insert_with(|| crate::daemon::in_terminal(pid, w))
+        let mut here = |pid: u32| match said.get(&(pid, w)) {
+            Some(&here) => Some(here),
+            None => {
+                let here = crate::daemon::in_terminal(pid, w)?;
+                said.insert((pid, w), here);
+                Some(here)
+            }
         };
-        let (old, new): (Vec<u32>, Vec<u32>) = crate::daemon::shells_in(&all)
+        let (groups, others): (Vec<u32>, Vec<u32>) = crate::daemon::shells_in(&all)
             .into_iter()
-            .partition(|pid| before.contains(pid));
-        let new: Vec<String> = new
-            .into_iter()
-            .filter(|&pid| here(pid))
-            .map(|pid| all[&pid].name.clone())
-            .collect();
-        let old = new.is_empty() && waited >= PROOF_WAIT && old.into_iter().any(here);
-        Whose::of(&new, old)
+            .partition(|pid| !before.contains(pid) && all[pid].name.eq_ignore_ascii_case(GROUP));
+        let groups: Vec<Option<bool>> = groups.into_iter().map(&mut here).collect();
+        let other = groups.is_empty()
+            && waited >= PROOF_WAIT
+            && others.into_iter().any(|pid| here(pid) == Some(true));
+        Whose::of(&groups, other)
     }
 }
 
@@ -1210,14 +1214,14 @@ mod tests {
 
     #[test]
     fn a_window_is_the_launch_s_when_its_shell_runs_in_a_group() {
-        let of = |names: &[&str]| {
-            let names: Vec<String> = names.iter().map(|&n| n.to_owned()).collect();
-            Whose::of(&names, false)
-        };
-        assert_eq!(of(&["Daifuku.exe"]), Whose::Ours);
-        assert_eq!(of(&["pwsh.exe"]), Whose::Other);
-        assert_eq!(of(&["pwsh.exe", "daifuku.exe"]), Whose::Ours);
-        assert_eq!(of(&[]), Whose::Unknown);
+        assert_eq!(Whose::of(&[Some(true)], false), Whose::Ours);
+        assert_eq!(Whose::of(&[Some(false), Some(true)], true), Whose::Ours);
+        // Its shell runs, elsewhere or without a word yet: a window opened
+        // through Windows' default terminal never gets a shell to ask.
+        assert_eq!(Whose::of(&[Some(false)], false), Whose::Other);
+        assert_eq!(Whose::of(&[None], false), Whose::Other);
+        // It does not run yet.
+        assert_eq!(Whose::of(&[], false), Whose::Unknown);
         assert_eq!(Whose::of(&[], true), Whose::Other, "a tab dragged out");
     }
 

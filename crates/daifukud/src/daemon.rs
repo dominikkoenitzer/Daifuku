@@ -105,6 +105,11 @@ struct AgentProcess {
     mark: Option<String>,
     /// The sessions it reported.
     sessions: std::collections::BTreeSet<String>,
+    /// When it was first named.
+    first: std::time::Instant,
+    /// Whether it is the agent and not the shell it runs in, which a hook can
+    /// name in an agent's first second: a session named it again later.
+    sure: bool,
 }
 
 impl AgentProcess {
@@ -116,6 +121,8 @@ impl AgentProcess {
             watch,
             mark: process::started(pid).map(|at| process_mark(pid, at, clock::boot_id())),
             sessions: std::collections::BTreeSet::new(),
+            first: std::time::Instant::now(),
+            sure: false,
         })
     }
 }
@@ -188,9 +195,10 @@ struct Daemon {
     /// process, and whether it reported a prompt. See [`Daemon::is_inner`].
     inner: std::collections::BTreeMap<String, (u32, bool)>,
     /// By agent process, the sessions that another one took the place of
-    /// without a word that they ended, at most [`MAX_DISPLACED`]: each has
-    /// the place back once it reports.
-    displaced: std::collections::HashMap<u32, Vec<String>>,
+    /// without a word that they ended, at most [`MAX_DISPLACED`], with the
+    /// interrupt time it did, or the highest once they did end: each has the
+    /// place back once it reports.
+    displaced: std::collections::HashMap<u32, Vec<(String, u64)>>,
     /// The agents of the terminals Daifuku opened to run one, by process.
     residents: std::collections::HashMap<u32, Resident>,
     /// The terminals Daifuku opened whose agent ended, by window, until
@@ -660,7 +668,7 @@ impl Daemon {
     fn hook(
         &mut self,
         message: &HookMessage,
-        sender: &[u32],
+        sender: &ipc::Chain,
         answering: Option<&ipc::Asking>,
     ) -> Option<String> {
         // Only a live, visible top-level window gets a frame. A pseudo console
@@ -674,15 +682,31 @@ impl Daemon {
             );
             return None;
         };
-        self.report(w, message, sender, answering)
+        self.report_from(w, message, &sender.processes, sender.young, answering)
     }
 
-    /// [`Daemon::hook`] for the terminal window `w` the hook led to.
+    /// [`Daemon::report_from`] for a hook of which nothing says which of the
+    /// processes above it are young.
+    #[cfg(test)]
     fn report(
         &mut self,
         w: u64,
         message: &HookMessage,
         sender: &[u32],
+        answering: Option<&ipc::Asking>,
+    ) -> Option<String> {
+        self.report_from(w, message, sender, sender.len(), answering)
+    }
+
+    /// [`Daemon::hook`] for the terminal window `w` the hook led to, `young`
+    /// of the processes in `sender` started only to run it: see
+    /// [`ipc::Chain`].
+    fn report_from(
+        &mut self,
+        w: u64,
+        message: &HookMessage,
+        sender: &[u32],
+        young: usize,
         answering: Option<&ipc::Asking>,
     ) -> Option<String> {
         if self.agents.window_state(w).is_none() {
@@ -705,7 +729,7 @@ impl Daemon {
         // more agent that needs you.
         let session = &message.event.session_id;
         let agent = trusted_agent(message.pid, sender);
-        if self.is_inner(w, &message.event, agent, sender) {
+        if self.is_inner(w, &message.event, agent, sender, young) {
             // Its outer agent may end first: the terminal then stays for it.
             if let Some(pid) = agent {
                 self.note_resident(w, pid, sender, window::pid(w));
@@ -765,20 +789,25 @@ impl Daemon {
     /// and neither the terminal's state nor its kept session is its own.
     ///
     /// Told by the processes above `agent`: one that is an agent of this
-    /// terminal, still running, at work or not. The terminal's own shell is
-    /// none, though an agent's very first hook can name it. An inner agent without a
+    /// terminal, still running, at work or not. An inner agent without a
     /// console of its own to show has hooks that name the outer one's process
-    /// instead. An agent that starts over in its process says so (`clear`,
-    /// `resume`), and any other new session there may be an inner one. That
-    /// one takes the place only with a prompt while the other rests, or with
-    /// its second one, and the other has it back with its next report:
-    /// `claude -p` reports a prompt too, but only one.
+    /// instead. Then it stands between the hook and that process, where a
+    /// hook of the outer one has only what was started to run it: anything
+    /// that is not among the `young` ones is an inner agent.
+    ///
+    /// In its first second an inner agent is as young. An agent that starts
+    /// over in its process says so (`clear`, `resume`), and has the place at
+    /// once; any other new session there takes it only with a prompt while
+    /// the other rests, or with its second one, as `claude -p` reports a
+    /// prompt too, but only one. Whoever left without a word has the place
+    /// back with its next report, or once the other shows as an inner one.
     fn is_inner(
         &mut self,
         w: u64,
         event: &daifuku_core::state::HookEvent,
         agent: Option<u32>,
         sender: &[u32],
+        young: usize,
     ) -> bool {
         let session = event.session_id.as_str();
         let Some(pid) = agent else {
@@ -794,13 +823,12 @@ impl Daemon {
                 .find(|s| *s != session && self.agents.session_window(s) == Some(w))
                 .cloned()
         };
-        let terminal = window::pid(w);
-        let above = sender.iter().position(|&p| p == pid).map_or(0, |i| i + 1);
-        let outside = (above..sender.len()).any(|i| {
-            let shell = sender.get(i + 1) == Some(&terminal);
-            sender[i] != pid && !shell && other(sender[i]).is_some()
-        });
-        if outside {
+        // The shell an agent ran in is none, though its first hooks can name
+        // it when it is killed right after.
+        let sure = |p: &u32| self.agent_processes.get(p).is_some_and(|a| a.sure);
+        let named = sender.iter().position(|&p| p == pid).unwrap_or(0);
+        let mut above = sender.iter().skip(named + 1).filter(|&&p| p != pid);
+        if above.any(|p| sure(p) && other(*p).is_some()) {
             if event.hook_event_name == "SessionEnd" {
                 self.inner.remove(session);
             }
@@ -811,45 +839,66 @@ impl Daemon {
             }
             return true;
         }
+        let between = named > young;
         if self.agents.knows(session) {
-            return false;
+            // It took the place as it started.
+            let back = self.displaced.get(&pid).and_then(|left| {
+                let still = left.iter().rev().find(|(_, at)| *at != u64::MAX)?;
+                Some(still.0.clone())
+            });
+            let Some(back) = back.filter(|_| between) else {
+                return false;
+            };
+            self.inner.insert(session.to_owned(), (pid, true));
+            self.agents.forget_session(session);
+            self.note_peer_session(w, &back, agent);
+            self.note_states();
+            self.refresh_borders();
+            return true;
         }
         // Old news of a session that ended.
         if self.agents.is_late(event) {
             return true;
         }
         let Some(outer) = other(pid) else {
+            // The place it gave back waits for the next report of the other.
+            if between && self.inner.contains_key(session) {
+                return true;
+            }
             self.inner.remove(session);
             return false;
         };
-        let starts_over =
-            event.hook_event_name == "SessionStart" && event.source.as_deref() != Some("startup");
-        if starts_over {
-            self.inner.remove(session);
-            return false;
-        }
         if let Some(left) = self.displaced.get_mut(&pid)
-            && let Some(i) = left.iter().position(|s| s == session)
+            && let Some(i) = left.iter().position(|(s, _)| s == session)
         {
+            if event.hook_event_name == "SessionEnd" {
+                left[i].1 = u64::MAX;
+            }
+            // Sent before it lost the place, or after its end.
+            if left[i].1 == u64::MAX || event.daifuku_at.is_some_and(|at| at <= left[i].1) {
+                return true;
+            }
             left.remove(i);
             self.agents.forget_session(&outer);
             self.inner.insert(outer, (pid, true));
             return false;
         }
+        let starts_over =
+            event.hook_event_name == "SessionStart" && event.source.as_deref() != Some("startup");
         let rests = matches!(
             self.agents.session_state(&outer),
             Some(AgentState::Done | AgentState::Failed)
         );
         let prompt = event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none();
         let prompted = self.inner.get(session).is_some_and(|&(_, p)| p);
-        if prompt && (rests || prompted) {
+        if !between && (starts_over || prompt && (rests || prompted)) {
             self.inner.remove(session);
             self.agents.forget_session(&outer);
             let left = self.displaced.entry(pid).or_default();
             if left.len() == MAX_DISPLACED {
                 left.remove(0);
             }
-            left.push(outer);
+            left.push((outer, event.daifuku_at.unwrap_or_default()));
             return false;
         }
         if event.hook_event_name == "SessionEnd" {
@@ -2036,6 +2085,8 @@ impl Daemon {
             !a.sessions.is_empty()
         });
         if let Some(a) = self.agent_processes.get_mut(&pid) {
+            let second = std::time::Duration::from_secs(1);
+            a.sure |= a.sessions.contains(session) && a.first.elapsed() >= second;
             if a.sessions.len() < MAX_SESSIONS {
                 a.sessions.insert(session.to_owned());
             }
@@ -2427,6 +2478,7 @@ impl Daemon {
                     mark: a.mark.clone()?,
                     sessions: a.sessions.iter().cloned().collect(),
                     displaced: self.displaced.get(&pid).cloned().unwrap_or_default(),
+                    sure: a.sure,
                 })
             })
             .collect();
@@ -2521,6 +2573,7 @@ impl Daemon {
             match running {
                 Some(mut a) if !known.is_empty() => {
                     a.sessions.extend(known);
+                    a.sure = p.sure;
                     self.agent_processes.insert(p.pid, a);
                     if !p.displaced.is_empty() {
                         self.displaced.insert(p.pid, p.displaced);
@@ -4147,32 +4200,28 @@ fn same_process(mark: &str, now: Option<&str>, listed: bool) -> bool {
 const CONSOLE_HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether process `pid` runs in the terminal that is window `w`: its
-/// console, or one of its ancestors', leads there.
+/// console, or one of its ancestors', leads there. `None` when that cannot be
+/// told, as when the helper does not start or takes too long.
 ///
 /// Asked of `daifuku console-window`, next to the daemon, never found out
 /// here: finding out means attaching to the agent's console, and a process
 /// attached to a console that closes is ended with it. The helper may end;
 /// the daemon must not.
-pub(crate) fn in_terminal(pid: u32, w: u64) -> bool {
+pub(crate) fn in_terminal(pid: u32, w: u64) -> Option<bool> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Some(exe) = std::env::current_exe()
+    let exe = std::env::current_exe()
         .ok()
         .map(|d| d.with_file_name("daifuku.exe"))
-        .filter(|e| e.is_file())
-    else {
-        return false;
-    };
-    let Ok(mut helper) = std::process::Command::new(exe)
+        .filter(|e| e.is_file())?;
+    let mut helper = std::process::Command::new(exe)
         .args(["console-window", &pid.to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-    else {
-        return false;
-    };
+        .ok()?;
     let start = std::time::Instant::now();
     loop {
         match helper.try_wait() {
@@ -4183,7 +4232,7 @@ pub(crate) fn in_terminal(pid: u32, w: u64) -> bool {
             _ => {
                 let _ = helper.kill();
                 let _ = helper.wait();
-                return false;
+                return None;
             }
         }
     }
@@ -4191,7 +4240,8 @@ pub(crate) fn in_terminal(pid: u32, w: u64) -> bool {
     if let Some(mut stdout) = helper.stdout.take() {
         let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
     }
-    out.trim().parse::<u64>().ok() == Some(w)
+    // Nothing said is no other window.
+    out.trim().parse::<u64>().ok().map(|found| found == w)
 }
 
 /// The session whose state window `w` shows as `state`: of the sessions in
@@ -4698,7 +4748,25 @@ mod tests {
                 _folder: folder,
             };
             crew.outer("SessionStart", "startup");
+            // It reported again since, as one at work does.
+            crew.sure(true);
             crew
+        }
+
+        /// One hook of `session` that names the outer agent's process, with
+        /// something `old` between that and the hook, as an inner agent past
+        /// its first second is.
+        fn named_outer(&mut self, session: &str, name: &str, source: &str, old: bool) -> bool {
+            let pid = self.outer.id();
+            let mut message = session_start(7, pid, session, source);
+            message.event.hook_event_name = name.into();
+            let asking = ipc::Asking::default();
+            asking.take();
+            let young = if old { 1 } else { 3 };
+            let sender = [1, 2, 3, pid];
+            self.d
+                .report_from(7, &message, &sender, young, Some(&asking))
+                .is_some()
         }
 
         /// One hook of `session`, naming `agent`, run under `chain`.
@@ -4709,6 +4777,12 @@ mod tests {
             let asking = ipc::Asking::default();
             asking.take();
             self.d.report(7, &message, &sender, Some(&asking)).is_some()
+        }
+
+        /// Has the outer agent's process known as an agent's, or not.
+        fn sure(&mut self, sure: bool) {
+            let pid = self.outer.id();
+            self.d.agent_processes.get_mut(&pid).unwrap().sure = sure;
         }
 
         /// The outer agent reports; true when it was handed a task.
@@ -4824,7 +4898,12 @@ mod tests {
         let saved = c.d.to_saved(clock::ticks());
         let (mut next, _) = with_snaps("{}");
         next.take_back(saved, clock::ticks(), |w| w == 7);
-        assert_eq!(next.displaced[&pid], ["outer", "inner"]);
+        let left: Vec<&str> = next.displaced[&pid]
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect();
+        assert_eq!(left, ["outer", "inner"]);
+        assert!(next.agent_processes[&pid].sure);
         c.outer("PreToolUse", "");
         assert_eq!(c.kept(), Some("outer"));
         assert_eq!(c.state(), Some(AgentState::Working));
@@ -4866,6 +4945,7 @@ mod tests {
         // An agent whose only hook came so early that it named the shell, and
         // that was then killed. The window's process is the shell's parent.
         let (shell, terminal) = (c.outer.id(), window::pid(7));
+        c.sure(false);
         c.d.agents.forget_session("outer");
         c.report("killed", "SessionStart", "startup", &[shell, terminal]);
         let next = c.inner.id();
@@ -4885,6 +4965,7 @@ mod tests {
         c.inner(true, "PreToolUse", "");
         assert!(c.d.agents.knows("inner"));
         c.outer("PreToolUse", "");
+        c.sure(true);
         c.inner(true, "PreToolUse", "");
         assert!(!c.d.agents.knows("inner"));
         // One that names no process stays what it was taken for.
@@ -4893,6 +4974,85 @@ mod tests {
         m.event.hook_event_name = "Stop".into();
         m.pid = None;
         c.d.report(7, &m, &[1], None);
+        assert!(!c.d.agents.knows("inner"));
+    }
+
+    #[test]
+    fn an_inner_agent_that_starts_as_a_session_starts_over_gives_the_place_back() {
+        // `claude -p --resume` says `resume`, as `/resume` typed there does.
+        // In its first second nothing else tells it from that.
+        for (source, prompts) in [("resume", 1), ("startup", 2), ("resume", 2)] {
+            let mut c = Crew::new();
+            c.outer("PreToolUse", "");
+            assert!(!c.named_outer("inner", "SessionStart", source, false));
+            for _ in 0..prompts {
+                assert!(!c.named_outer("inner", "UserPromptSubmit", "", true));
+                assert_eq!(c.kept(), Some("outer"), "{source}");
+            }
+            assert!(!c.named_outer("inner", "Stop", "", true), "{source}");
+            assert!(!c.d.agents.knows("inner"), "{source}");
+            c.outer("PreToolUse", "");
+            assert_eq!(c.state(), Some(AgentState::Working), "{source}");
+            assert_eq!(c.d.label_of(7).as_deref(), Some("site"), "{source}");
+            assert!(c.outer("Stop", ""), "{source}: the task is the outer one's");
+        }
+    }
+
+    #[test]
+    fn a_hook_that_was_slow_to_start_costs_a_session_that_started_over_one_stop() {
+        let mut c = Crew::new();
+        c.named_outer("next", "SessionStart", "clear", false);
+        assert_eq!(c.kept(), Some("next"));
+        // On a slow PC the shell of a hook can be a second old.
+        assert!(!c.named_outer("next", "Stop", "", true));
+        assert!(!c.named_outer("next", "UserPromptSubmit", "", false));
+        assert!(c.d.agents.knows("next"), "known again at once");
+        assert!(c.named_outer("next", "Stop", "", false), "gets the task");
+        assert_eq!(c.kept(), Some("next"));
+        // With nothing to go back to, it costs nothing.
+        let mut c = Crew::new();
+        assert!(c.named_outer("outer", "Stop", "", true));
+    }
+
+    #[test]
+    fn an_old_event_of_a_session_left_by_a_clear_takes_nothing_back() {
+        let mut c = Crew::new();
+        let pid = c.outer.id();
+        let mut at = |session: &str, name: &str, source: &str, at: u64| {
+            let mut m = session_start(7, pid, session, source);
+            m.event.hook_event_name = name.into();
+            m.event.daifuku_at = Some(at);
+            c.d.report(7, &m, &[1, pid], None);
+        };
+        at("next", "SessionStart", "clear", 40);
+        // Sent before it, and its end, which comes last of all.
+        at("outer", "PostToolUse", "", 30);
+        at("outer", "SessionEnd", "", 39);
+        at("outer", "Stop", "", 41);
+        assert_eq!(c.kept(), Some("next"));
+        assert!(c.d.agents.knows("next") && !c.d.agents.knows("outer"));
+    }
+
+    #[test]
+    fn an_agent_that_is_the_terminal_s_first_process_is_no_shell() {
+        let mut c = Crew::new();
+        let pid = c.outer.id();
+        c.sure(false);
+        c.outer("UserPromptSubmit", "");
+        let first = c.d.agent_processes.get_mut(&pid).unwrap();
+        assert!(!first.sure, "still in its first second");
+        first.first = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        // Another session naming it says nothing about it.
+        c.d.watch_agent(pid, "other");
+        assert!(!c.d.agent_processes[&pid].sure);
+        c.outer("PreToolUse", "");
+        assert!(c.d.agent_processes[&pid].sure, "named again, a second on");
+        let terminal = window::pid(7);
+        let chain = [c.inner.id(), pid, terminal];
+        assert!(!c.report("inner", "SessionStart", "startup", &chain));
+        assert!(!c.report("inner", "Stop", "", &chain), "no task");
         assert!(!c.d.agents.knows("inner"));
     }
 
