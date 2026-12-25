@@ -171,7 +171,14 @@ impl Queue {
         });
         self.missing = missing_before
             .into_iter()
-            .filter(|(k, ..)| *k != key)
+            // What this file lacked of a claim that moved away from it is for
+            // `finish` to know.
+            .filter(|(k, id, _)| {
+                *k != key
+                    || self.claims.iter().any(|c| {
+                        c.id == *id && c.was.as_ref().is_some_and(|w| folder_key(w) == key)
+                    })
+            })
             .chain(missing_now)
             .collect();
         self.claims.len() != before

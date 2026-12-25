@@ -5238,6 +5238,34 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_that_takes_its_task_out_of_the_file_it_was_told_of_is_free_after_a_copy() {
+        let mut c = Crew::new();
+        assert!(c.outer("Stop", ""));
+        let old = c.d.config.fleets[0].backlog.clone().unwrap();
+        let new = old.with_file_name("COPY.md");
+        std::fs::copy(&old, &new).unwrap();
+        c.d.config.fleets[0].backlog = Some(new);
+        c.d.idle_stale = true;
+        c.d.settle_backlogs();
+        let text = std::fs::read_to_string(&old).unwrap();
+        let rest: String = text.lines().skip(1).map(|l| format!("{l}\n")).collect();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&old, rest).unwrap();
+        // Each sweep settles the file and then asks what is finished there.
+        c.d.settle_backlogs();
+        assert!(!c.outer("Stop", ""), "one read may be half a file");
+        for _ in 0..2 {
+            c.d.settle_backlogs();
+        }
+        assert!(c.outer("Stop", ""), "the next one of the copy");
+        assert_eq!(
+            c.d.queues()[0].next.as_deref(),
+            Some("A3"),
+            "A1 is not out again"
+        );
+    }
+
+    #[test]
     fn a_moved_backlog_hands_no_running_task_out_twice() {
         let mut c = Crew::new();
         assert!(c.outer("Stop", ""));
