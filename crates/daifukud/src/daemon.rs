@@ -152,7 +152,7 @@ struct Opening {
 impl Opening {
     /// How long ago it was started.
     fn waited(&self) -> std::time::Duration {
-        let ticks = clock::ticks().saturating_sub(self.started.ticks);
+        let ticks = opening_ticks().saturating_sub(self.started.ticks);
         std::time::Duration::from_micros(ticks / 10)
     }
 }
@@ -3941,7 +3941,7 @@ impl Daemon {
         }
         self.opening_windows();
         let started = Started {
-            ticks: clock::ticks(),
+            ticks: opening_ticks(),
             before: self.desk.terminals(),
             shells: self.desk.shells().into_iter().map(|(_, m)| m).collect(),
         };
@@ -4375,6 +4375,14 @@ fn now_stamp() -> Stamp {
         boot_id: clock::boot_id(),
         ticks: clock::ticks(),
     }
+}
+
+/// Now, as [`Opening`] counts how long a terminal takes to show. In the tests
+/// Windows has been up for two weeks longer than it has: they put a start many
+/// hours back, also on a machine that was only just switched on.
+fn opening_ticks() -> u64 {
+    let longer = if cfg!(test) { 14 * 24 * 3600 } else { 0 };
+    clock::ticks() + longer * daifuku_core::saved::TICKS_PER_SECOND
 }
 
 /// The wall clock, in seconds since 1970.
@@ -8986,7 +8994,7 @@ mod tests {
     /// Makes the terminal that is late have been started `seconds` ago.
     fn started_ago(d: &mut Daemon, seconds: u64) {
         let ago = seconds * daifuku_core::saved::TICKS_PER_SECOND;
-        d.openings[0].started.ticks = clock::ticks() - ago;
+        d.openings[0].started.ticks = opening_ticks() - ago;
     }
 
     #[test]
