@@ -41,11 +41,13 @@ fn enabled() -> bool {
 /// A hook or a command that finds no daemon starts the `daifukud.exe` next to
 /// it. In a terminal that outlives the test's daemon for a moment that would
 /// be a daemon on the installed config, which no test knows of and which
-/// stays after the run.
+/// stays after the run. The folder is this run's own, as Windows does not
+/// overwrite a copy that still runs from the run before.
 fn cli() -> PathBuf {
     static COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     COPY.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-alone");
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("cli-alone-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("daifuku.exe");
         std::fs::copy(env!("CARGO_BIN_EXE_daifuku"), &copy).unwrap();
