@@ -52,6 +52,9 @@
 - `daifuku restore` and a fleet with `resume` leave `--continue`, or a session
   named in the fleet's `command`, out of the line they start. It opened every
   terminal on the newest session, and Codex on a line it does not read.
+- `daifuku install`, as `daifuku doctor` tells you to run it, writes the
+  daemon again when it is missing or older than the installed program. It said
+  it had installed and changed nothing.
 
 ## 0.4.6, 2026-12-24
 

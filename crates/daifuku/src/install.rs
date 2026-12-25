@@ -85,6 +85,17 @@ pub fn daemon_for(exe: &Path) -> Option<Daemon> {
     daemon_source(exe, CARRIED_DAEMON)
 }
 
+/// Whether the daemon `installed` is missing, or another one than `source`
+/// carries. One that lies beside its program came with it.
+fn stale(source: Option<&Daemon>, installed: &Path) -> bool {
+    match source {
+        Some(Daemon::Carried(bytes)) => {
+            std::fs::read(installed).map_or(true, |there| there != *bytes)
+        }
+        _ => !installed.is_file(),
+    }
+}
+
 /// What `install` should skip.
 pub struct Options {
     /// Leave Claude Code's and Codex's settings alone.
@@ -112,6 +123,10 @@ pub struct Facts {
     /// Where the daemon comes from; `None` when this program carries none
     /// and there is no `daifukud.exe` next to it.
     pub daemon: Option<Daemon>,
+    /// Whether the installed `daifukud.exe` is missing or not the one this
+    /// program carries, which only an install from the installed program
+    /// itself looks at: any other one copies both.
+    pub daemon_stale: bool,
     /// Whether the install folder is on the machine `PATH` already.
     pub on_path: bool,
     /// Whether the install folder exists.
@@ -181,6 +196,9 @@ pub enum Step {
         daemon: Option<Daemon>,
         to: PathBuf,
     },
+    /// Write the daemon this installed program carries to `to`, where it is
+    /// missing or another one.
+    RepairDaemon { daemon: Option<Daemon>, to: PathBuf },
     /// List Daifuku in Settings > Apps with `values`.
     AppEntry { values: Vec<(&'static str, Value)> },
     /// Put `dir` on the machine `PATH`; `present` when it is there already.
@@ -335,6 +353,7 @@ impl Facts {
             Some(Config::default())
         };
         let daemon = daemon_for(&this);
+        let daemon_stale = stale(daemon.as_ref(), &to.join("daifukud.exe"));
         let size = std::fs::metadata(&this).map_or(0, |m| m.len())
             + match &daemon {
                 Some(Daemon::Carried(bytes)) => bytes.len() as u64,
@@ -344,6 +363,7 @@ impl Facts {
         Ok(Self {
             elevated: process::current_is_elevated(),
             daemon,
+            daemon_stale,
             exe: this,
             installed: to.is_dir(),
             config_exists,
@@ -451,6 +471,16 @@ pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
             daemon: facts.daemon.clone(),
             to: facts.to.clone(),
         });
+    } else if facts.daemon_stale {
+        let step = Step::RepairDaemon {
+            daemon: facts.daemon.clone(),
+            to: facts.to.join("daifukud.exe"),
+        };
+        // Without one to write it fails, before anything is stopped.
+        match &facts.daemon {
+            Some(Daemon::Carried(_)) => steps.push(step),
+            _ => steps.insert(0, step),
+        }
     }
     steps.push(Step::AppEntry {
         values: app_entry(&facts.to, facts.size),
@@ -673,6 +703,14 @@ impl Step {
                     }),
                 ),
             ],
+            Self::RepairDaemon { daemon, to } => vec![at(
+                "copy",
+                to,
+                Some(match daemon {
+                    Some(Daemon::Carried(_)) => "carried inside the installed daifuku.exe".into(),
+                    _ => "missing, and the installed daifuku.exe carries none, so the install would stop here".into(),
+                }),
+            )],
             Self::AppEntry { values } => vec![named(
                 "add_app_entry",
                 &format!(r"HKLM\{}", apps::KEY),
@@ -1082,6 +1120,16 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                 .context("daifukud.exe is missing next to this program")?;
             put_binaries(exe, daemon, to)?;
             println!("installed    {}", to.display());
+        }
+        Step::RepairDaemon { daemon, to } => {
+            let Some(Daemon::Carried(bytes)) = daemon else {
+                bail!(
+                    "{} is missing, and this daifuku.exe carries none: run the downloaded daifuku.exe again",
+                    to.display()
+                );
+            };
+            retrying(to, || std::fs::write(to, bytes))?;
+            println!("repaired     {}", to.display());
         }
         Step::AppEntry { values } => match apps::write(values) {
             Ok(()) => println!("listed       in Settings > Apps > Installed apps"),
@@ -2501,6 +2549,7 @@ mod tests {
             to: PathBuf::from(r"C:\Program Files\Daifuku"),
             data: PathBuf::from(r"C:\ProgramData\Daifuku"),
             user_data: None,
+            daemon_stale: false,
             daemon: Some(Daemon::Beside(PathBuf::from(
                 r"C:\Users\u\Downloads\daifuku\daifukud.exe",
             ))),
@@ -2634,6 +2683,58 @@ mod tests {
         assert_eq!(task_of(&kept), None);
         kept.config = None;
         assert_eq!(task_of(&kept), None);
+    }
+
+    #[test]
+    fn an_install_from_the_installed_program_repairs_the_daemon_beside_it() {
+        static NEW: &[u8] = b"MZ the new daemon";
+        let dir = std::env::temp_dir().join(format!("daifuku-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("daifukud.exe");
+        let carried = Some(Daemon::Carried(NEW));
+        let repair = |f: &Facts| {
+            install_plan(f, &ALL)
+                .into_iter()
+                .enumerate()
+                .find(|(_, s)| matches!(s, Step::RepairDaemon { .. }))
+        };
+        let mut f = installed();
+        f.daemon = carried.clone();
+        // Missing, as after an antivirus program took it, or an older one, as
+        // after an update that stopped half way.
+        for there in [None, Some(b"MZ an older one")] {
+            let _ = std::fs::remove_file(&file);
+            if let Some(bytes) = there {
+                std::fs::write(&file, bytes).unwrap();
+            }
+            f.daemon_stale = stale(f.daemon.as_ref(), &file);
+            let (at, _) = repair(&f).expect("it is written");
+            assert!(at > 0, "once the old one is stopped");
+            let step = Step::RepairDaemon {
+                daemon: carried.clone(),
+                to: file.clone(),
+            };
+            assert!(run(&step).unwrap());
+            assert_eq!(std::fs::read(&file).unwrap(), NEW);
+        }
+        // All the same: nothing to write.
+        f.daemon_stale = stale(f.daemon.as_ref(), &file);
+        assert!(repair(&f).is_none());
+        // A program that carries none says what to run, before anything else.
+        std::fs::remove_file(&file).unwrap();
+        f.daemon = None;
+        f.daemon_stale = stale(None, &file);
+        let (at, step) = repair(&f).unwrap();
+        assert_eq!(at, 0);
+        let error = run(&step).unwrap_err().to_string();
+        assert!(
+            error.contains("run the downloaded daifuku.exe again"),
+            "{error}"
+        );
+        // Installed from a download, both are copied as ever.
+        f.from = PathBuf::from(r"C:\Users\u\Downloads");
+        assert!(repair(&f).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
