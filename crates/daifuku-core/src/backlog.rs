@@ -71,7 +71,8 @@ pub fn parse(text: &str) -> Vec<Task> {
 }
 
 /// The fence a line opens or closes code with: its character, how many,
-/// and whether nothing follows them.
+/// and whether nothing follows them. A line with another backtick after its
+/// first ones is inline code, not a fence.
 fn fence(line: &str) -> Option<(char, usize, bool)> {
     let rest = line.trim_start_matches(' ');
     if line.len() - rest.len() > 3 {
@@ -79,7 +80,9 @@ fn fence(line: &str) -> Option<(char, usize, bool)> {
     }
     let mark = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let length = rest.chars().take_while(|&c| c == mark).count();
-    (length >= 3).then(|| (mark, length, rest[length..].trim().is_empty()))
+    let after = &rest[length..];
+    (length >= 3 && !(mark == '`' && after.contains('`')))
+        .then(|| (mark, length, after.trim().is_empty()))
 }
 
 fn plain(text: &str) -> String {
@@ -237,6 +240,23 @@ Steps and sources.
         );
         let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["A1", "A2", "A3"]);
+    }
+
+    #[test]
+    fn inline_code_at_the_start_of_a_line_opens_no_fence() {
+        let ids = |text: &str| -> Vec<String> { parse(text).into_iter().map(|t| t.id).collect() };
+        let tasks = "### A1. One | status: open\n### A2. Two | status: open\n";
+        let inline = format!("```npm test``` must pass first.\n{tasks}");
+        assert_eq!(ids(&inline), ["A1", "A2"]);
+        // Inside open code it closes nothing either.
+        let inside = format!("```\n```npm test```\n{tasks}```\n### B1. Three | status: open\n");
+        assert_eq!(ids(&inside), ["B1"]);
+        // Real fences stay: with a language, longer, of tildes, never closed.
+        for (opens, closes) in [("```sh", "```"), ("````", "````"), ("~~~ a `b`", "~~~")] {
+            let fenced = format!("{opens}\n{tasks}{closes}\n### B1. Three | status: open\n");
+            assert_eq!(ids(&fenced), ["B1"], "{opens}");
+        }
+        assert!(ids(&format!("```sh\n{tasks}")).is_empty());
     }
 
     #[test]

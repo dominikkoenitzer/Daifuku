@@ -15,6 +15,8 @@
 - `daifuku stop-agents` right after an update keeps the sessions of idle
   agents and ends what they left running. The new daemon knew an agent's
   process only once its next hook ran.
+- A line in a backlog that starts with inline code in three backticks no
+  longer hides every task below it.
 
 ## 0.4.6, 2026-12-24
 
