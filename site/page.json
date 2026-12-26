@@ -143,11 +143,14 @@
     "code": "{\n  \"fleets\": [\n    { \"name\": \"agents\", \"count\": 6, \"monitor\": \"portrait\" },\n    {\n      \"name\": \"site\",\n      \"count\": 4,\n      \"monitor\": \"primary\",\n      \"directory\": \"C:\\\\src\\\\site\",\n      \"hotkey\": \"ctrl + alt + w\"\n    }\n  ]\n}"
   },
   "new": {
-    "version": "0.4.6",
+    "version": "0.4.7",
     "items": [
-      "Repairs the shared grid of 0.4.5, which left a fleet open alone on half of its area. Only fleets that are open share a grid now, and a fleet open alone fills the area again.",
-      "A tasks file that cannot be read is no longer written over, so the tasks already handed out are kept.",
-      "<code>daifuku task</code> shows long task lists it refused before."
+      "Signing out of Windows no longer loses the terminals <code>daifuku restore</code> opens again.",
+      "A session whose terminal did not open, such as one in a folder on a drive that is not there yet, is kept and tried again at the next <code>open</code>.",
+      "An agent that runs another one in a tool no longer loses its state, its label or its next task to it.",
+      "A window you open while a fleet opens is no longer taken for one of its terminals.",
+      "On a PC with several users, Daifuku no longer runs a config that another account may change.",
+      "<code>daifuku open</code> and <code>daifuku close</code> fail and say how many when some terminals did not open or close."
     ]
   },
   "requirements": [

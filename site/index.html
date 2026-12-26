@@ -436,9 +436,9 @@ footer p { margin: 0.3rem 0; }
 <h2 id="new-h" class="vh">Details</h2>
 <div class="grid2">
 <div class="card">
-<div class="num">Version 0.4.6</div>
+<div class="num">Version 0.4.7</div>
 <h3>What's new</h3>
-<ul><li>Repairs the shared grid of 0.4.5, which left a fleet open alone on half of its area. Only fleets that are open share a grid now, and a fleet open alone fills the area again.</li><li>A tasks file that cannot be read is no longer written over, so the tasks already handed out are kept.</li><li><code>daifuku task</code> shows long task lists it refused before.</li></ul>
+<ul><li>Signing out of Windows no longer loses the terminals <code>daifuku restore</code> opens again.</li><li>A session whose terminal did not open, such as one in a folder on a drive that is not there yet, is kept and tried again at the next <code>open</code>.</li><li>An agent that runs another one in a tool no longer loses its state, its label or its next task to it.</li><li>A window you open while a fleet opens is no longer taken for one of its terminals.</li><li>On a PC with several users, Daifuku no longer runs a config that another account may change.</li><li><code>daifuku open</code> and <code>daifuku close</code> fail and say how many when some terminals did not open or close.</li></ul>
 </div>
 <div class="card">
 <div class="num">Requirements</div>
