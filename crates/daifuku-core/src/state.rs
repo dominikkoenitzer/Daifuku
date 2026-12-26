@@ -243,6 +243,19 @@ struct Session<W> {
     since: u64,
     /// The hook time of the latest event applied, when hooks stamp one.
     at: Option<u64>,
+    /// The hook time of each thread's own latest event, of the last
+    /// [`OVERTAKEN`] and at most [`MAX_THREADS`]; missing from a file saved
+    /// by an older version, as is the next one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    threads: BTreeMap<String, u64>,
+    /// The hook time of the latest prompt typed: what was asked before it is
+    /// over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompted: Option<u64>,
+    /// The hook time of the event `state` is from. Only one that sets it
+    /// makes an older one too late for it: the end of a subagent does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_at: Option<u64>,
     /// What the session last said about itself; missing from a file saved
     /// by an older version.
     #[serde(default)]
@@ -306,6 +319,52 @@ impl<W> Session<W> {
             AgentState::Waiting
         }
     }
+
+    /// Whether another event overtook `event`: it was sent before the latest
+    /// one applied.
+    fn has_overtaken(&self, event: &HookEvent) -> bool {
+        event
+            .daifuku_at
+            .is_some_and(|at| self.at.is_some_and(|last| at < last))
+    }
+
+    /// Whether `event` is old news. Hooks run beside each other, so another
+    /// thread's report can overtake one: that one still says what its own
+    /// thread asks or no longer asks. A notification names no thread, so one
+    /// that was overtaken may be of a question answered by now.
+    fn is_late(&self, event: &HookEvent) -> bool {
+        let (Some(at), Some(last)) = (event.daifuku_at, self.at) else {
+            return false;
+        };
+        let thread = event.agent_id.as_deref().unwrap_or_default();
+        at < last
+            && (event.hook_event_name == "Notification"
+                || last - at > OVERTAKEN
+                || self.prompted.is_some_and(|p| at < p)
+                || self.threads.get(thread).is_some_and(|&own| at < own))
+    }
+
+    /// Notes when `event` was sent.
+    fn stamp(&mut self, event: &HookEvent) {
+        let Some(at) = event.daifuku_at else {
+            return;
+        };
+        let last = self.at.map_or(at, |last| last.max(at));
+        self.at = Some(last);
+        if event.hook_event_name == "Notification" {
+            return;
+        }
+        if event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none() {
+            self.prompted = self.prompted.max(Some(at));
+        }
+        self.threads
+            .retain(|_, own| last.saturating_sub(*own) <= OVERTAKEN);
+        let thread = event.agent_id.clone().unwrap_or_default();
+        if self.threads.len() < MAX_THREADS || self.threads.contains_key(&thread) {
+            let own = self.threads.entry(thread).or_insert(at);
+            *own = at.max(*own);
+        }
+    }
 }
 
 /// What a main-thread `event` leaves as the session's compaction mark: the
@@ -327,6 +386,13 @@ fn compacting(event: &HookEvent) -> Option<String> {
 /// The longest compaction trigger the saved state keeps, in bytes. The
 /// agents send `auto` or `manual`.
 const MAX_TRIGGER: usize = 128;
+
+/// How far behind a session's latest event one of another thread can be and
+/// still count, in hook time: a minute. A hook runs for ten seconds at most.
+const OVERTAKEN: u64 = 600_000_000;
+
+/// The most threads of a session whose latest event is remembered.
+const MAX_THREADS: usize = 64;
 
 /// How many ended sessions [`Agents`] remembers to turn away their late
 /// events.
@@ -395,8 +461,8 @@ impl<W: Ord + Copy> Agents<W> {
         match event.transition() {
             Transition::Ignore => return false,
             Transition::End => {
-                self.sessions.remove(&event.session_id);
-                if let Some(at) = event.daifuku_at {
+                let last = self.sessions.remove(&event.session_id);
+                if let Some(at) = event.daifuku_at.max(last.and_then(|s| s.at)) {
                     if self.ended.len() == ENDED {
                         self.ended.pop_front();
                     }
@@ -411,7 +477,7 @@ impl<W: Ord + Copy> Agents<W> {
                 };
                 let shown = s.shown();
                 s.waiting.remove(id);
-                s.at = s.at.max(event.daifuku_at);
+                s.stamp(event);
                 s.detail.note(event);
                 if s.shown() != shown {
                     self.tick += 1;
@@ -427,7 +493,8 @@ impl<W: Ord + Copy> Agents<W> {
                 if s.state == AgentState::Working {
                     s.state = AgentState::Done;
                 }
-                s.at = s.at.max(event.daifuku_at);
+                s.state_at = s.state_at.max(event.daifuku_at);
+                s.stamp(event);
                 s.detail.note(event);
                 if s.shown() != shown {
                     self.tick += 1;
@@ -446,11 +513,15 @@ impl<W: Ord + Copy> Agents<W> {
                         waiting: BTreeSet::new(),
                         since: tick,
                         at: None,
+                        threads: BTreeMap::new(),
+                        prompted: None,
+                        state_at: None,
                         detail: Detail::default(),
                         process: None,
                         compacting: None,
                     });
                 let shown = entry.shown();
+                let overtaken = entry.has_overtaken(event);
                 let thread = event.agent_id.clone().unwrap_or_default();
                 if state == AgentState::Waiting {
                     // A notification names no thread: it is the reminder of a
@@ -464,18 +535,27 @@ impl<W: Ord + Copy> Agents<W> {
                     entry.waiting.remove(&thread);
                     // A prompt typed on the main thread means none is up.
                     if thread.is_empty() && event.hook_event_name == "UserPromptSubmit" {
-                        entry.waiting.clear();
+                        // Overtaken, it leaves what was asked after it.
+                        let threads = &entry.threads;
+                        entry
+                            .waiting
+                            .retain(|t| overtaken && threads.get(t).copied() > event.daifuku_at);
                     }
-                    entry.state = state;
+                    if event.daifuku_at.is_none() || event.daifuku_at >= entry.state_at {
+                        entry.state = state;
+                        entry.state_at = event.daifuku_at.or(entry.state_at);
+                    }
                 }
-                if entry.shown() != shown || entry.window != window {
+                if !overtaken {
+                    entry.window = window;
+                    entry.detail.note(event);
+                    entry.process = process.or(entry.process);
+                }
+                if entry.shown() != shown || moved_from.is_some_and(|w| w != entry.window) {
                     entry.since = tick;
                 }
-                entry.window = window;
-                entry.at = entry.at.max(event.daifuku_at);
-                entry.detail.note(event);
-                entry.process = process.or(entry.process);
-                if let Some(pid) = process
+                entry.stamp(event);
+                if let Some(pid) = process.filter(|_| !overtaken)
                     && event.hook_event_name == "SessionStart"
                 {
                     let count = self.sessions.len();
@@ -499,14 +579,15 @@ impl<W: Ord + Copy> Agents<W> {
     }
 
     /// Whether an event was sent before one already applied for its session,
-    /// or before its session ended: it arrived late and is old news.
+    /// or before its session ended: it arrived late and is old news. One that
+    /// only another thread's overtook is not.
     #[must_use]
     pub fn is_late(&self, event: &HookEvent) -> bool {
         let Some(at) = event.daifuku_at else {
             return false;
         };
         match self.sessions.get(&event.session_id) {
-            Some(s) => s.at.is_some_and(|last| at < last),
+            Some(s) => s.is_late(event),
             None => self
                 .ended
                 .iter()
@@ -521,6 +602,21 @@ impl<W: Ord + Copy> Agents<W> {
         let before = self.sessions.len();
         self.sessions.retain(|_, s| s.window != window);
         self.sessions.len() != before
+    }
+
+    /// A session that just stopped was handed a task, so it works on. Says
+    /// whether that changed what it shows.
+    pub fn goes_on(&mut self, session_id: &str) -> bool {
+        let Some(s) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if s.shown() != AgentState::Done {
+            return false;
+        }
+        self.tick += 1;
+        s.state = AgentState::Working;
+        s.since = self.tick;
+        true
     }
 
     /// Forgets one session, as when its agent's process ended in a terminal
@@ -851,6 +947,152 @@ mod tests {
         let mut a = Agents::new();
         a.apply(1, &at(ev("s", "PreToolUse"), 10));
         assert!(a.apply(1, &at(ev("s", "PermissionRequest"), 10)));
+        assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn a_question_overtaken_by_another_thread_is_still_asked() {
+        // By another subagent, with a main thread that waits for both, and by
+        // one in the background while the main thread asks.
+        for (asks, other) in [("A", "B"), ("", "B")] {
+            let from = |agent: &str, name: &str| match agent {
+                "" => ev("s", name),
+                agent => sub("s", name, agent),
+            };
+            let mut a = Agents::new();
+            a.apply(1, &at(ev("s", "PreToolUse"), 10));
+            a.apply(1, &at(from(other, "PreToolUse"), 30));
+            assert!(a.apply(1, &at(from(asks, "PermissionRequest"), 20)));
+            assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+            // Claude Code's own reminder of it is no second question.
+            a.apply(1, &at(note("s", "permission_prompt"), 40));
+            // The answer is overtaken as well.
+            a.apply(1, &at(from(other, "PostToolUse"), 60));
+            assert!(a.apply(1, &at(from(asks, "PostToolUse"), 50)));
+            assert_eq!(a.window_state(1), Some(AgentState::Working));
+        }
+    }
+
+    #[test]
+    fn an_overtaken_event_changes_no_more_than_its_own_question() {
+        let mut a = Agents::new();
+        a.apply(1, &at(sub("s", "PostToolUse", "A"), 20));
+        a.apply(1, &at(ev("s", "Stop"), 30));
+        // Old news of a thread that went on since, or ended.
+        assert!(!a.apply(1, &at(sub("s", "PermissionRequest", "A"), 15)));
+        a.apply(1, &at(sub("s", "SubagentStop", "B"), 31));
+        assert!(!a.apply(1, &at(sub("s", "PermissionRequest", "B"), 25)));
+        // A tool of a subagent does not undo the stop.
+        assert!(!a.apply(1, &at(sub("s", "PreToolUse", "C"), 28)));
+        assert_eq!(a.window_state(1), Some(AgentState::Done));
+        // A reminder may be of a question that is answered by now.
+        assert!(!a.apply(1, &at(note("s", "permission_prompt"), 29)));
+        // Whatever was asked before a prompt is over with it.
+        a.apply(1, &at(ev("s", "UserPromptSubmit"), 50));
+        assert!(!a.apply(1, &at(sub("s", "PermissionRequest", "D"), 45)));
+        assert_eq!(a.window_state(1), Some(AgentState::Working));
+        // A minute behind is no overtaking.
+        let long = 50 + OVERTAKEN + 1;
+        a.apply(1, &at(ev("s", "PreToolUse"), long));
+        assert!(!a.apply(1, &at(sub("s", "PermissionRequest", "D"), 50)));
+    }
+
+    #[test]
+    fn a_reminder_that_was_overtaken_asks_nothing_and_holds_nobody_back() {
+        // The answer to A's question came in before the reminder of it.
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PreToolUse"), 10));
+        a.apply(1, &at(sub("s", "PermissionRequest", "A"), 20));
+        a.apply(1, &at(sub("s", "PostToolUse", "A"), 40));
+        assert!(!a.apply(1, &at(note("s", "permission_prompt"), 30)));
+        assert_eq!(a.window_state(1), Some(AgentState::Working));
+        // The main thread's own answer came in after the reminder.
+        a.apply(1, &at(ev("s", "PermissionRequest"), 50));
+        a.apply(1, &at(note("s", "permission_prompt"), 70));
+        assert!(a.apply(1, &at(ev("s", "PostToolUse"), 60)));
+        assert_eq!(a.window_state(1), Some(AgentState::Working));
+    }
+
+    #[test]
+    fn an_overtaken_event_moves_no_session_and_names_no_older_tool() {
+        let tool = |event: HookEvent, name: &str| HookEvent {
+            tool_name: Some(name.into()),
+            ..event
+        };
+        let mut a = Agents::new();
+        a.apply(2, &at(tool(ev("s", "PreToolUse"), "Edit"), 30));
+        a.apply(1, &at(tool(sub("s", "PermissionRequest", "A"), "Bash"), 20));
+        assert_eq!(a.session_window("s"), Some(2));
+        let detail = a.session_detail("s").unwrap();
+        assert_eq!(detail.last_tool.as_deref(), Some("Edit"));
+        assert_eq!(a.window_state(2), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn a_session_remembers_no_more_threads_than_run_at_once() {
+        let mut a = Agents::new();
+        for i in 0..(MAX_THREADS as u64 * 2) {
+            a.apply(1, &at(sub("s", "PreToolUse", &i.to_string()), 10 + i));
+        }
+        assert_eq!(a.sessions["s"].threads.len(), MAX_THREADS);
+        a.apply(1, &at(ev("s", "PreToolUse"), 1000 + OVERTAKEN));
+        assert_eq!(a.sessions["s"].threads.len(), 1, "the others are long done");
+    }
+
+    #[test]
+    fn a_subagents_end_overtakes_no_stop_and_no_prompt() {
+        for (name, then, shown) in [
+            ("UserPromptSubmit", "Stop", AgentState::Done),
+            ("Stop", "UserPromptSubmit", AgentState::Working),
+        ] {
+            let mut a = Agents::new();
+            a.apply(1, &at(ev("s", name), 10));
+            a.apply(1, &at(sub("s", "SubagentStop", "A"), 30));
+            a.apply(1, &at(ev("s", then), 20));
+            assert_eq!(a.window_state(1), Some(shown), "{then}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_was_overtaken_leaves_what_was_asked_after_it() {
+        let mut a = Agents::new();
+        a.apply(1, &at(sub("s", "PermissionRequest", "A"), 10));
+        a.apply(1, &at(sub("s", "PermissionRequest", "B"), 30));
+        a.apply(1, &at(ev("s", "UserPromptSubmit"), 20));
+        assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+        a.apply(1, &at(sub("s", "PostToolUse", "B"), 40));
+        assert_eq!(a.window_state(1), Some(AgentState::Working), "A's is over");
+    }
+
+    #[test]
+    fn a_tool_from_before_the_idle_reminder_does_not_undo_it() {
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PreToolUse"), 10));
+        a.apply(1, &at(note("s", "idle_prompt"), 30));
+        assert!(!a.apply(1, &at(ev("s", "PostToolUse"), 20)));
+        assert_eq!(a.window_state(1), Some(AgentState::Done));
+    }
+
+    #[test]
+    fn a_session_whose_end_a_subagent_overtakes_is_over() {
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PreToolUse"), 10));
+        a.apply(1, &at(sub("s", "PostToolUse", "A"), 30));
+        assert!(a.apply(1, &at(ev("s", "SessionEnd"), 20)));
+        assert!(!a.apply(1, &at(sub("s", "PostToolUse", "A"), 25)));
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_session_that_was_handed_a_task_works_on() {
+        let mut a = Agents::new();
+        a.apply(1, &ev("s", "Stop"));
+        assert!(a.goes_on("s"));
+        assert_eq!(a.window_state(1), Some(AgentState::Working));
+        assert!(!a.goes_on("s"));
+        assert!(!a.goes_on("t"));
+        a.apply(1, &sub("s", "PermissionRequest", "A"));
+        assert!(!a.goes_on("s"), "a question stays");
         assert_eq!(a.window_state(1), Some(AgentState::Waiting));
     }
 

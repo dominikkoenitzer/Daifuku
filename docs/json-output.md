@@ -371,7 +371,7 @@ As when the daemon runs elevated, or does not run.
   "config_valid": true,
   "config_error": null,
   "live_state": "needs_administrator_terminal",
-  "message": "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: daifuku status --json"
+  "message": "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status --json"
 }
 ```
 
@@ -392,7 +392,7 @@ Fleets, agents and hotkeys come only from the daemon, so they are not in it;
 | `config_exists` | boolean | Whether the config file exists. Without one the defaults apply. |
 | `config_valid` | boolean | Whether the daemon would load it, read the way `config validate` reads it; `true` when there is no file. |
 | `config_error` | string or null | What is wrong with the config, on one line; `null` when it is valid. |
-| `live_state` | string | `"not_running"` when Daifuku is installed, the config asks for an ordinary daemon and none answers: none runs, and the next `daifuku` command or agent hook starts it, or it is starting or stopping. Otherwise `"needs_administrator_terminal"`: fleets, agents and hotkeys need an administrator terminal. |
+| `live_state` | string | `"not_running"` when Daifuku is installed, the config asks for an ordinary daemon and none answers: none runs, and the next `daifuku` command or agent hook starts it, or it is starting or stopping. Also when Daifuku is not installed (`installed` is `false`) and no daemon runs; `message` then says how to install it. Otherwise `"needs_administrator_terminal"`: fleets, agents and hotkeys need an administrator terminal. |
 | `message` | string | The same for a person, ending in the command to run. |
 
 The exit code is 0 whatever the fields say. Without `--json` it prints the
@@ -461,6 +461,7 @@ real command's other options: `--no-hooks` and `--no-start` for install,
     { "action": "copy", "target": "C:\\Program Files\\Daifuku\\daifuku.exe", "detail": "from C:\\Users\\you\\Downloads\\daifuku.exe" },
     { "action": "copy", "target": "C:\\Program Files\\Daifuku\\daifukud.exe", "detail": "carried inside C:\\Users\\you\\Downloads\\daifuku.exe" },
     { "action": "add_app_entry", "target": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Daifuku", "detail": "Settings > Apps > Installed apps lists Daifuku 0.4.3" },
+    { "action": "note_user", "target": "C:\\Program Files\\Daifuku\\users\\S-1-5-21-1-2-3-1001", "detail": "so another user's uninstall leaves the program" },
     { "action": "add_to_path", "target": "C:\\Program Files\\Daifuku", "detail": "the machine PATH" },
     { "action": "create_folder", "target": "C:\\ProgramData\\Daifuku", "detail": "locked to administrators" },
     { "action": "write_config", "target": "C:\\ProgramData\\Daifuku\\daifuku.json", "detail": "the starter config, writable by you" },
@@ -486,11 +487,12 @@ real command's other options: `--no-hooks` and `--no-start` for install,
 | `stop_daemon` | both | Stop a running daemon. |
 | `copy` | install | Copy one binary into Program Files: this program as `daifuku.exe`, and the daemon from inside it or from next to it. |
 | `add_app_entry` | install | List Daifuku in Settings > Apps > Installed apps, whose Uninstall runs the installed `daifuku.exe`, or update the entry there is. |
+| `note_user` | install | Note beside the program that you have Daifuku, unless it is noted already. |
 | `add_to_path` | install | Add the install folder to the machine `PATH`. |
 | `keep_path` | install | It is on the machine `PATH` already. |
 | `create_folder` | install | Create the data folder, locked to administrators. |
 | `set_aside_folder` | install | Rename a data folder that is not locked, with everything in it; `detail` has the new name, and `create_folder` follows. |
-| `keep_folder` | both | Keep the data folder as it is. |
+| `keep_folder` | both | Keep the data folder. When another user of this PC still has Daifuku, `detail` says that it is shared, and that your own files in it go with `--purge`. |
 | `write_config` | install | Write the starter config; `detail` is `the starter config, writable by you` or `the starter config, writable by administrators only`. |
 | `keep_config` | both | Keep the config there is; `detail` is `writable by you` or `writable by administrators only`, and in an uninstall `no longer writable by you`. |
 | `register_task` | install | Register this user's logon task. |
@@ -499,8 +501,10 @@ real command's other options: `--no-hooks` and `--no-start` for install,
 | `start_daemon` | install | Start the daemon now with your own rights, no logon task. |
 | `add_hooks` | install | Add or update Daifuku's hooks in an agent's settings. |
 | `keep_hooks` | install | The settings have the hooks already. |
+| `leave_status_line` | uninstall | Claude Code's status line in this file runs `daifuku status-line`. You set it yourself, so it stays; take it out. |
 | `leave_hooks` | both | The settings stay as they are; `detail` says why. |
 | `remove_hooks` | uninstall | Remove Daifuku's hooks from an agent's settings. |
+| `keep_program` | uninstall | Another user of this PC still has Daifuku, whose profile folder `detail` names: the program, its `PATH` entry and the one in Settings stay for them, and the last one to uninstall removes them. It takes the place of the next three. |
 | `remove_from_path` | uninstall | Take the install folder off the machine `PATH`. |
 | `remove_folder` | uninstall | Delete the install folder, or with `--purge` the data folder. |
 | `remove_app_entry` | uninstall | Take Daifuku out of Settings > Apps > Installed apps. |

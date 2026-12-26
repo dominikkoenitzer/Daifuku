@@ -15,17 +15,17 @@ Exit code 0 when every check passed, 1 otherwise. `daifuku doctor --json` prints
 
 | Check | Fix it prints when it fails |
 |---|---|
-| `installed in Program Files` | run `daifuku install` from an administrator terminal |
+| `installed in Program Files` | double-click the downloaded `daifuku.exe`, or run `daifuku install` from an administrator terminal |
 | `Program Files folder on the machine PATH` | run `daifuku install` again |
-| `logon task registered` (only with an elevated config) | run `daifuku install` |
+| `logon task registered` (only with an elevated config) | run `daifuku install`, twice while the user may still write the config: the first locks it, the second registers the task |
 | `Windows Terminal found` | `winget install Microsoft.WindowsTerminal` |
 | `config valid` | the parse error, or the file that cannot be read |
-| `administrator fleets have an elevated daemon` | set `"elevated": true` and run `daifuku install` again, or set `"admin": false` on the named fleets |
+| `administrator fleets have an elevated daemon` | set `"elevated": true` and run `daifuku install` twice, or set `"admin": false` on the named fleets |
 | `Claude Code hooks present and current` | run `daifuku install`; or repair the named file first; or make a linked file a real file in the profile; or copy the hooks into the file `CLAUDE_CONFIG_DIR` points to |
 | `Codex hooks present and current` | the same, with `CODEX_HOME`; skipped when Codex's folder does not exist |
 | `Claude Code hooks present and current for account <name>` (or Codex) | run `daifuku install` again; an account whose folder is not there yet is a note: sign the agent in there first |
-| `daemon running` | run `daifuku reload`, which starts it; an elevated daemon instead: sign out and in, or `schtasks /Run /TN \Daifuku\Daemon-<SID>` |
-| `daemon rights as the config asks` | an elevated daemon the config does not ask for: run `daifuku install` again, which stops it, removes any logon task and starts it with the user's own rights; a config with `"elevated": true` and a daemon without: run `daifuku install` again from an administrator terminal, which registers the logon task, and start the daemon through that task, not by hand |
+| `daemon running` | run `daifuku reload`, which starts it; an elevated daemon instead: sign out and in, or `schtasks /Run /TN \Daifuku\Daemon-<SID>`; without that task, the fix of `logon task registered` |
+| `daemon rights as the config asks` | an elevated daemon the config does not ask for: run `daifuku install` again, which stops it, removes any logon task and starts it with the user's own rights; a config with `"elevated": true` and a daemon without: run `daifuku install` from an administrator terminal, twice while the user may still write the config, which registers the logon task, and start the daemon through that task, not by hand |
 | `daemon up to date` | run `daifuku install` from the newer download; it restarts the daemon |
 | `the folder of every fleet is there` | a fleet's `directory` does not exist, so its terminals start in the profile folder; create it or change the key |
 | `hotkeys registered` | another program holds the named keys; pick others in the config |
@@ -46,7 +46,7 @@ The fixes name the user's real task name. `whoami /user` shows the SID.
 ## Daemon commands fail
 
 - `the daemon runs elevated and answers only an administrator terminal`: open an administrator terminal. The config sets `"elevated": true`, and an elevated daemon's control pipe accepts only elevated callers.
-- `fleet ... opens administrator terminals, and this daemon runs with your own rights`: the fleet has `"admin": true` but the config does not set `"elevated": true`. Ask the user which they want: the key and `daifuku install` again from an administrator terminal, or `"admin": false` on the fleet.
+- `fleet ... opens administrator terminals, and this daemon runs with your own rights`: the fleet has `"admin": true` but the config does not set `"elevated": true`. Ask the user which they want: the key and `daifuku install` twice from an administrator terminal, or `"admin": false` on the fleet.
 - `Daifuku is not running`: see below.
 
 ## The daemon is not running

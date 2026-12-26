@@ -426,7 +426,7 @@ pub fn open(
         if fleet.admin && !elevated {
             return Err(needs_elevation(fleet));
         }
-        let wt = terminal::find().context("Windows Terminal is not installed")?;
+        let wt = terminal::find().context(NO_TERMINAL)?;
         // One terminal at a time, each waited for and put in its own cell:
         // Windows Terminal shows windows in no promised order, so opening them
         // all at once could give a terminal the cell, and the `{n}`, meant
@@ -493,12 +493,16 @@ fn missing_folder(
     ))
 }
 
+/// Why nothing opens without Windows Terminal, and how to get it.
+const NO_TERMINAL: &str = "Windows Terminal is not installed, and every fleet opens in it: get it with `winget install Microsoft.WindowsTerminal` or from the Microsoft Store";
+
 /// Why administrator fleet `fleet` cannot open from a daemon with the user's
 /// own rights, and the two ways out.
 fn needs_elevation(fleet: &Fleet) -> anyhow::Error {
     anyhow!(
-        "fleet `{}` opens administrator terminals, and this daemon runs with your own rights. Set \"elevated\": true in the config and run `daifuku install` again, or set \"admin\": false for the fleet",
-        fleet.name
+        "fleet `{}` opens administrator terminals, and this daemon runs with your own rights. Either set \"admin\": false for the fleet, or set \"elevated\": true at the top of the config and {}",
+        fleet.name,
+        daifuku_core::config::TWO_INSTALLS
     )
 }
 
@@ -581,7 +585,7 @@ pub fn spawn(
         group: group_for(spawn.priority.or(base.priority))?,
         environment: environment(base, config),
     };
-    let wt = terminal::find().context("Windows Terminal is not installed")?;
+    let wt = terminal::find().context(NO_TERMINAL)?;
     let mut known = OpenFleet::new("");
     known.slots = taken.iter().copied().map(Some).collect();
     let w = start_one(&wt, &launch, base.admin, elevated, &known)?.ok_or(Late)?;
@@ -1209,6 +1213,14 @@ mod tests {
         assert!(!window::is_marked(old.0), "never adopted");
         Live.mark(new.0, false);
         assert!(!window::is_marked(new.0), "released");
+    }
+
+    #[test]
+    fn a_fleet_that_cannot_open_says_what_to_do() {
+        let e = needs_elevation(&Fleet::default()).to_string();
+        assert!(e.contains("\"admin\": false"), "{e}");
+        assert!(e.contains("`daifuku install` twice"), "{e}");
+        assert!(NO_TERMINAL.contains("`winget install Microsoft.WindowsTerminal`"));
     }
 
     #[test]

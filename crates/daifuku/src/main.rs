@@ -41,6 +41,8 @@ mod demo;
 mod install;
 mod local;
 mod output;
+#[cfg(windows)]
+mod users;
 mod validate;
 mod wait;
 
@@ -471,10 +473,10 @@ fn main() -> ExitCode {
             ..
         } => {
             let result = install_cmd(no_hooks, no_start);
-            if pause && result.is_ok() {
-                println!("{INSTALLED}");
+            if pause && let Ok(ready) = &result {
+                println!("{}", last_word(*ready));
             }
-            let code = setup_result(result);
+            let code = setup_result(result.map(drop));
             if pause {
                 wait_for_enter();
             }
@@ -485,7 +487,7 @@ fn main() -> ExitCode {
             from_settings: true,
             ..
         } => uninstall_from_settings(purge),
-        Command::Uninstall { purge, .. } => setup_result(uninstall_cmd(purge)),
+        Command::Uninstall { purge, .. } => setup_result(uninstall_cmd(purge).map(drop)),
         Command::Doctor { format } => doctor_cmd(format.json),
         Command::Open { fleet, format } => control(&Request::Open { fleet }, format.json),
         Command::Snap { format } => control(&Request::Snap, format.json),
@@ -635,9 +637,16 @@ fn bare(own_console: bool, typed_input: bool, elevated: bool) -> Bare {
     }
 }
 
-/// The last word of an install started by a double click.
+/// The last word of an install started by a double click: `ready` as
+/// `install::install` returns it.
 #[cfg_attr(not(windows), allow(dead_code))]
-const INSTALLED: &str = "\nDaifuku is installed. In a new terminal, `daifuku doctor` checks the setup and `daifuku config` opens the settings.";
+const fn last_word(ready: bool) -> &'static str {
+    if ready {
+        "\nDaifuku is installed. In a new terminal, `daifuku doctor` checks the setup and `daifuku config` opens the settings."
+    } else {
+        "\nThe daemon does not run yet: look through the config, then open this program once more, or run `daifuku install` from an administrator terminal."
+    }
+}
 
 /// The offer to install, when Explorer started this with no command.
 /// `None` when this is not that case and the help should print instead.
@@ -669,6 +678,7 @@ fn from_explorer() -> Option<ExitCode> {
     println!(
         "This installs Daifuku: it copies it to Program Files, starts it and adds its hooks to Claude Code and Codex."
     );
+    println!("It needs a Windows account that is an administrator itself.");
     println!(
         "Windows asks for permission next. Press Enter to install, or close this window to stop."
     );
@@ -678,10 +688,10 @@ fn from_explorer() -> Option<ExitCode> {
     }
     if !ask {
         let result = install_cmd(false, false);
-        if result.is_ok() {
-            println!("{INSTALLED}");
+        if let Ok(ready) = &result {
+            println!("{}", last_word(*ready));
         }
-        let code = setup_result(result);
+        let code = setup_result(result.map(drop));
         wait_for_enter();
         return Some(code);
     }
@@ -752,10 +762,12 @@ fn uninstall_from_settings(purge: bool) -> ExitCode {
     if process::current_is_elevated() {
         println!("Removing Daifuku.\n");
         let result = uninstall_cmd(purge);
-        if result.is_ok() {
-            println!("\nDaifuku is removed.");
+        match result {
+            Ok(true) => println!("\nDaifuku is removed."),
+            Ok(false) => println!("\nDaifuku is removed for you."),
+            Err(_) => {}
         }
-        let code = setup_result(result);
+        let code = setup_result(result.map(drop));
         wait_a_while();
         return code;
     }
@@ -796,7 +808,7 @@ fn uninstall_from_settings(purge: bool) -> ExitCode {
 
 #[cfg(not(windows))]
 fn uninstall_from_settings(purge: bool) -> ExitCode {
-    setup_result(uninstall_cmd(purge))
+    setup_result(uninstall_cmd(purge).map(drop))
 }
 
 /// Opens the config in the program Windows opens `.json` files with, or in
@@ -876,13 +888,13 @@ fn setup_result(r: anyhow::Result<()>) -> ExitCode {
 }
 
 #[cfg(windows)]
-fn install_cmd(no_hooks: bool, no_start: bool) -> anyhow::Result<()> {
+fn install_cmd(no_hooks: bool, no_start: bool) -> anyhow::Result<bool> {
     install::install(&install::Options { no_hooks, no_start })
         .inspect_err(|e| install::log_failure("install", e))
 }
 
 #[cfg(windows)]
-fn uninstall_cmd(purge: bool) -> anyhow::Result<()> {
+fn uninstall_cmd(purge: bool) -> anyhow::Result<bool> {
     install::uninstall(purge).inspect_err(|e| install::log_failure("uninstall", e))
 }
 
@@ -951,12 +963,12 @@ fn doctor_cmd(json: bool) -> ExitCode {
 }
 
 #[cfg(not(windows))]
-fn install_cmd(_: bool, _: bool) -> anyhow::Result<()> {
+fn install_cmd(_: bool, _: bool) -> anyhow::Result<bool> {
     anyhow::bail!("daifuku runs on Windows only")
 }
 
 #[cfg(not(windows))]
-fn uninstall_cmd(_: bool) -> anyhow::Result<()> {
+fn uninstall_cmd(_: bool) -> anyhow::Result<bool> {
     anyhow::bail!("daifuku runs on Windows only")
 }
 
@@ -1052,7 +1064,7 @@ fn hook(ask: bool) {
     let Some((window, agent)) = console::terminal_window_of(process::current()) else {
         return;
     };
-    let message = HookMessage {
+    let mut message = HookMessage {
         window,
         event,
         pid: agent,
@@ -1071,11 +1083,45 @@ fn hook(ask: bool) {
             send(Pipe::Hook, &line, wait).map(|_| None)
         }
     };
+    let gone = |sent: &std::io::Result<_>| matches!(sent, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    // An agent that was open at an uninstall keeps its hooks to its end. While
+    // another user has Daifuku the program is still there, and must not come
+    // back for this one.
+    let left = || {
+        daifuku_win::paths::install_dir()
+            .zip(daifuku_win::setup::user_sid())
+            .is_some_and(|(dir, sid)| {
+                users::noted(&users::note_of(&dir, &sid)) == users::Noted::Left
+            })
+    };
+    let start = || !left() && start_daemon();
     let mut sent = deliver(wait);
+    // During an update no daemon runs, and none may be started. Agents run
+    // their hooks in the background, so waiting it out holds nobody up; for
+    // the one that asks, an agent rests a few seconds longer, and it goes on
+    // as a plain report, as the time to answer is short by then. Codex waits
+    // for the end of a session, which the daemon sees by itself.
+    if gone(&sent)
+        && message.event.hook_event_name != "SessionEnd"
+        && wait::past_install(daifuku_win::setup::install_running, || {
+            std::thread::sleep(wait::INSTALL_PAUSE);
+        })
+    {
+        message.ask = false;
+        let Ok(plain) = to_line(&message) else {
+            return;
+        };
+        let deliver =
+            || send(Pipe::Hook, &plain, std::time::Duration::from_millis(500)).map(|_| None);
+        if gone(&deliver()) && start() {
+            let _ = deliver();
+        }
+        return;
+    }
     // The default install has no logon task, so the first event of a session
     // finds no daemon: start one and let the agent carry on. Later events
     // find it running and pay nothing for this.
-    if matches!(&sent, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && start_daemon() {
+    if gone(&sent) && start() {
         sent = deliver(std::time::Duration::from_secs(1));
     }
     let task = sent
@@ -1306,7 +1352,7 @@ fn control(request: &Request, json: bool) -> ExitCode {
         Ok(None) => ExitCode::FAILURE,
         Err(e) => {
             let elevated = daifuku_win::process::current_is_elevated();
-            let message = control_error(&e, elevated, &command_line(request, json));
+            let message = unanswered(&e, elevated, &command_line(request, json));
             control_failed(json, control_code(&e, elevated), &message)
         }
     }
@@ -1511,11 +1557,19 @@ fn status_cmd(json: bool) -> ExitCode {
 fn control_error(e: &std::io::Error, elevated: bool, command: &str) -> String {
     if refused_by_windows(e, elevated) {
         format!(
-            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: {command}"
+            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: {command}"
         )
     } else {
         pipe_failure(e)
     }
+}
+
+/// [`control_error`], or that Daifuku is not installed when that is why no
+/// daemon is there.
+#[cfg(windows)]
+fn unanswered(e: &std::io::Error, elevated: bool, command: &str) -> String {
+    local::absent(e.kind(), install::is_installed)
+        .map_or_else(|| control_error(e, elevated, command), str::to_owned)
 }
 
 /// What a failed exchange with the daemon says: the pipe client's own words,
@@ -1903,14 +1957,15 @@ fn parse_digits<T: std::str::FromStr<Err = std::num::ParseIntError>>(
 
 /// Sends `request` to the daemon and reads its answer, or says why it could
 /// not, as [`control`] does. `asked` is the command to run again from an
-/// administrator terminal.
+/// administrator terminal, and `within` how long the answer may take.
 #[cfg(windows)]
 fn ask(
     request: &Request,
     asked: &str,
+    within: Option<std::time::Duration>,
 ) -> Result<daifuku_core::protocol::Response, wait::Unanswered> {
     use daifuku_core::protocol::to_line;
-    use daifuku_win::pipe::{Pipe, send};
+    use daifuku_win::pipe::{self, Pipe};
 
     let failed = |code, message| wait::Unanswered {
         code,
@@ -1923,7 +1978,12 @@ fn ask(
             "could not write the request".to_owned(),
         )
     })?;
-    let reply = match send(Pipe::Control, &line, std::time::Duration::from_secs(2)) {
+    let connect = std::time::Duration::from_secs(2);
+    let sent = match within {
+        Some(left) => pipe::request(&line, connect.min(left), left).map(Some),
+        None => pipe::send(Pipe::Control, &line, connect),
+    };
+    let reply = match sent {
         Ok(Some(reply)) => reply,
         Ok(None) => {
             return Err(failed(
@@ -1935,7 +1995,7 @@ fn ask(
             let elevated = daifuku_win::process::current_is_elevated();
             return Err(wait::Unanswered {
                 code: control_code(&e, elevated),
-                message: control_error(&e, elevated, asked),
+                message: unanswered(&e, elevated, asked),
                 busy: e.kind() == std::io::ErrorKind::TimedOut,
             });
         }
@@ -1952,7 +2012,7 @@ fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitC
 
     let asked = wait_line(target, until, timeout, json);
     let start = std::time::Instant::now();
-    let status = || match ask(&Request::Status, &asked)? {
+    let status = |within| match ask(&Request::Status, &asked, Some(within))? {
         Response::Status(s) => Ok(s),
         Response::Error { message } => Err(Unanswered {
             busy: message == WAS_BUSY,
@@ -1970,6 +2030,7 @@ fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitC
         until,
         std::time::Duration::from_secs(timeout),
         status,
+        daifuku_win::window::exists,
         // Twice a second, so a short turn is seen working.
         || std::thread::sleep(std::time::Duration::from_millis(500)),
         || start.elapsed(),
@@ -2040,7 +2101,7 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
         let request = Request::Events {
             after: after.unwrap_or(0),
         };
-        let (events, last, started_at) = match ask(&request, &asked) {
+        let (events, last, started_at) = match ask(&request, &asked, None) {
             Ok(Response::Events {
                 events,
                 last,
@@ -2640,7 +2701,7 @@ mod tests {
         let denied = std::io::Error::from_raw_os_error(5);
         assert_eq!(
             control_error(&denied, false, "daifuku status --json"),
-            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: daifuku status --json"
+            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status --json"
         );
         // A daemon with the user's rights that is busy is said as it is: an
         // administrator terminal would not help.

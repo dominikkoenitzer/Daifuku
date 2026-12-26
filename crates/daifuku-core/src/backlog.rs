@@ -9,8 +9,8 @@
 //!
 //! The id runs up to the first full stop. A task is open while no owner is
 //! written and its status starts with `open`, and finished once its status
-//! starts with `done` or `closed`. Headings inside fenced code are text, not
-//! tasks. Daifuku only reads the file: the agent a
+//! starts with `done` or `closed`. Headings inside fenced code or an HTML
+//! comment are text, not tasks. Daifuku only reads the file: the agent a
 //! task is handed to reads its text there, and writes its own name and
 //! status in as it works.
 
@@ -55,9 +55,12 @@ impl Task {
 #[must_use]
 pub fn parse(text: &str) -> Vec<Task> {
     let mut open: Option<(char, usize)> = None;
+    let mut comment = false;
     let mut tasks = Vec::new();
     for line in text.lines() {
-        if let Some((mark, length, bare)) = fence(line) {
+        if comment || (open.is_none() && opens_comment(line)) {
+            comment = !line.contains("-->");
+        } else if let Some((mark, length, bare)) = fence(line) {
             match open {
                 None => open = Some((mark, length)),
                 Some((m, l)) if m == mark && length >= l && bare => open = None,
@@ -68,6 +71,12 @@ pub fn parse(text: &str) -> Vec<Task> {
         }
     }
     tasks
+}
+
+/// Whether a line starts an HTML comment, which goes on until `-->`.
+fn opens_comment(line: &str) -> bool {
+    let rest = line.trim_start_matches(' ');
+    line.len() - rest.len() <= 3 && rest.starts_with("<!--")
 }
 
 /// The fence a line opens or closes code with: its character, how many,
@@ -168,6 +177,20 @@ mod tests {
         assert_eq!(tasks.len(), 4, "every heading still parses");
         assert_eq!(repeated_ids(&tasks), ["A1"]);
         assert!(repeated_ids(&tasks[..2]).is_empty());
+    }
+
+    #[test]
+    fn a_task_in_an_html_comment_is_not_one() {
+        let ids = |text: &str| {
+            let tasks = parse(text);
+            tasks.into_iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        let text = "<!--\n### A1. Example | status: open\n```\n-->\n### A2. Real | status: open\n\
+             <!-- one line -->\n### A3. Real | status: open\n\
+             ```\n<!--\n```\n### A4. Real | status: open\n\
+             See <!-- here\n### A5. Real | status: open\n\
+             \x20   <!-- code\n### A6. Real | status: open\n";
+        assert_eq!(ids(text), ["A2", "A3", "A4", "A5", "A6"]);
     }
 
     const BACKLOG: &str = "\

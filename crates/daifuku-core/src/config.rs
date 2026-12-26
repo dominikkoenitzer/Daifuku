@@ -35,6 +35,11 @@ pub const SITE: &str = "https://portfolio-izanagi.vercel.app/get/daifuku";
 /// read, on any monitor sold today.
 pub const MAX_FLEET: u32 = 16;
 
+/// How `"elevated": true` takes effect once it stands in a config its user
+/// may write: any program of theirs could have put it there, so one install
+/// locks the file and only the next trusts it.
+pub const TWO_INSTALLS: &str = "run `daifuku install` twice from an administrator terminal: the first locks the config, the second, once you have looked through it, starts the elevated daemon";
+
 /// The whole config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]

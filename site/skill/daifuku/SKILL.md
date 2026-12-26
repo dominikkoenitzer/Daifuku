@@ -56,6 +56,8 @@ The config is `C:\ProgramData\Daifuku\daifuku.json`, JSON, every key optional. `
 
 Every key with its default: [references/configuration.md](references/configuration.md).
 
+When the user asks why an agent gets no task from a `backlog`, run `daifuku task` and `daifuku events`, then check the account's `stop_at` there.
+
 ## Commands
 
 For scripts, `daifuku status --json` prints the agent states as JSON; against an elevated daemon from a terminal that is not elevated it prints the local status (`"result": "local_status"`, exit code 0), `daifuku config --path` prints the config path and `daifuku schema` prints the config schema. Other commands print text for people. To hand work to other agents, open each with `daifuku spawn --dir <folder> --label <name>` and wait for its turn with `daifuku wait <name>`; with a fleet such as `crew` for them, `daifuku spawn --fleet crew --cell --dir <folder> --label <name>` puts each in the next free cell of its grid, and `daifuku close --terminal <name>` closes it when its work is done; run builds and test suites with `daifuku heavy -- <program>`. Every command and its output: [references/commands.md](references/commands.md).

@@ -118,7 +118,14 @@ pub fn exists() -> bool {
 /// is no entry or no such text in it. Any user may read it.
 #[must_use]
 pub fn text(name: &str) -> Option<String> {
-    let key = to_wide(KEY);
+    read_text(KEY, name)
+}
+
+/// The text called `name` under `key` in `HKEY_LOCAL_MACHINE`, with the
+/// variables in it replaced when it is stored to be, `None` when there is
+/// none.
+pub(crate) fn read_text(key: &str, name: &str) -> Option<String> {
+    let key = to_wide(key);
     let value = to_wide(name);
     let flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
     let mut len = 0u32;
@@ -157,7 +164,7 @@ pub fn text(name: &str) -> Option<String> {
 }
 
 /// An open registry key, closed when dropped.
-struct Key(HKEY);
+pub(crate) struct Key(pub(crate) HKEY);
 
 impl Drop for Key {
     fn drop(&mut self) {

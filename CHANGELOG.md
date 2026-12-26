@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+- Starting with a mistake in the config no longer takes the terminals of a
+  fleet with `resume`, or spawned into a cell, out of their cells for good:
+  they are back in them once the file loads. The fleet's key opened new agents
+  over them.
+- Without Windows Terminal, install ends with installing that first, and
+  `daifuku open` and `spawn` say how to get it.
+- Every text on `"elevated": true` says that it takes two installs: the first
+  locks the config, the second starts the elevated daemon. A double click that
+  did the first no longer ends with "Daifuku is installed", and `daifuku
+  doctor` no longer names a logon task that is not there.
+- `install` and `uninstall` without administrator rights name the double click
+  and Settings first, which ask Windows for them. An account that is no
+  administrator itself is told that it needs to be one, and the offer to
+  install says so before it starts.
+- On a PC without Daifuku, `status` and the other commands say that it is not
+  installed. They asked for an administrator terminal or for `daifuku doctor`.
+- Where a message names the administrator terminal, it also names Windows
+  PowerShell (Admin), which is what Windows 10 calls it.
+- With several subagents at work, a question from one of them is no longer
+  missed when another one's report comes in first, and a border no longer stays
+  on waiting after the answer.
+- An agent that was handed a task shows working at once. It showed done until
+  its first tool, and `daifuku wait` took that for the end.
+- A task heading inside an HTML comment in a backlog is not handed out.
+- Uninstall takes only your own part while another user of the PC still has
+  Daifuku, and says so. It removed the program for everyone, whose hooks then
+  called a missing file. The last one to uninstall removes it.
+- What an agent reports while an update runs is no longer lost: the hook waits
+  up to five seconds for the new daemon.
+- Agent hooks and `daifuku status-line` report only to a daemon that runs
+  elevated or as you. Another user signed in to the same PC could take the
+  pipe's name before the daemon started, and read folders and questions.
+  `doctor` says when someone did.
+- `daifuku wait` keeps to its `--timeout` when the daemon hangs, and says
+  `exited`, not `closed`, when an agent ended in a terminal of your own that
+  is still open.
+- Uninstall names each settings file whose status line still calls Daifuku.
+- A terminal whose agent reported within a second of its start closes with
+  that agent again. Its shell was taken for a second agent.
+- A sandboxed program, below medium integrity, can no longer open Daifuku's
+  pipes to read, which held up commands for seconds at a time.
+- The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
+  events`.
+
 ## 0.4.7, 2026-12-25
 
 - Signing out of Windows no longer loses the terminals `daifuku restore` and

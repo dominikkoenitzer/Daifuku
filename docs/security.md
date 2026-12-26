@@ -20,6 +20,7 @@ input to ordinary windows. It cannot write where only administrators can.
 | Asset | Where | Why an ordinary process cannot change it |
 |---|---|---|
 | `daifuku.exe`, `daifukud.exe` | `C:\Program Files\Daifuku` | Program Files is writable by administrators only. The command line starts the daemon from there on demand, and a logon task does when the config asks for an elevated one. |
+| Who has Daifuku, so that one user's uninstall leaves the program for another | `C:\Program Files\Daifuku\users`, a file per user, named by SID and holding the profile folder, empty once that user uninstalled | Beside the programs, so writable by administrators only. For installs from before it, uninstall also looks for Daifuku's hooks in the agent settings of the other accounts Windows lists, and for their logon task. It reads them as administrator, follows no link, and only ever leaves the program there because of them. |
 | The config, which names the command every fleet terminal runs | `C:\ProgramData\Daifuku\daifuku.json` | Administrators and SYSTEM may write the folder, users may only read it. The config file in it is as locked while it asks for an elevated daemon. For an ordinary daemon, which runs with the installing user's rights anyway, install also lets that user write the file, without the right to delete it or change its access list, and no other user. There is one config for the whole PC, so a daemon uses none that anyone but Administrators, SYSTEM and its own user could change, by its access list or as its owner: what another person writes there never runs as you, and `daifuku status`, `doctor` and `config validate` say so. The next `daifuku install` makes the config yours and says that another account could change it until then. A config that user could write and that asks for `"elevated": true` is locked by the install that finds it, which starts no daemon; the next install trusts it. Any user may create folders in ProgramData, so the installer keeps an existing `Daifuku` folder, and the config in it, only when it is a real folder (not a link) that Administrators or SYSTEM own and no one else may change, as the installer leaves it. A folder whose owner or access list was changed since, so that someone else may change it, counts as one another program made. Anything else there is renamed to `Daifuku-set-aside`, a link itself and not what it leads to, after a warning, and a new folder is created with its access list already in place. The config is copied into it only when no other account may have written it and neither it nor the folder is a link. ProgramData itself is found on the drive Windows runs from, not through the environment, which the user can change. |
 | The saved state: open fleets and what each agent is doing | `C:\ProgramData\Daifuku\state-<SID>.json`, one per user (`state.json` up to 0.1.3, read once when the user's own is missing) | In the same locked folder as the config, written by the daemon alone. The folder lets every user read, so the file gets an access list of its own, owned by Administrators, that lets only its user read it besides SYSTEM and Administrators. It is taken back only within the same start of Windows and for five minutes after it was written, and every window in it is checked again: a fleet's must still be a Windows Terminal window, an agent's a window a hook could name. |
 | The peers `daifuku spawn` opened, and the terminals of a fleet with `resume` once their agent reported a session: folder, label, fleet, place, the cell of a fleet each is in and the last session id | `C:\ProgramData\Daifuku\peers-<SID>.json`, one per user | In the same locked folder, written by the daemon alone, and readable only by its user, SYSTEM and Administrators, as the saved state is. `daifuku restore` puts these into command lines the elevated daemon starts, so a session id is kept only when it is letters, digits, `-` and `_`, only from a hook that ran inside that peer's terminal (below), and is checked again before it goes into a command line. Only the peers open when Windows last stopped, you last signed out or Windows Terminal itself ended, and those closed with their fleet since, are restored, and never a session that runs already. A peer whose terminal is still open after the daemon restarts goes back into its cell only when that window is still a Windows Terminal window of this start of Windows and the cell is free. |
@@ -66,9 +67,10 @@ nothing with more rights than the user has: a fleet with `"admin": true` is
 refused with a message naming the `elevated` key. For an elevated daemon,
 only SYSTEM and Administrators are in the list, and the pipe carries a high
 mandatory label, so no process below high integrity can open it whatever
-else is true. Before it sends anything, the command line checks that
-whoever answers on the pipe runs elevated or as the same user, so a process
-of another account that squatted the name cannot collect commands. From a
+else is true. Before they send anything, the command line and the hooks
+check that whoever answers on their pipe runs elevated or as the same user,
+so a process of another account that took the name while no daemon ran can
+collect neither commands nor what agents report. From a
 terminal that is not elevated, against an elevated daemon, `daifuku status`
 reports only what files, the registry, the process list and Task Scheduler
 show any user, and names the command to run in an administrator terminal.
@@ -81,7 +83,7 @@ other process can listen in and collect the hooks' reports. The daemon
 writes on it only to answer a Claude Code `Stop` hook that asks, with the
 task it hands that agent from its fleet's backlog, or with nothing. Another
 person signed in at the same time is not let in at all. Processes below
-medium integrity cannot write to it.
+medium integrity cannot open it.
 
 A message names a window and an event. A forged one can set the state
 Daifuku shows for any live top-level window: draw, recolour or remove its
@@ -123,7 +125,7 @@ never writes there: a link in it leads nowhere the user could not read
 anyway. It reads at most 4 MiB, takes ids of at most 32 letters, digits,
 `-` and `_`, and cuts a title and each field to 200 characters without
 control characters, in the answer and in `daifuku task` alike. Headings in
-fenced code are not tasks. An agent reads a task as it reads any file of
+fenced code or an HTML comment are not tasks. An agent reads a task as it reads any file of
 the user's, and nothing in a backlog runs. An elevated agent's hook never
 asks: any process of the user's can write the backlog, and a process that
 took the pipe's name while no daemon ran could answer it, so neither can

@@ -64,11 +64,26 @@ To check a draft without the daemon, run `daifuku config validate <path>`; witho
 | `no_profile` | bool | `false` | With a `command`, start PowerShell without the user's profile script. |
 | `hotkey` | string or `null` | `"ctrl + alt + return"` | The key that opens this fleet or brings it back. Every fleet without the key gets the default, so a second fleet needs its own key or `null`. |
 | `with` | list of strings | none | Other fleets, by name, that open with this one, before it, so this one opens last. Their own `with` is not followed. A name that is not a fleet, or the fleet itself, is an error. |
-| `priority` | string | none | `"idle"`, `"below-normal"` or `"normal"`: each terminal's shell runs in `daifuku group` at that priority, and its whole tree ends with the terminal, but for a program that asks Windows to leave the group. Needs a `command`. |
+| `priority` | string | none | `"idle"`, `"below-normal"` or `"normal"`: each terminal's shell runs in `daifuku group` at that priority, and its whole tree ends with the terminal. Needs a `command`. |
+| `backlog` | string | none | Full path of a markdown file of tasks its Claude Code agents work through, see below. |
 | `account` | string | the account in the profile | The account its agents sign in with, by its name under `accounts`. A name that is not there is an error. |
-| `resume` | bool | `false` | Keep each terminal with the last session its agent reported from inside it. Opening the fleet then first reopens every such terminal it had when Windows last stopped, when you signed out, when Windows Terminal itself ended or when it was closed, in its own cell resuming that session, then starts the other cells afresh. A terminal closed by hand starts afresh. One that does not open, such as one whose folder is missing, keeps its cell empty and is tried again at the next `open`; the answer says why. Never a session that runs already; a cell past `count` waits for `restore`. Turning it off drops what the fleet kept. Needs a `command`. `daifuku restore --forget` drops all kept sessions. |
+| `resume` | bool | `false` | Keep each terminal with the last session its agent reported from inside it. Opening the fleet then first reopens every such terminal it had when Windows last stopped, when you signed out or when it was closed, in its own cell resuming that session, then starts the other cells afresh. A terminal closed by hand starts afresh. One that does not open, such as one whose folder is missing, keeps its cell empty and is tried again at the next `open`; the answer says why. Never a session that runs already; a cell past `count` waits for `restore`. Turning it off drops what the fleet kept. Needs a `command`. `daifuku restore --forget` drops all kept sessions. |
 
 Give a Claude Code fleet a `directory`: Claude Code does not remember trust for the profile folder, so a fleet started there asks for trust in every terminal, every time.
+
+### `backlog`
+
+Each task is a third-level heading, its text runs up to the next heading:
+
+```markdown
+### A1. Write the setup guide | owner: | status: open
+What the guide covers, and where it goes.
+```
+
+- The id runs up to the first full stop: letters, digits, `-` and `_`, at most 32. A task is open while it has no owner and its status starts with `open`, finished once its status starts with `done` or `closed`. Headings in fenced code or an HTML comment are not tasks.
+- When one of the fleet's Claude Code agents ends its turn holding no task, Daifuku hands it the first open one. Daifuku only reads the file: the agent writes its own name and status in, and gets no other task until the file says that one is finished.
+- Codex agents and elevated agents get no tasks. An agent that stopped while no task could go out gets one at the end of its next turn, so it needs a prompt from the user.
+- The installed Claude Code `Stop` hook must ask for tasks: after an update from a version without `backlog`, run `daifuku install` again.
 
 ### `monitor` values
 
@@ -102,13 +117,36 @@ An object from a name of the user's own, not case sensitive, to the folders that
 | `claude` | string | Claude Code's folder for the account, set as `CLAUDE_CONFIG_DIR`. A full path. |
 | `codex` | string | Codex's folder for the account, set as `CODEX_HOME`. A full path. |
 | `warn` | integer | A share of the 5-hour or weekly limit, 1 to 100. Once a window reaches it, the account's working and done terminals get the `warning` border colour until that window resets. Needs `daifuku status-line` as the account's Claude Code status line. |
+| `stop_at` | list of rules | How much of its limits its agents may use on tasks from a [backlog](#backlog), see below. |
 
-An account needs at least one of them; two accounts cannot share a name or a folder. Run `daifuku install` again after adding one, once the agent has signed in there, so the hooks go into that folder too. `daifuku uninstall` removes hooks only from the accounts in the config, so run it before taking an account out. A fleet on an account with `command: null` opens PowerShell, not its profile's shell. `daifuku spawn` without `--fleet` takes the fleet, and so the account, of the terminal it runs in. A `restore` resumes in the fleet's account as it is then, so change an account only once its spawned terminals are done.
+An account needs at least one of `claude` and `codex`; two accounts cannot share a name or a folder. Run `daifuku install` again after adding one, once the agent has signed in there, so the hooks go into that folder too. `daifuku uninstall` removes hooks only from the accounts in the config, so run it before taking an account out. A fleet on an account with `command: null` opens PowerShell, not its profile's shell. `daifuku spawn` without `--fleet` takes the fleet, and so the account, of the terminal it runs in. A `restore` resumes in the fleet's account as it is then, so change an account only once its spawned terminals are done.
 
 ```json
 "accounts": { "work": { "claude": "C:\\Users\\you\\.claude-work" } },
 "fleets": [{ "name": "crew", "count": 3, "account": "work", "hotkey": null }]
 ```
+
+### `stop_at` rules
+
+```json
+"stop_at": [
+  { "share": 90, "window": "five_hour", "last_minutes": 60 },
+  { "share": 75, "window": "five_hour", "days": "mon-fri", "hours": "9-17" },
+  { "share": 95 }
+]
+```
+
+The first rule that holds for a window decides it. Once that share is used, no task goes out until the window resets; a task already handed out is finished. A window no rule holds for has no stop.
+
+| Key | Meaning |
+|---|---|
+| `share` | Percent, 1 to 100. |
+| `window` | `five_hour` or `seven_day`. Left out, both. |
+| `days` | Local days: `mon-fri`, `sat,sun` or one day. Left out, every day. |
+| `hours` | Local hours, 0 to 24: `9-17`, or `22-6` past midnight. Left out, all day. Read together with `days` for the moment it is now, so `fri` with `22-6` means early Friday and late Friday, not Saturday morning. |
+| `last_minutes` | Only this many minutes before the window resets, 1 to 10080. |
+
+The numbers come from `daifuku status-line` as the account's Claude Code status line. With rules but no numbers reported yet, no task goes out.
 
 ## `gaps`
 

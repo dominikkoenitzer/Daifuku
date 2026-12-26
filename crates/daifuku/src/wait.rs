@@ -158,10 +158,16 @@ pub struct Unanswered {
     pub busy: bool,
 }
 
+/// What an answer is given at least, so a wait with no time left still looks
+/// once.
+const LEAST_ANSWER: Duration = Duration::from_secs(1);
+
 /// Asks for the status with `ask` until `target` reaches `until`, its
 /// terminal closes or its agent ends, with `pause` between two asks, for as
-/// long as `waited` says less than `timeout`. A daemon that is only busy is
-/// asked again.
+/// long as `waited` says less than `timeout`. `ask` is told how long it may
+/// take, and a daemon that is only busy is asked again. `open` says whether a
+/// window still exists: a terminal Daifuku did not open leaves the status
+/// with its agent, and may well stay.
 ///
 /// # Errors
 ///
@@ -171,7 +177,8 @@ pub fn follow(
     target: &str,
     until: Until,
     timeout: Duration,
-    mut ask: impl FnMut() -> Result<Status, Unanswered>,
+    mut ask: impl FnMut(Duration) -> Result<Status, Unanswered>,
+    open: impl Fn(u64) -> bool,
     mut pause: impl FnMut(),
     waited: impl Fn() -> Duration,
 ) -> Result<Step, Unanswered> {
@@ -182,7 +189,7 @@ pub fn follow(
     };
     let mut seen = Seen::default();
     loop {
-        match ask() {
+        match ask(timeout.saturating_sub(waited()).max(LEAST_ANSWER)) {
             Ok(status) => match step(&status, target, until, &mut seen) {
                 Step::Waiting => {}
                 Step::Unknown => {
@@ -191,6 +198,7 @@ pub fn follow(
                         format!("no agent terminal is called `{target}`"),
                     ));
                 }
+                Step::Closed(w) if open(w) => return Ok(Step::Exited(w)),
                 there => return Ok(there),
             },
             Err(e) if e.busy => {}
@@ -207,6 +215,26 @@ pub fn follow(
         }
         pause();
     }
+}
+
+/// How long a hook waits between two looks at an install that runs.
+pub const INSTALL_PAUSE: Duration = Duration::from_millis(200);
+
+/// How often it looks: for five seconds, half of what an agent gives a hook.
+const INSTALL_LOOKS: usize = 25;
+
+/// Waits with `pause` while an install or uninstall is `running`, but not
+/// for ever. Says whether one ran, so whether to report once more.
+pub fn past_install(running: impl Fn() -> bool, mut pause: impl FnMut()) -> bool {
+    let mut ran = false;
+    for _ in 0..INSTALL_LOOKS {
+        if !running() {
+            break;
+        }
+        ran = true;
+        pause();
+    }
+    ran
 }
 
 #[cfg(test)]
@@ -241,10 +269,13 @@ mod tests {
             "site qa",
             Until::Turn,
             Duration::from_secs(4),
-            || {
+            |within| {
+                let left_over = Duration::from_secs(4).saturating_sub(half(asked.get()));
+                assert_eq!(within, left_over.max(LEAST_ANSWER));
                 asked.set(asked.get() + 1);
                 left.borrow_mut().next().unwrap()
             },
+            |w| w == 10,
             || {},
             || half(asked.get()),
         );
@@ -283,6 +314,19 @@ mod tests {
         // Busy to the end is still held to the time given.
         let (end, asked) = follow_all((0..8).map(|_| unanswered(true)).collect());
         assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Timeout, 8));
+    }
+
+    #[test]
+    fn an_agent_that_ended_in_a_window_still_there_has_exited_not_closed() {
+        // Neither is one Daifuku opened, so nothing but the agent was listed.
+        let of = |window| {
+            let mut s = status();
+            s.agents = vec![agent(window, AgentState::Working, Some("site qa"))];
+            Ok(s)
+        };
+        let gone = || Ok(Status::default());
+        assert_eq!(follow_all(vec![of(10), gone()]).0, Ok(Step::Exited(10)));
+        assert_eq!(follow_all(vec![of(99), gone()]).0, Ok(Step::Closed(99)));
     }
 
     fn status() -> Status {
@@ -427,5 +471,20 @@ mod tests {
         );
         assert_eq!(first(&s, "nobody", Until::Done).0, Step::Unknown);
         assert_eq!(first(&s, "77", Until::Done).0, Step::Unknown);
+    }
+
+    #[test]
+    fn a_hook_waits_out_an_install_but_not_for_ever() {
+        let look = |lasts: usize| {
+            let pauses = std::cell::Cell::new(0);
+            let ran = past_install(|| pauses.get() < lasts, || pauses.set(pauses.get() + 1));
+            (ran, pauses.get())
+        };
+        assert_eq!(look(0), (false, 0), "no install, no wait");
+        assert_eq!(look(3), (true, 3));
+        assert_eq!(look(usize::MAX), (true, INSTALL_LOOKS));
+        // With the start of a daemon after it, within an agent's ten seconds.
+        let longest = INSTALL_PAUSE * u32::try_from(INSTALL_LOOKS).unwrap();
+        assert!(longest <= Duration::from_secs(5));
     }
 }

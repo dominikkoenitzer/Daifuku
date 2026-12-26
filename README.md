@@ -32,9 +32,11 @@ started), red its turn ended on an error, such as a rate limit.
 It works with Claude Code and Codex, in Windows Terminal. The daemon and its
 fleets run with your own rights by default. For fleets that open as
 administrator, which also keeps them out of a tiling window manager's reach,
-set `"elevated": true` at the top of the config, run `daifuku install` again,
-and set `"admin": true` on those fleets. The agent in such a terminal, and
-every command it runs, then runs as administrator.
+set `"elevated": true` at the top of the config and `"admin": true` on those
+fleets, then run `daifuku install` twice from an administrator terminal: the
+first locks the config, the second, once you have looked through it, starts
+the elevated daemon. The agent in such a terminal, and every command it runs,
+then runs as administrator.
 
 After install, `daifuku` works by name in every new terminal, and
 `daifuku doctor` checks the whole setup and says how to fix anything that is
@@ -300,9 +302,11 @@ dots next to Daifuku and choose Uninstall (on Windows 10, Settings > Apps >
 Apps & features, Daifuku, Uninstall). Windows asks for permission, and a
 window lists what was removed. Uninstall takes out the program, its entry in
 Settings, the `PATH` entry, any logon task and the hooks, and keeps your
-config, logs and saved state. From an administrator terminal,
+config, logs and saved state. While another user of the PC still has Daifuku,
+it takes out only your part, the daemon, logon task and hooks, and the last
+one to uninstall removes the program. From an administrator terminal,
 `daifuku uninstall` does the same, and `daifuku uninstall --purge` removes
-those too.
+those too, except the config the others share.
 `daifuku uninstall --dry-run`, with `--purge` or without, lists what it would
 remove. The downloaded `daifuku.exe`, or the folder you extracted a zip into,
 can be deleted at any time.

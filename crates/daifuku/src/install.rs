@@ -49,6 +49,7 @@ use daifuku_win::{environment, paths, process, setup, terminal};
 
 use crate::local;
 use crate::output::{Finding, Plan, PlanStep};
+use crate::users;
 
 const BINARIES: [&str; 2] = ["daifuku.exe", "daifukud.exe"];
 
@@ -167,6 +168,14 @@ pub struct Facts {
     pub size: u64,
     /// Whether Settings > Apps lists Daifuku already.
     pub app_entry: bool,
+    /// This user's profile folder.
+    pub profile: PathBuf,
+    /// Whether an install by this user is noted beside the programs.
+    pub noted: bool,
+    /// The settings files whose status line runs `daifuku status-line`.
+    pub status_lines: Vec<PathBuf>,
+    /// The profile folder of another user of this PC who still has Daifuku.
+    pub other: Option<PathBuf>,
 }
 
 /// One agent's settings file, as [`Facts`] finds it.
@@ -206,6 +215,14 @@ pub enum Step {
     RepairDaemon { daemon: Option<Daemon>, to: PathBuf },
     /// List Daifuku in Settings > Apps with `values`.
     AppEntry { values: Vec<(&'static str, Value)> },
+    /// Note in `file` that the user with this `profile` has Daifuku, so that
+    /// another user's uninstall leaves the programs; `present` when it is
+    /// there already.
+    NoteUser {
+        file: PathBuf,
+        profile: PathBuf,
+        present: bool,
+    },
     /// Put `dir` on the machine `PATH`; `present` when it is there already.
     AddToPath { dir: PathBuf, present: bool },
     /// Lock the data folder to administrators; `found` as [`Facts::data_locked`].
@@ -257,6 +274,9 @@ pub enum Step {
         file: PathBuf,
         change: Result<usize, String>,
     },
+    /// Leave the status line in `file`, which the user set to
+    /// `daifuku status-line`, and say so.
+    LeaveStatusLine { file: PathBuf },
     /// Take `dir` off the machine `PATH`; `present` when it is on it.
     RemoveFromPath { dir: PathBuf, present: bool },
     /// Delete the binaries and their folder; `present` when it exists.
@@ -266,10 +286,46 @@ pub enum Step {
     /// Take the write install gave on the config kept in the data folder
     /// away again, leaving `owner`, the user's SID, its owner.
     LockKeptConfig { file: PathBuf, owner: String },
+    /// Keep the binaries in `dir`, their `PATH` entry and the one in Windows
+    /// Settings, as the user with the profile `other` still has Daifuku, and
+    /// note that the user `sid` has it no more.
+    KeepProgram {
+        dir: PathBuf,
+        sid: String,
+        other: PathBuf,
+    },
+    /// Keep the data folder `dir`, which other users share, and with `purge`
+    /// delete what is in it for the user `sid` alone.
+    KeepShared {
+        dir: PathBuf,
+        sid: String,
+        purge: bool,
+    },
     /// Delete a data folder, which holds `what`.
     RemoveData { dir: PathBuf, what: &'static str },
     /// Keep a data folder, which holds `what`.
     KeepData { dir: PathBuf, what: &'static str },
+}
+
+/// What an uninstall says of a status line of Claude Code's that calls
+/// Daifuku.
+const STATUS_LINE_LEFT: &str =
+    "its `statusLine`, which you set yourself, still calls daifuku; take it out";
+
+/// Why an uninstall leaves the program, its `PATH` entry and the one in
+/// Settings: the user whose profile is `other`, or whose file beside the
+/// programs in `dir` it is, when that does not read.
+fn program_kept(dir: &Path, other: &Path) -> String {
+    if other.starts_with(dir.join(users::FOLDER)) {
+        return format!(
+            "{} does not read, so another user may still have Daifuku; delete it if none does",
+            other.display()
+        );
+    }
+    format!(
+        "{} still has Daifuku; the last user to uninstall removes the program",
+        other.display()
+    )
 }
 
 /// What the data folder in ProgramData holds.
@@ -307,8 +363,23 @@ impl Facts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
         let profile = paths::profile_dir();
+        let home = profile.clone().context("no profile folder for this user")?;
+        let noted = users::noted(&users::note_of(&to, &sid)) == users::Noted::Has;
+        let accounts = daifuku_win::accounts::profiles().unwrap_or_else(|_| users::accounts(&to));
+        let other = users::other(&to, &sid, &home, &accounts, |sid| {
+            setup::task_exists(&task_name(sid)).unwrap_or(false)
+        });
         let exe = to.join("daifuku.exe").to_string_lossy().into_owned();
         let (files, accounts_unread) = hook_files();
+        let status_lines = files
+            .iter()
+            .map(|f| &f.file)
+            .filter(|f| {
+                let calls = |s: &mut serde_json::Value| Ok(agents::calls_status_line(s).into());
+                f.is_file() && predict_edit(f, shell, profile.as_deref(), calls) == Ok(1)
+            })
+            .cloned()
+            .collect();
         let hooks = files
             .into_iter()
             .map(
@@ -356,12 +427,7 @@ impl Facts {
         let kept = config_exists && (locked || config_to_carry(&data).is_ok());
         // One that cannot be read counts as open, and so does one in a folder
         // where it could have been put.
-        let config_open = kept
-            && !(locked
-                && matches!(
-                    setup::config_is_locked(&data.join("daifuku.json")),
-                    Ok(true)
-                ));
+        let config_open = kept && !config_locked(&data);
         let config = if kept {
             read_config(&data.join("daifuku.json")).ok()
         } else {
@@ -398,8 +464,12 @@ impl Facts {
             legacy_task_ours,
             hooks,
             accounts_unread,
+            status_lines,
             size,
             app_entry: apps::exists(),
+            profile: home,
+            noted,
+            other,
         })
     }
 }
@@ -512,6 +582,11 @@ pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
     }
     steps.push(Step::AppEntry {
         values: app_entry(&facts.to, facts.size),
+    });
+    steps.push(Step::NoteUser {
+        file: users::note_of(&facts.to, &facts.sid),
+        profile: facts.profile.clone(),
+        present: facts.noted,
     });
     steps.push(Step::AddToPath {
         dir: facts.to.clone(),
@@ -654,25 +729,45 @@ pub fn uninstall_plan(facts: &Facts, purge: bool) -> Vec<Step> {
             change: h.uninstall.clone(),
         });
     }
-    steps.push(Step::RemoveFromPath {
-        dir: facts.to.clone(),
-        present: facts.on_path,
-    });
-    steps.push(Step::RemoveBinaries {
-        dir: facts.to.clone(),
-        present: facts.installed,
-    });
-    steps.push(Step::RemoveAppEntry {
-        present: facts.app_entry,
-    });
+    for file in &facts.status_lines {
+        steps.push(Step::LeaveStatusLine { file: file.clone() });
+    }
+    let other = facts.other.clone().filter(|_| facts.installed);
+    let shared = other.is_some();
+    if let Some(other) = other {
+        steps.push(Step::KeepProgram {
+            other,
+            dir: facts.to.clone(),
+            sid: facts.sid.clone(),
+        });
+    } else {
+        steps.push(Step::RemoveFromPath {
+            dir: facts.to.clone(),
+            present: facts.on_path,
+        });
+        steps.push(Step::RemoveBinaries {
+            dir: facts.to.clone(),
+            present: facts.installed,
+        });
+        steps.push(Step::RemoveAppEntry {
+            present: facts.app_entry,
+        });
+    }
     // Kept, it stays the user's, so the next install trusts no elevation in it.
-    if !purge && facts.config_open {
+    if (shared || !purge) && facts.config_open {
         steps.push(Step::LockKeptConfig {
             file: facts.data.join("daifuku.json"),
             owner: facts.sid.clone(),
         });
     }
-    let data = facts.data_locked.is_some().then_some((&facts.data, DATA));
+    let mut data = facts.data_locked.is_some().then_some((&facts.data, DATA));
+    if shared && let Some((dir, _)) = data.take() {
+        steps.push(Step::KeepShared {
+            dir: dir.clone(),
+            sid: facts.sid.clone(),
+            purge,
+        });
+    }
     let folders = data
         .into_iter()
         .chain(facts.user_data.iter().map(|d| (d, USER_DATA)));
@@ -743,6 +838,29 @@ impl Step {
                     text_of(values, "DisplayName"),
                     text_of(values, "DisplayVersion")
                 )),
+            )],
+            Self::NoteUser { file, present, .. } => {
+                if *present {
+                    Vec::new()
+                } else {
+                    vec![at(
+                        "note_user",
+                        file,
+                        Some("so another user's uninstall leaves the program".into()),
+                    )]
+                }
+            }
+            Self::KeepProgram { dir, other, .. } => {
+                vec![at("keep_program", dir, Some(program_kept(dir, other)))]
+            }
+            Self::KeepShared { dir, purge, .. } => vec![at(
+                "keep_folder",
+                dir,
+                Some(if *purge {
+                    "shared with another user; your own files in it go".into()
+                } else {
+                    "shared with another user".into()
+                }),
             )],
             Self::AddToPath { dir, present: true } => vec![at(
                 "keep_path",
@@ -866,6 +984,9 @@ impl Step {
                 )],
                 Err(why) => vec![at("leave_hooks", file, Some(why.clone()))],
             },
+            Self::LeaveStatusLine { file } => {
+                vec![at("leave_status_line", file, Some(STATUS_LINE_LEFT.into()))]
+            }
             Self::RemoveFromPath { dir, present } => {
                 if *present {
                     vec![at("remove_from_path", dir, Some("the machine PATH".into()))]
@@ -1003,10 +1124,11 @@ fn admin_without_elevation(config: &Config) -> Option<String> {
         .collect();
     (!config.elevated && !admin.is_empty()).then(|| {
         format!(
-            "{} {} administrator terminals, which needs \"elevated\": true in the config and `daifuku install` again; without it the daemon runs with your own rights and refuses {}",
+            "{} {} administrator terminals, which needs \"elevated\": true at the top of the config; without it the daemon runs with your own rights and refuses {}. To turn it on, set it and {}",
             admin.join(", "),
             if admin.len() == 1 { "opens" } else { "open" },
             if admin.len() == 1 { "it" } else { "them" },
+            config::TWO_INSTALLS
         )
     })
 }
@@ -1016,7 +1138,7 @@ fn admin_without_elevation(config: &Config) -> Option<String> {
 /// the install starts no daemon; `None` when it does not.
 fn elevation_held_back(facts: &Facts) -> Option<&'static str> {
     (facts.config_open && facts.config.as_ref().is_some_and(|c| c.elevated)).then_some(
-        "the config asks for \"elevated\": true but could be changed without administrator rights, so this install only locks it to administrators and starts no daemon: check it with `daifuku config`, then run `daifuku install` again",
+        "the config asks for \"elevated\": true but could be changed without administrator rights, so this install, the first of two, only locks it to administrators and starts no daemon: check it with `daifuku config`, then run `daifuku install` again, which starts the elevated daemon",
     )
 }
 
@@ -1136,12 +1258,16 @@ fn account_hooks_warning(facts: &Facts) -> Option<String> {
     })
 }
 
-pub fn install(options: &Options) -> anyhow::Result<()> {
+/// Installs, or updates in place, as [`install_plan`] lists it.
+///
+/// Returns whether Daifuku is set up: `false` when this install only locked a
+/// config that asks for elevation and another one has to follow.
+pub fn install(options: &Options) -> anyhow::Result<bool> {
     if !process::current_is_elevated() {
-        bail!("installing needs an administrator terminal");
+        bail!("{INSTALL_NEEDS}");
     }
     refuse_another_account(
-        "install from an administrator terminal of the account that runs the agents",
+        "sign in to Windows with an administrator account, or have this one made an administrator, and install again",
     )?;
     let facts = Facts::gather()?;
     if let Some(note) = loosened_note(&facts) {
@@ -1160,17 +1286,19 @@ pub fn install(options: &Options) -> anyhow::Result<()> {
         }
     }
 
-    if terminal::find().is_none() {
+    let terminal = terminal::find().is_some();
+    if !terminal {
         println!(
             "\nWindows Terminal is not installed; fleets need it (winget install Microsoft.WindowsTerminal)."
         );
     }
-    if let Some(note) = elevation_held_back(&facts)
+    let held_back = elevation_held_back(&facts);
+    if let Some(note) = held_back
         .map(str::to_owned)
         .or_else(|| setup_held_note(&facts))
     {
         println!("\nNote: {note}.");
-        return Ok(());
+        return Ok(held_back.is_none());
     }
     // From the config on disk, which an update keeps, so the key named is
     // the one the daemon registers.
@@ -1178,10 +1306,10 @@ pub fn install(options: &Options) -> anyhow::Result<()> {
     if let Some(note) = kept.as_ref().ok().and_then(admin_without_elevation) {
         println!("\nNote: {note}.");
     }
-    if let Some(line) = first_fleet_line(&kept, options.no_start, started) {
+    if let Some(line) = first_fleet_line(&kept, options.no_start, started, terminal) {
         println!("\n{line}");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The line that ends an install, from the config kept, `--no-start` and
@@ -1190,9 +1318,10 @@ fn first_fleet_line(
     kept: &Result<Config, String>,
     no_start: bool,
     started: bool,
+    terminal: bool,
 ) -> Option<String> {
     let elevated_kept = matches!(kept, Ok(c) if c.elevated);
-    Some(match kept.as_ref().map(how_to_open) {
+    let line = match kept.as_ref().map(how_to_open) {
         // An elevated daemon waits for the logon task at the next sign-in;
         // an ordinary one is started on demand by `daifuku open` or a hook.
         Ok(Some(how)) if no_start && elevated_kept => {
@@ -1209,8 +1338,32 @@ fn first_fleet_line(
         ),
         Ok(Some(how)) => format!("To open your first fleet, {how}."),
         Ok(None) => return None,
-        Err(e) => format!("The config does not read, so the daemon runs on its defaults: {e}"),
+        Err(e) => {
+            return Some(format!(
+                "The config does not read, so the daemon runs on its defaults: {e}"
+            ));
+        }
+    };
+    // No key and no command opens anything without it.
+    Some(if terminal {
+        line
+    } else {
+        format!("Install Windows Terminal first.\n{line}")
     })
+}
+
+/// Why an ordinary terminal cannot install, and the ways that ask for the
+/// permission themselves first.
+const INSTALL_NEEDS: &str = "installing needs administrator rights: double-click daifuku.exe, which asks Windows for them, or run this in an administrator terminal (press Win+X and choose Terminal (Admin), or Windows PowerShell (Admin) on Windows 10)";
+
+/// [`INSTALL_NEEDS`] for uninstall.
+const UNINSTALL_NEEDS: &str = "uninstalling needs administrator rights: uninstall Daifuku in Settings > Apps > Installed apps, which asks Windows for them, or run this in an administrator terminal (press Win+X and choose Terminal (Admin), or Windows PowerShell (Admin) on Windows 10)";
+
+/// What [`refuse_another_account`] says, ending in `fix`.
+fn another_account(fix: &str) -> String {
+    format!(
+        "Daifuku needs an account that is an administrator itself, and this runs as another account than the one signed in, as it does when a standard user's prompt takes an administrator's password, or under Windows Administrator protection, which Daifuku does not support: {fix}"
+    )
 }
 
 /// Refuses to go on as another account than the one signed in, saying to do
@@ -1226,9 +1379,7 @@ fn refuse_another_account(fix: &str) -> anyhow::Result<()> {
     if let Err(e) = process::as_shell_user(|| ())
         && e.kind() == std::io::ErrorKind::PermissionDenied
     {
-        bail!(
-            "this runs as another account than the one signed in, as it does when a standard user's prompt takes an administrator's password, or under Windows Administrator protection, which Daifuku does not support: {fix}"
-        );
+        bail!(another_account(fix));
     }
     Ok(())
 }
@@ -1262,6 +1413,43 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                 config::io_reason(&e)
             ),
         },
+        Step::NoteUser { file, profile, .. } => {
+            if let Err(e) = users::note(file, profile) {
+                println!(
+                    "not noted    that you have Daifuku, so another user's uninstall may remove it: {}",
+                    config::io_reason(&e)
+                );
+            }
+        }
+        Step::KeepProgram { dir, sid, other } => {
+            let note = users::note_of(dir, sid);
+            if let Err(e) = users::leave(&note) {
+                println!(
+                    "left         {} ({})",
+                    note.display(),
+                    config::io_reason(&e)
+                );
+            }
+            println!(
+                "kept         {}: {}",
+                dir.display(),
+                program_kept(dir, other)
+            );
+        }
+        Step::KeepShared { dir, sid, purge } => {
+            if *purge {
+                let gone = users::remove_own_files(dir, sid).map_err(|e| {
+                    anyhow!(config::failed(
+                        &format!("could not remove your files in {}", dir.display()),
+                        &e
+                    ))
+                })?;
+                if gone > 0 {
+                    println!("removed      your saved state from {}", dir.display());
+                }
+            }
+            println!("kept         {} (shared with another user)", dir.display());
+        }
         Step::AddToPath { dir, .. } => match environment::add_to_machine_path(dir) {
             Ok(true) => {
                 environment::broadcast_environment_change();
@@ -1426,6 +1614,9 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                 }
             }
         }
+        Step::LeaveStatusLine { file } => {
+            println!("left         {}: {STATUS_LINE_LEFT}", file.display());
+        }
         Step::RemoveFromPath { dir, .. } => match environment::remove_from_machine_path(dir) {
             Ok(true) => {
                 environment::broadcast_environment_change();
@@ -1500,9 +1691,11 @@ fn how_to_open(config: &Config) -> Option<String> {
     })
 }
 
-pub fn uninstall(purge: bool) -> anyhow::Result<()> {
+/// Uninstalls as [`uninstall_plan`] lists it. Returns whether the program is
+/// gone: `false` when another user still has it.
+pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
     if !process::current_is_elevated() {
-        bail!("uninstalling needs an administrator terminal");
+        bail!("{UNINSTALL_NEEDS}");
     }
     refuse_another_account("remove Daifuku signed in as the account that installed it")?;
     let facts = Facts::gather()?;
@@ -1514,6 +1707,9 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
     drop(installing);
     if let Some(warning) = account_hooks_warning(&facts) {
         println!("\n{warning}");
+    }
+    if facts.installed && facts.other.is_some() {
+        return Ok(false);
     }
     // This program, moved aside because it runs, goes once it has exited.
     let moved = std::env::temp_dir().join(aside_name("daifuku.exe"));
@@ -1533,7 +1729,7 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
             .stderr(std::process::Stdio::null())
             .spawn();
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The arguments for a `cmd.exe` without a window that deletes `file` once
@@ -1561,7 +1757,7 @@ fn aside_name(name: &str) -> String {
 }
 
 /// Whether both programs are in Program Files.
-fn is_installed() -> bool {
+pub fn is_installed() -> bool {
     paths::install_dir().is_some_and(|d| BINARIES.iter().all(|b| d.join(b).is_file()))
 }
 
@@ -1658,7 +1854,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     doctor.check(
         is_installed(),
         "installed in Program Files",
-        "run `daifuku install` from an administrator terminal",
+        "double-click the downloaded daifuku.exe, or run `daifuku install` from an administrator terminal",
     );
     // The hooks call `daifuku` by its full path, so nothing else would show
     // that a terminal cannot find it by name.
@@ -1683,13 +1879,13 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     // task is no fault there.
     let wants_elevated = matches!(&config, Some(Ok(c)) if c.elevated);
     let task = setup::user_sid().map(|sid| task_name(&sid));
+    let to_elevate = elevate_fix(paths::data_dir().is_some_and(|d| config_locked(&d)));
+    let registered = wants_elevated
+        && task
+            .as_deref()
+            .is_some_and(|t| setup::task_exists(t).is_ok_and(|found| found));
     if wants_elevated {
-        doctor.check(
-            task.as_deref()
-                .is_some_and(|t| setup::task_exists(t).is_ok_and(|found| found)),
-            "logon task registered",
-            "run `daifuku install`",
-        );
+        doctor.check(registered, "logon task registered", to_elevate);
     }
     let task = task.unwrap_or_else(|| task_name("<your SID>"));
     doctor.check(
@@ -1805,8 +2001,14 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
         doctor.check(fix.is_none(), &label, fix.as_deref().unwrap_or_default());
     }
 
-    let running = send(Pipe::Hook, "{}\n", Duration::from_millis(200)).is_ok();
-    let start_fix = if wants_elevated {
+    let reached = send(Pipe::Hook, "{}\n", Duration::from_millis(200));
+    let running = reached.is_ok();
+    let start_fix = if matches!(status_reply(reached), StatusReply::Stranger) {
+        stranger_fix(wants_elevated, &task)
+    } else if wants_elevated && !registered {
+        // No task to run yet.
+        to_elevate.to_owned()
+    } else if wants_elevated {
         format!("sign out and in, or `schtasks /Run /TN {task}`")
     } else {
         "run `daifuku reload`, which starts it".to_owned()
@@ -1834,7 +2036,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                 doctor.check(
                     s.elevated == wants_elevated,
                     "daemon rights as the config asks",
-                    &rights_fix(s.elevated, &task),
+                    &rights_fix(s.elevated, &task, to_elevate),
                 );
                 doctor.check(
                     s.version == env!("CARGO_PKG_VERSION"),
@@ -1873,11 +2075,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
             StatusReply::Refused | StatusReply::Stranger => doctor.check(
                 false,
                 "daemon answers",
-                &format!(
-                    "{}: end it, then {}",
-                    daifuku_win::pipe::NOT_THE_DAEMON,
-                    start_again(wants_elevated, &task),
-                ),
+                &stranger_fix(wants_elevated, &task),
             ),
             StatusReply::Silent => doctor.check(
                 false,
@@ -1994,16 +2192,38 @@ fn stuck_fix(session: u32, wants_elevated: bool, task: &str) -> String {
     )
 }
 
+/// Whether only administrators may change the config in the data folder
+/// `data`, and the folder: then one install trusts it with elevation. Install
+/// and doctor both ask this. What cannot be read counts as open.
+fn config_locked(data: &Path) -> bool {
+    matches!(setup::is_locked(data), Ok(true))
+        && matches!(
+            setup::config_is_locked(&data.join("daifuku.json")),
+            Ok(true)
+        )
+}
+
+/// How to get the elevated daemon the config asks for, whose file is `locked`
+/// to administrators or not yet.
+const fn elevate_fix(locked: bool) -> &'static str {
+    if locked {
+        "run `daifuku install` from an administrator terminal, which registers the logon task and starts the elevated daemon through it"
+    } else {
+        config::TWO_INSTALLS
+    }
+}
+
 /// What to do about a daemon that runs `elevated` while the config asks for
-/// the other, whose logon task is `task`.
-fn rights_fix(elevated: bool, task: &str) -> String {
+/// the other, whose logon task is `task`; `to_elevate` as [`elevate_fix`]
+/// says it.
+fn rights_fix(elevated: bool, task: &str, to_elevate: &str) -> String {
     if elevated {
         format!(
             "it runs elevated, which the config does not ask for: run `daifuku install` again, which stops it, removes the logon task {task} if there is one and starts it with your own rights; or set \"elevated\": true to keep it"
         )
     } else {
         format!(
-            "the config says \"elevated\": true, but it runs with your own rights: run `daifuku install` again from an administrator terminal, which registers {task} to start it elevated, and start it through that task, not by hand"
+            "the config says \"elevated\": true, but it runs with your own rights: {to_elevate}. It then starts through the logon task {task}, not by hand"
         )
     }
 }
@@ -2018,6 +2238,16 @@ fn patient_status(tries: usize, mut ask: impl FnMut() -> StatusReply) -> StatusR
         }
     }
     StatusReply::Stuck
+}
+
+/// What to do about another account's process that answers in the daemon's
+/// place.
+fn stranger_fix(wants_elevated: bool, task: &str) -> String {
+    format!(
+        "{}: end it, then {}",
+        daifuku_win::pipe::NOT_THE_DAEMON,
+        start_again(wants_elevated, task)
+    )
 }
 
 /// Reads what [`send`] returned for `status`. A wait that timed out is how
@@ -2231,6 +2461,8 @@ fn remove_binaries(dir: &Path, aside: &Path) -> (Vec<PathBuf>, std::io::Result<(
     // Old binaries an install renamed aside go first; one a program still
     // runs from is moved as the binaries are.
     let _ = setup::remove_old_binaries(dir);
+    // Whoever is still in it has no account here any more.
+    let _ = std::fs::remove_dir_all(dir.join(users::FOLDER));
     let old = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -2538,7 +2770,7 @@ fn files_for(
 
 /// Whether two paths name the same file as written: in any case and with or
 /// without a separator at the end.
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let key = |p: &Path| {
         p.components()
             .map(|c| c.as_os_str().to_ascii_lowercase())
@@ -2782,6 +3014,10 @@ mod tests {
             terminal: true,
             size: 3_000_000,
             app_entry: false,
+            profile: PathBuf::from(r"C:\Users\u"),
+            noted: false,
+            status_lines: Vec::new(),
+            other: None,
         }
     }
 
@@ -2794,6 +3030,7 @@ mod tests {
         f.on_path = true;
         f.installed = true;
         f.app_entry = true;
+        f.noted = true;
         f.data_locked = Some(true);
         f.config_exists = true;
         f.config_kept = true;
@@ -2832,6 +3069,10 @@ mod tests {
                 ("copy", r"C:\Program Files\Daifuku\daifuku.exe".to_owned()),
                 ("copy", r"C:\Program Files\Daifuku\daifukud.exe".to_owned()),
                 ("add_app_entry", ENTRY.to_owned()),
+                (
+                    "note_user",
+                    format!(r"C:\Program Files\Daifuku\users\{SID}")
+                ),
                 ("add_to_path", r"C:\Program Files\Daifuku".to_owned()),
                 ("create_folder", r"C:\ProgramData\Daifuku".to_owned()),
                 (
@@ -3019,6 +3260,7 @@ mod tests {
         assert!(!steps.contains(&"start_daemon"), "{steps:?}");
         let note = elevation_held_back(&f).unwrap();
         assert!(note.contains("run `daifuku install` again"), "{note}");
+        assert!(note.contains("the first of two"), "{note}");
         // The next install finds it locked.
         f.config_open = false;
         assert!(task_of(&f).is_some_and(|(elevated, _)| elevated));
@@ -3091,6 +3333,7 @@ mod tests {
                 .unwrap()
                 .starts_with("`a` opens administrator terminals"),
         );
+        assert!(note.contains("`daifuku install` twice"), "{note}");
         let asked =
             Config::from_json(r#"{"elevated":true,"fleets":[{"name":"a","admin":true}]}"#).unwrap();
         assert_eq!(admin_without_elevation(&asked), None);
@@ -3439,6 +3682,118 @@ mod tests {
         );
     }
 
+    /// The user put it there, as the docs say, so it is the user's to remove.
+    #[test]
+    fn an_uninstall_names_a_status_line_that_still_calls_daifuku() {
+        let mut f = installed();
+        let file = PathBuf::from(r"C:\Users\u\.claude\settings.json");
+        let left = |f: &Facts| -> Vec<_> {
+            uninstall_plan(f, false)
+                .iter()
+                .flat_map(Step::describe)
+                .filter(|s| s.action == "leave_status_line")
+                .collect()
+        };
+        assert!(left(&f).is_empty());
+        f.status_lines.push(file.clone());
+        let said = left(&f);
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].target, file.display().to_string());
+        assert_eq!(said[0].detail.as_deref(), Some(STATUS_LINE_LEFT));
+        assert!(!names(&install_plan(&f, &ALL)).contains(&"leave_status_line"));
+    }
+
+    #[test]
+    fn an_uninstall_leaves_the_program_while_another_user_has_it() {
+        let mut f = installed();
+        f.other = Some(PathBuf::from(r"C:\Users\ben"));
+        f.config_open = true;
+        let mine = PathBuf::from(r"C:\Users\u\AppData\Local\Daifuku");
+        f.user_data = Some(mine.clone());
+        f.task = true;
+        for purge in [false, true] {
+            let steps = uninstall_plan(&f, purge);
+            let own = if purge {
+                "remove_folder"
+            } else {
+                "keep_folder"
+            };
+            assert_eq!(
+                actions(&steps),
+                [
+                    ("stop_daemon", "daifukud".to_owned()),
+                    ("remove_task", task_name(SID)),
+                    (
+                        "remove_hooks",
+                        r"C:\Users\u\.claude\settings.json".to_owned()
+                    ),
+                    ("remove_hooks", r"C:\Users\u\.codex\hooks.json".to_owned()),
+                    ("keep_program", r"C:\Program Files\Daifuku".to_owned()),
+                    (
+                        "keep_config",
+                        r"C:\ProgramData\Daifuku\daifuku.json".to_owned()
+                    ),
+                    ("keep_folder", r"C:\ProgramData\Daifuku".to_owned()),
+                    (own, mine.display().to_string()),
+                ],
+                "purge: {purge}"
+            );
+            assert!(steps.iter().any(
+                |s| matches!(s, Step::KeepShared { sid, purge: p, .. } if sid == SID && *p == purge)
+            ));
+        }
+        // One plain line, which names who still has it.
+        let kept = uninstall_plan(&f, false)
+            .iter()
+            .flat_map(Step::describe)
+            .find(|s| s.action == "keep_program")
+            .and_then(|s| s.detail);
+        assert_eq!(
+            kept.as_deref(),
+            Some(r"C:\Users\ben still has Daifuku; the last user to uninstall removes the program")
+        );
+        let program = Path::new("/p/Daifuku");
+        let unclear = program_kept(program, &users::note_of(program, "S-1-5-21-9"));
+        assert!(
+            unclear.contains("S-1-5-21-9 does not read, so"),
+            "{unclear}"
+        );
+        // Without the program there is nothing to leave for anyone.
+        f.installed = false;
+        assert!(names(&uninstall_plan(&f, false)).contains(&"remove_app_entry"));
+    }
+
+    #[test]
+    fn an_uninstall_that_leaves_the_program_forgets_its_user_and_the_last_one_takes_all() {
+        let dir = std::env::temp_dir().join(format!("daifuku-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (to, home) = (dir.join("Daifuku"), dir.join("u"));
+        std::fs::create_dir_all(&home).unwrap();
+        let (mine, other) = (users::note_of(&to, SID), users::note_of(&to, "S-1-5-21-9"));
+        for file in [&mine, &other] {
+            run(&Step::NoteUser {
+                file: file.clone(),
+                profile: home.clone(),
+                present: false,
+            })
+            .unwrap();
+        }
+        std::fs::write(to.join("daifuku.exe"), "x").unwrap();
+        run(&Step::KeepProgram {
+            dir: to.clone(),
+            sid: SID.into(),
+            other: home.clone(),
+        })
+        .unwrap();
+        assert!(to.join("daifuku.exe").is_file());
+        assert_eq!(users::noted(&other), users::Noted::Has);
+        assert_eq!(users::noted(&mine), users::Noted::Left);
+        let (left, removed) = remove_binaries(&to, &dir);
+        assert!(left.is_empty() && removed.is_ok(), "{left:?} {removed:?}");
+        assert!(!to.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_uninstall_that_keeps_the_config_takes_the_users_write_off_it() {
         let mut f = installed();
@@ -3613,9 +3968,9 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             )
         );
-        assert_eq!(json["steps"][7]["action"], "start_daemon");
+        assert_eq!(json["steps"][8]["action"], "start_daemon");
         assert_eq!(
-            json["steps"][7]["detail"],
+            json["steps"][8]["detail"],
             "with your own rights, no logon task"
         );
         assert_eq!(json["notes"].as_array().map(Vec::len), Some(1));
@@ -4288,16 +4643,16 @@ mod tests {
         );
         let ordinary = Ok(Config::default());
         assert_eq!(
-            first_fleet_line(&ordinary, false, true).as_deref(),
+            first_fleet_line(&ordinary, false, true, true).as_deref(),
             Some(again.as_str())
         );
         // The key does nothing until the daemon that registers it runs.
         assert_eq!(
-            first_fleet_line(&ordinary, false, false).as_deref(),
+            first_fleet_line(&ordinary, false, false, true).as_deref(),
             Some(open)
         );
         assert_eq!(
-            first_fleet_line(&ordinary, true, true).as_deref(),
+            first_fleet_line(&ordinary, true, true, true).as_deref(),
             Some(open)
         );
         let elevated = Ok(Config {
@@ -4305,25 +4660,70 @@ mod tests {
             ..Config::default()
         });
         assert_eq!(
-            first_fleet_line(&elevated, true, true).as_deref(),
+            first_fleet_line(&elevated, true, true, true).as_deref(),
             Some("After your next sign-in, press ctrl + alt + return to open your first fleet.")
         );
         assert_eq!(
-            first_fleet_line(&elevated, false, true).as_deref(),
+            first_fleet_line(&elevated, false, true, true).as_deref(),
             Some(press)
         );
         let mut none = Config::default();
         none.fleets.clear();
-        assert_eq!(first_fleet_line(&Ok(none), false, false), None);
+        assert_eq!(first_fleet_line(&Ok(none), false, false, false), None);
         let broken = Err("expected value at line 1 column 1".to_owned());
         for started in [true, false] {
             assert_eq!(
-                first_fleet_line(&broken, false, started).as_deref(),
+                first_fleet_line(&broken, false, started, started).as_deref(),
                 Some(
                     "The config does not read, so the daemon runs on its defaults: expected value at line 1 column 1"
                 )
             );
         }
+    }
+
+    #[test]
+    fn without_windows_terminal_the_last_line_asks_for_it_first() {
+        let line =
+            |terminal| first_fleet_line(&Ok(Config::default()), false, true, terminal).unwrap();
+        assert_eq!(
+            line(false),
+            format!("Install Windows Terminal first.\n{}", line(true))
+        );
+    }
+
+    #[test]
+    fn without_the_rights_the_way_that_asks_for_them_comes_first() {
+        for (text, way) in [
+            (INSTALL_NEEDS, "double-click daifuku.exe"),
+            (UNINSTALL_NEEDS, "Settings > Apps > Installed apps"),
+        ] {
+            let terminal = text.find("administrator terminal").unwrap();
+            assert!(text.find(way).is_some_and(|at| at < terminal), "{text}");
+            assert!(text.contains("Windows PowerShell (Admin)"), "{text}");
+        }
+        let refused = another_account("FIX");
+        assert!(
+            refused.starts_with("Daifuku needs an account that is an administrator itself"),
+            "{refused}"
+        );
+        assert!(refused.ends_with(": FIX"), "{refused}");
+    }
+
+    #[test]
+    fn a_first_install_of_two_is_not_called_done() {
+        assert!(crate::last_word(true).contains("Daifuku is installed"));
+        let held = crate::last_word(false);
+        assert!(!held.contains("is installed"), "{held}");
+        assert!(held.contains("does not run yet"), "{held}");
+    }
+
+    #[test]
+    fn doctor_asks_for_two_installs_only_while_the_config_is_open() {
+        assert!(elevate_fix(false).contains("`daifuku install` twice"));
+        assert!(!elevate_fix(true).contains("twice"));
+        let fix = rights_fix(false, "TASK", elevate_fix(false));
+        assert!(fix.contains("twice") && fix.contains("TASK"), "{fix}");
+        assert!(!rights_fix(true, "TASK", elevate_fix(false)).contains("twice"));
     }
 
     #[test]
