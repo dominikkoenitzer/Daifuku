@@ -708,7 +708,17 @@ pub fn to_line<T: Serialize>(message: &T) -> serde_json::Result<String> {
 ///
 /// When the line is not a message of that type.
 pub fn from_line<'a, T: Deserialize<'a>>(line: &'a str) -> serde_json::Result<T> {
-    serde_json::from_str(line.trim_end())
+    serde_json::from_str(line.trim_end()).map_err(on_one_line)
+}
+
+/// An error that echoes a name from the line keeps it on one line, with the line break written as in the line.
+fn on_one_line(error: serde_json::Error) -> serde_json::Error {
+    let text = error.to_string();
+    if text.contains(['\n', '\r']) {
+        serde::de::Error::custom(text.replace('\n', "\\n").replace('\r', "\\r"))
+    } else {
+        error
+    }
 }
 
 /// A window handle as typed: decimal, as `status --json` writes it, or hex
