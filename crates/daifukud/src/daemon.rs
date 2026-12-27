@@ -2306,6 +2306,11 @@ impl Daemon {
             return;
         };
         self.left.remove(&w);
+        // A hook in an agent's first second can name the shell above it,
+        // which outlives the agent and would keep the terminal open.
+        let sure = |p: &u32| self.agent_processes.get(p).is_some_and(|a| a.sure);
+        self.residents
+            .retain(|p, r| r.window != w || sure(p) || !chain.iter().any(|(above, _)| above == p));
         self.residents.insert(
             agent,
             Resident {
@@ -6100,6 +6105,40 @@ mod tests {
         }
         assert_eq!(closed, [7]);
         assert!(!process::runs(ping.0, ping.1));
+    }
+
+    #[test]
+    fn a_shell_named_by_an_early_hook_does_not_keep_the_terminal_open() {
+        let mut d = crew_daemon();
+        d.fleets[0].slots.push(Some(9));
+        let (mut shell, mut agent) = (sleeper(), sleeper());
+        // The first hook came within a second of the agent's start.
+        d.note_resident(7, shell.id(), &[99, agent.id(), shell.id(), 1], 1);
+        assert!(d.residents.contains_key(&shell.id()));
+        // Another terminal's agent is none of its business.
+        let mut far = sleeper();
+        resident(&mut d, 9, far.id());
+        d.note_resident(7, agent.id(), &[99, agent.id(), shell.id(), 1], 1);
+        let mut left: Vec<u32> = d.residents.keys().copied().collect();
+        left.sort_unstable();
+        let mut agents = [agent.id(), far.id()];
+        agents.sort_unstable();
+        assert_eq!(left, agents, "the agent and not its shell");
+        let _ = agent.kill();
+        let _ = agent.wait();
+        close_left_after(&mut d, std::time::Duration::ZERO);
+        assert_eq!(close_left_after(&mut d, LEFT_GRACE), [7]);
+        // An agent that runs another one stays: it named itself again.
+        let mut inner = sleeper();
+        let outer = far.id();
+        d.watch_agent(outer, "outer");
+        d.agent_processes.get_mut(&outer).unwrap().sure = true;
+        d.note_resident(9, inner.id(), &[99, inner.id(), outer, 1], 1);
+        assert_eq!(d.residents.len(), 2);
+        for child in [&mut shell, &mut far, &mut inner] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     #[test]
