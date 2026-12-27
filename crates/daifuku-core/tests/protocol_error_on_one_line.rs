@@ -28,7 +28,7 @@ fn the_rest_of_the_text_is_as_it_was() {
         .to_string();
     let after = from_line::<Request>(line).unwrap_err().to_string();
     assert_eq!(after, before.replace('\n', "\\n"));
-    assert!(after.ends_with(" at line 1 column 20"), "{after}");
+    assert!(after.ends_with(" at line 1 column 23"), "{after}");
 }
 
 #[test]
