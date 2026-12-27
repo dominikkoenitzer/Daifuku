@@ -123,7 +123,7 @@ never writes there: a link in it leads nowhere the user could not read
 anyway. It reads at most 4 MiB, takes ids of at most 32 letters, digits,
 `-` and `_`, and cuts a title and each field to 200 characters without
 control characters, in the answer and in `daifuku task` alike. Headings in
-fenced code are not tasks. An agent reads a task as it reads any file of
+fenced code or an HTML comment are not tasks. An agent reads a task as it reads any file of
 the user's, and nothing in a backlog runs. An elevated agent's hook never
 asks: any process of the user's can write the backlog, and a process that
 took the pipe's name while no daemon ran could answer it, so neither can

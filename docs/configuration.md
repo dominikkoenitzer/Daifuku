@@ -239,7 +239,7 @@ What the guide covers, and where it goes.
 The id runs up to the first full stop: letters, digits, `-` and `_`, at
 most 32. A task is open while it has no owner and its status starts with
 `open`, and finished once its status starts with `done` or `closed`.
-Headings in fenced code are not tasks.
+Headings in fenced code or an HTML comment are not tasks.
 
 When the main thread of one of the fleet's Claude Code agents stops and it
 holds no task, Daifuku hands it the first open task nobody has, in the
