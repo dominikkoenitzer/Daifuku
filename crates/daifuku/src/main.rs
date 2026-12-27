@@ -1957,14 +1957,15 @@ fn parse_digits<T: std::str::FromStr<Err = std::num::ParseIntError>>(
 
 /// Sends `request` to the daemon and reads its answer, or says why it could
 /// not, as [`control`] does. `asked` is the command to run again from an
-/// administrator terminal.
+/// administrator terminal, and `within` how long the answer may take.
 #[cfg(windows)]
 fn ask(
     request: &Request,
     asked: &str,
+    within: Option<std::time::Duration>,
 ) -> Result<daifuku_core::protocol::Response, wait::Unanswered> {
     use daifuku_core::protocol::to_line;
-    use daifuku_win::pipe::{Pipe, send};
+    use daifuku_win::pipe::{self, Pipe};
 
     let failed = |code, message| wait::Unanswered {
         code,
@@ -1977,7 +1978,12 @@ fn ask(
             "could not write the request".to_owned(),
         )
     })?;
-    let reply = match send(Pipe::Control, &line, std::time::Duration::from_secs(2)) {
+    let connect = std::time::Duration::from_secs(2);
+    let sent = match within {
+        Some(left) => pipe::request(&line, connect.min(left), left).map(Some),
+        None => pipe::send(Pipe::Control, &line, connect),
+    };
+    let reply = match sent {
         Ok(Some(reply)) => reply,
         Ok(None) => {
             return Err(failed(
@@ -2006,7 +2012,7 @@ fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitC
 
     let asked = wait_line(target, until, timeout, json);
     let start = std::time::Instant::now();
-    let status = || match ask(&Request::Status, &asked)? {
+    let status = |within| match ask(&Request::Status, &asked, Some(within))? {
         Response::Status(s) => Ok(s),
         Response::Error { message } => Err(Unanswered {
             busy: message == WAS_BUSY,
@@ -2024,6 +2030,7 @@ fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitC
         until,
         std::time::Duration::from_secs(timeout),
         status,
+        daifuku_win::window::exists,
         // Twice a second, so a short turn is seen working.
         || std::thread::sleep(std::time::Duration::from_millis(500)),
         || start.elapsed(),
@@ -2094,7 +2101,7 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
         let request = Request::Events {
             after: after.unwrap_or(0),
         };
-        let (events, last, started_at) = match ask(&request, &asked) {
+        let (events, last, started_at) = match ask(&request, &asked, None) {
             Ok(Response::Events {
                 events,
                 last,

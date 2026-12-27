@@ -31,6 +31,9 @@
   elevated or as you. Another user signed in to the same PC could take the
   pipe's name before the daemon started, and read folders and questions.
   `doctor` says when someone did.
+- `daifuku wait` keeps to its `--timeout` when the daemon hangs, and says
+  `exited`, not `closed`, when an agent ended in a terminal of your own that
+  is still open.
 - The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
   events`.
 

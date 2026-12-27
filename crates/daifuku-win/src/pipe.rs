@@ -500,6 +500,17 @@ pub fn send(pipe: Pipe, line: &str, wait: Duration) -> io::Result<Option<String>
     send_to(&pipe.name(), pipe, line, wait)
 }
 
+/// [`send`] on the control pipe, for a caller with only `answer` left for
+/// the reply. The daemon bounds its commands, but not one that hangs.
+///
+/// # Errors
+///
+/// As [`send`], and with [`io::ErrorKind::TimedOut`] past `answer`.
+pub fn request(line: &str, wait: Duration, answer: Duration) -> io::Result<String> {
+    let handle = open(trusted_server, &Pipe::Control.name(), Pipe::Control, wait)?;
+    exchange(raw(&handle), raw(&event()?), line, wait, Some(answer))
+}
+
 fn send_to(name: &str, pipe: Pipe, line: &str, wait: Duration) -> io::Result<Option<String>> {
     send_if(trusted_server, name, pipe, line, wait)
 }
@@ -512,19 +523,9 @@ fn send_if(
     line: &str,
     wait: Duration,
 ) -> io::Result<Option<String>> {
-    // The hook asks for exactly what its access list grants the user.
-    let access = match pipe {
-        Pipe::Hook => FILE_WRITE_DATA.0,
-        Pipe::Control => GENERIC_READ.0 | GENERIC_WRITE.0,
-    };
     let deadline = Instant::now() + wait;
-    let handle = connect(name, access, deadline)?;
+    let handle = open(trusted, name, pipe, wait)?;
     let h = raw(&handle);
-    // A hook's line names folders, tools and questions, so it is held back
-    // from a stranger as a command is.
-    if !trusted(server_of(h)) {
-        return Err(stranger());
-    }
     let event = event()?;
     if pipe == Pipe::Hook {
         // A server that never reads, such as one that took the name while no
@@ -536,7 +537,28 @@ fn send_if(
         wait_until_read(h, deadline);
         return Ok(None);
     }
-    exchange(h, raw(&event), line, wait).map(Some)
+    exchange(h, raw(&event), line, wait, None).map(Some)
+}
+
+/// Connects to `name` within `wait`, to a server that `trusted` accepts.
+fn open(
+    trusted: impl Fn(u32) -> bool,
+    name: &str,
+    pipe: Pipe,
+    wait: Duration,
+) -> io::Result<OwnedHandle> {
+    // The hook asks for exactly what its access list grants the user.
+    let access = match pipe {
+        Pipe::Hook => FILE_WRITE_DATA.0,
+        Pipe::Control => GENERIC_READ.0 | GENERIC_WRITE.0,
+    };
+    let handle = connect(name, access, Instant::now() + wait)?;
+    // A hook's line names folders, tools and questions, so it is held back
+    // from a stranger as a command is.
+    if !trusted(server_of(raw(&handle))) {
+        return Err(stranger());
+    }
+    Ok(handle)
 }
 
 /// Sends one hook line and reads the daemon's one-line answer: `wait` for a
@@ -636,17 +658,24 @@ fn connect(name: &str, access: u32, deadline: Instant) -> io::Result<OwnedHandle
 }
 
 /// Writes `line` to the daemon within `wait`, so a server that never reads
-/// cannot hold the write, and reads its reply, which the daemon bounds. A
+/// cannot hold the write, and reads its reply, which the daemon bounds, and
+/// `answer` when it is given. A
 /// daemon that closes its end before it reads the line stopped before it
 /// answered, as one that closes it mid-reply.
-fn exchange(handle: HANDLE, event: HANDLE, line: &str, wait: Duration) -> io::Result<String> {
+fn exchange(
+    handle: HANDLE,
+    event: HANDLE,
+    line: &str,
+    wait: Duration,
+    answer: Option<Duration>,
+) -> io::Result<String> {
     write_all(handle, event, line.as_bytes(), Some(Instant::now() + wait)).map_err(|e| {
         match os_error(&e) {
             Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => stopped(),
             _ => e,
         }
     })?;
-    read_reply(handle, event)
+    read_reply(handle, event, answer.map(|a| Instant::now() + a))
 }
 
 /// Another account's process answers on the pipe.
@@ -665,8 +694,8 @@ fn trusted_server(server: u32) -> bool {
 /// Reads the daemon's reply, which is one whole line. A line cut short means
 /// the daemon exited while it answered: a broken pipe ends a read as the end
 /// of the line does, and what came before it is not a reply.
-fn read_reply(handle: HANDLE, event: HANDLE) -> io::Result<String> {
-    let reply = read_line(handle, event, None, MAX_REPLY)?;
+fn read_reply(handle: HANDLE, event: HANDLE, deadline: Option<Instant>) -> io::Result<String> {
+    let reply = read_line(handle, event, deadline, MAX_REPLY)?;
     if !reply.ends_with('\n') {
         return Err(stopped());
     }
@@ -858,6 +887,37 @@ mod tests {
         let e = reply.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
         assert_eq!(e.to_string(), "Daifuku stopped before it answered");
+    }
+
+    /// A daemon that hangs over a command would hold `daifuku wait` past its
+    /// `--timeout`.
+    #[test]
+    fn a_reply_with_a_deadline_is_not_waited_for_past_it() {
+        let name = private_name();
+        let mut instance = instances_at(&name, &Pipe::Control.sddl(false), 1)
+            .unwrap()
+            .remove(0);
+        let (done, hold) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let mut connection = instance.accept().unwrap();
+            let line = connection.read_line(Duration::from_secs(2));
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+            line.unwrap()
+        });
+        let wait = Duration::from_secs(2);
+        let client = open(trusted_server, &name, Pipe::Control, wait).unwrap();
+        let start = Instant::now();
+        let reply = exchange(
+            raw(&client),
+            raw(&event().unwrap()),
+            "{}\n",
+            wait,
+            Some(Duration::from_millis(300)),
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        done.send(()).unwrap();
+        assert_eq!(server.join().unwrap(), "{}\n");
     }
 
     #[test]
@@ -1074,7 +1134,7 @@ mod tests {
             // The daemon exits: its end is closed, and the client reads what
             // was written and then a broken pipe.
             drop(server);
-            let reply = read_reply(raw(&client), raw(&event().unwrap()));
+            let reply = read_reply(raw(&client), raw(&event().unwrap()), None);
             if whole {
                 assert_eq!(reply.unwrap(), sent);
             } else {
@@ -1097,7 +1157,7 @@ mod tests {
                 let written = event().unwrap();
                 write_all(raw(&server), raw(&written), sent.as_bytes(), None).unwrap();
             });
-            read_reply(raw(&client), raw(&event().unwrap()))
+            read_reply(raw(&client), raw(&event().unwrap()), None)
         });
         assert_eq!(reply.unwrap(), sent);
     }
