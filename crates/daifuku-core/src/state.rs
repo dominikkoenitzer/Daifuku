@@ -951,6 +951,28 @@ mod tests {
     }
 
     #[test]
+    fn a_reminder_stamped_with_the_same_time_as_the_last_event_counts() {
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PreToolUse"), 10));
+        assert!(a.apply(1, &at(note("s", "permission_prompt"), 10)));
+        assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn an_event_stamped_with_the_same_time_as_the_last_moves_its_session() {
+        let tool = |name: &str| HookEvent {
+            tool_name: Some(name.into()),
+            ..at(ev("s", "PreToolUse"), 10)
+        };
+        let mut a = Agents::new();
+        a.apply(1, &tool("Edit"));
+        a.apply(2, &tool("Bash"));
+        assert_eq!(a.session_window("s"), Some(2));
+        let detail = a.session_detail("s").unwrap();
+        assert_eq!(detail.last_tool.as_deref(), Some("Bash"));
+    }
+
+    #[test]
     fn a_question_overtaken_by_another_thread_is_still_asked() {
         // By another subagent, with a main thread that waits for both, and by
         // one in the background while the main thread asks.
@@ -970,6 +992,28 @@ mod tests {
             a.apply(1, &at(from(other, "PostToolUse"), 60));
             assert!(a.apply(1, &at(from(asks, "PostToolUse"), 50)));
             assert_eq!(a.window_state(1), Some(AgentState::Working));
+        }
+    }
+
+    #[test]
+    fn an_overtaken_question_as_old_as_its_threads_last_event_is_still_asked() {
+        let mut a = Agents::new();
+        a.apply(1, &at(sub("s", "PreToolUse", "A"), 20));
+        a.apply(1, &at(sub("s", "PreToolUse", "B"), 30));
+        assert!(a.apply(1, &at(sub("s", "PermissionRequest", "A"), 20)));
+        assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn an_overtaken_question_can_be_a_minute_old_and_no_older() {
+        for (behind, shown) in [
+            (OVERTAKEN, AgentState::Waiting),
+            (OVERTAKEN + 1, AgentState::Working),
+        ] {
+            let mut a = Agents::new();
+            a.apply(1, &at(ev("s", "PreToolUse"), 50 + behind));
+            a.apply(1, &at(sub("s", "PermissionRequest", "A"), 50));
+            assert_eq!(a.window_state(1), Some(shown), "{behind} behind");
         }
     }
 
@@ -1065,6 +1109,28 @@ mod tests {
     }
 
     #[test]
+    fn of_a_prompt_and_a_question_of_the_same_time_the_later_to_arrive_counts() {
+        for (first, then, shown) in [
+            (
+                ev("s", "UserPromptSubmit"),
+                sub("s", "PermissionRequest", "A"),
+                AgentState::Waiting,
+            ),
+            (
+                sub("s", "PermissionRequest", "A"),
+                ev("s", "UserPromptSubmit"),
+                AgentState::Working,
+            ),
+        ] {
+            let mut a = Agents::new();
+            a.apply(1, &at(first, 20));
+            a.apply(1, &at(sub("s", "PreToolUse", "B"), 30));
+            a.apply(1, &at(then, 20));
+            assert_eq!(a.window_state(1), Some(shown));
+        }
+    }
+
+    #[test]
     fn a_tool_from_before_the_idle_reminder_does_not_undo_it() {
         let mut a = Agents::new();
         a.apply(1, &at(ev("s", "PreToolUse"), 10));
@@ -1094,6 +1160,16 @@ mod tests {
         a.apply(1, &sub("s", "PermissionRequest", "A"));
         assert!(!a.goes_on("s"), "a question stays");
         assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn a_session_that_was_handed_a_task_is_the_latest_to_work() {
+        let mut a = Agents::new();
+        a.apply(1, &ev("a", "Stop"));
+        a.apply(1, &ev("b", "PreToolUse"));
+        assert_eq!(a.latest_in(1, AgentState::Working), Some("b"));
+        assert!(a.goes_on("a"));
+        assert_eq!(a.latest_in(1, AgentState::Working), Some("a"));
     }
 
     #[test]
