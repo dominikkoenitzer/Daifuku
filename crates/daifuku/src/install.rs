@@ -1138,10 +1138,10 @@ fn account_hooks_warning(facts: &Facts) -> Option<String> {
 /// config that asks for elevation and another one has to follow.
 pub fn install(options: &Options) -> anyhow::Result<bool> {
     if !process::current_is_elevated() {
-        bail!("installing needs an administrator terminal");
+        bail!("{INSTALL_NEEDS}");
     }
     refuse_another_account(
-        "install from an administrator terminal of the account that runs the agents",
+        "sign in to Windows with an administrator account, or have this one made an administrator, and install again",
     )?;
     let facts = Facts::gather()?;
     if let Some(note) = loosened_note(&facts) {
@@ -1226,6 +1226,20 @@ fn first_fleet_line(
     })
 }
 
+/// Why an ordinary terminal cannot install, and the ways that ask for the
+/// permission themselves first.
+const INSTALL_NEEDS: &str = "installing needs administrator rights: double-click daifuku.exe, which asks Windows for them, or run this in an administrator terminal (press Win+X and choose Terminal (Admin), or Windows PowerShell (Admin) on Windows 10)";
+
+/// [`INSTALL_NEEDS`] for uninstall.
+const UNINSTALL_NEEDS: &str = "uninstalling needs administrator rights: uninstall Daifuku in Settings > Apps > Installed apps, which asks Windows for them, or run this in an administrator terminal (press Win+X and choose Terminal (Admin), or Windows PowerShell (Admin) on Windows 10)";
+
+/// What [`refuse_another_account`] says, ending in `fix`.
+fn another_account(fix: &str) -> String {
+    format!(
+        "Daifuku needs an account that is an administrator itself, and this runs as another account than the one signed in, as it does when a standard user's prompt takes an administrator's password, or under Windows Administrator protection, which Daifuku does not support: {fix}"
+    )
+}
+
 /// Refuses to go on as another account than the one signed in, saying to do
 /// `fix` instead.
 ///
@@ -1239,9 +1253,7 @@ fn refuse_another_account(fix: &str) -> anyhow::Result<()> {
     if let Err(e) = process::as_shell_user(|| ())
         && e.kind() == std::io::ErrorKind::PermissionDenied
     {
-        bail!(
-            "this runs as another account than the one signed in, as it does when a standard user's prompt takes an administrator's password, or under Windows Administrator protection, which Daifuku does not support: {fix}"
-        );
+        bail!(another_account(fix));
     }
     Ok(())
 }
@@ -1515,7 +1527,7 @@ fn how_to_open(config: &Config) -> Option<String> {
 
 pub fn uninstall(purge: bool) -> anyhow::Result<()> {
     if !process::current_is_elevated() {
-        bail!("uninstalling needs an administrator terminal");
+        bail!("{UNINSTALL_NEEDS}");
     }
     refuse_another_account("remove Daifuku signed in as the account that installed it")?;
     let facts = Facts::gather()?;
@@ -1574,7 +1586,7 @@ fn aside_name(name: &str) -> String {
 }
 
 /// Whether both programs are in Program Files.
-fn is_installed() -> bool {
+pub fn is_installed() -> bool {
     paths::install_dir().is_some_and(|d| BINARIES.iter().all(|b| d.join(b).is_file()))
 }
 
@@ -1671,7 +1683,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     doctor.check(
         is_installed(),
         "installed in Program Files",
-        "run `daifuku install` from an administrator terminal",
+        "double-click the downloaded daifuku.exe, or run `daifuku install` from an administrator terminal",
     );
     // The hooks call `daifuku` by its full path, so nothing else would show
     // that a terminal cannot find it by name.
@@ -4374,6 +4386,24 @@ mod tests {
             line(false),
             format!("Install Windows Terminal first.\n{}", line(true))
         );
+    }
+
+    #[test]
+    fn without_the_rights_the_way_that_asks_for_them_comes_first() {
+        for (text, way) in [
+            (INSTALL_NEEDS, "double-click daifuku.exe"),
+            (UNINSTALL_NEEDS, "Settings > Apps > Installed apps"),
+        ] {
+            let terminal = text.find("administrator terminal").unwrap();
+            assert!(text.find(way).is_some_and(|at| at < terminal), "{text}");
+            assert!(text.contains("Windows PowerShell (Admin)"), "{text}");
+        }
+        let refused = another_account("FIX");
+        assert!(
+            refused.starts_with("Daifuku needs an account that is an administrator itself"),
+            "{refused}"
+        );
+        assert!(refused.ends_with(": FIX"), "{refused}");
     }
 
     #[test]

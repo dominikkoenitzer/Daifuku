@@ -371,7 +371,7 @@ As when the daemon runs elevated, or does not run.
   "config_valid": true,
   "config_error": null,
   "live_state": "needs_administrator_terminal",
-  "message": "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: daifuku status --json"
+  "message": "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status --json"
 }
 ```
 
@@ -392,7 +392,7 @@ Fleets, agents and hotkeys come only from the daemon, so they are not in it;
 | `config_exists` | boolean | Whether the config file exists. Without one the defaults apply. |
 | `config_valid` | boolean | Whether the daemon would load it, read the way `config validate` reads it; `true` when there is no file. |
 | `config_error` | string or null | What is wrong with the config, on one line; `null` when it is valid. |
-| `live_state` | string | `"not_running"` when Daifuku is installed, the config asks for an ordinary daemon and none answers: none runs, and the next `daifuku` command or agent hook starts it, or it is starting or stopping. Otherwise `"needs_administrator_terminal"`: fleets, agents and hotkeys need an administrator terminal. |
+| `live_state` | string | `"not_running"` when Daifuku is installed, the config asks for an ordinary daemon and none answers: none runs, and the next `daifuku` command or agent hook starts it, or it is starting or stopping. Also when Daifuku is not installed (`installed` is `false`) and no daemon runs; `message` then says how to install it. Otherwise `"needs_administrator_terminal"`: fleets, agents and hotkeys need an administrator terminal. |
 | `message` | string | The same for a person, ending in the command to run. |
 
 The exit code is 0 whatever the fields say. Without `--json` it prints the

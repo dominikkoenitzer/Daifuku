@@ -15,7 +15,7 @@ Exit code 0 when every check passed, 1 otherwise. `daifuku doctor --json` prints
 
 | Check | Fix it prints when it fails |
 |---|---|
-| `installed in Program Files` | run `daifuku install` from an administrator terminal |
+| `installed in Program Files` | double-click the downloaded `daifuku.exe`, or run `daifuku install` from an administrator terminal |
 | `Program Files folder on the machine PATH` | run `daifuku install` again |
 | `logon task registered` (only with an elevated config) | run `daifuku install`, twice while the user may still write the config: the first locks it, the second registers the task |
 | `Windows Terminal found` | `winget install Microsoft.WindowsTerminal` |

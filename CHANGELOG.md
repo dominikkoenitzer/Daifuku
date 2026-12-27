@@ -8,6 +8,14 @@
   locks the config, the second starts the elevated daemon. A double click that
   did the first no longer ends with "Daifuku is installed", and `daifuku
   doctor` no longer names a logon task that is not there.
+- `install` and `uninstall` without administrator rights name the double click
+  and Settings first, which ask Windows for them. An account that is no
+  administrator itself is told that it needs to be one, and the offer to
+  install says so before it starts.
+- On a PC without Daifuku, `status` and the other commands say that it is not
+  installed. They asked for an administrator terminal or for `daifuku doctor`.
+- Where a message names the administrator terminal, it also names Windows
+  PowerShell (Admin), which is what Windows 10 calls it.
 
 ## 0.4.7, 2026-12-25
 

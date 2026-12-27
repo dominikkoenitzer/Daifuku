@@ -676,6 +676,7 @@ fn from_explorer() -> Option<ExitCode> {
     println!(
         "This installs Daifuku: it copies it to Program Files, starts it and adds its hooks to Claude Code and Codex."
     );
+    println!("It needs a Windows account that is an administrator itself.");
     println!(
         "Windows asks for permission next. Press Enter to install, or close this window to stop."
     );
@@ -1313,7 +1314,7 @@ fn control(request: &Request, json: bool) -> ExitCode {
         Ok(None) => ExitCode::FAILURE,
         Err(e) => {
             let elevated = daifuku_win::process::current_is_elevated();
-            let message = control_error(&e, elevated, &command_line(request, json));
+            let message = unanswered(&e, elevated, &command_line(request, json));
             control_failed(json, control_code(&e, elevated), &message)
         }
     }
@@ -1518,11 +1519,19 @@ fn status_cmd(json: bool) -> ExitCode {
 fn control_error(e: &std::io::Error, elevated: bool, command: &str) -> String {
     if refused_by_windows(e, elevated) {
         format!(
-            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: {command}"
+            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: {command}"
         )
     } else {
         pipe_failure(e)
     }
+}
+
+/// [`control_error`], or that Daifuku is not installed when that is why no
+/// daemon is there.
+#[cfg(windows)]
+fn unanswered(e: &std::io::Error, elevated: bool, command: &str) -> String {
+    local::absent(e.kind(), install::is_installed)
+        .map_or_else(|| control_error(e, elevated, command), str::to_owned)
 }
 
 /// What a failed exchange with the daemon says: the pipe client's own words,
@@ -1942,7 +1951,7 @@ fn ask(
             let elevated = daifuku_win::process::current_is_elevated();
             return Err(wait::Unanswered {
                 code: control_code(&e, elevated),
-                message: control_error(&e, elevated, asked),
+                message: unanswered(&e, elevated, asked),
                 busy: e.kind() == std::io::ErrorKind::TimedOut,
             });
         }
@@ -2647,7 +2656,7 @@ mod tests {
         let denied = std::io::Error::from_raw_os_error(5);
         assert_eq!(
             control_error(&denied, false, "daifuku status --json"),
-            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: daifuku status --json"
+            "the daemon runs elevated and answers only an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status --json"
         );
         // A daemon with the user's rights that is busy is said as it is: an
         // administrator terminal would not help.

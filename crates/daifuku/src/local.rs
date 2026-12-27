@@ -33,6 +33,15 @@ pub const NEEDS_ADMINISTRATOR: &str = "needs_administrator_terminal";
 /// for does not run: the next command or hook starts it.
 pub const NOT_RUNNING: &str = "not_running";
 
+/// What to say of a daemon that is not there on a PC without Daifuku.
+pub const NOT_INSTALLED: &str = "Daifuku is not installed: double-click daifuku.exe to install it";
+
+/// [`NOT_INSTALLED`] for a command that failed with `kind`, when no daemon was
+/// there to ask and none is `installed`.
+pub fn absent(kind: std::io::ErrorKind, installed: impl FnOnce() -> bool) -> Option<&'static str> {
+    (kind == std::io::ErrorKind::NotFound && !installed()).then_some(NOT_INSTALLED)
+}
+
 /// Where the facts come from: Windows in the program, fakes in the tests.
 /// Nothing here may open the daemon's pipes.
 pub trait Probe {
@@ -77,7 +86,7 @@ pub struct LocalStatus {
     pub config_error: Option<String>,
     /// Fleets, agents and hotkeys come only from the daemon:
     /// [`NOT_RUNNING`] when an installed ordinary daemon does not run or does
-    /// not listen yet, else
+    /// not listen yet, or nothing is installed and none runs, else
     /// [`NEEDS_ADMINISTRATOR`], as the daemon answers only an administrator
     /// terminal.
     pub live_state: &'static str,
@@ -147,7 +156,9 @@ pub fn gather(probe: &impl Probe, command: &str, refused: bool) -> LocalStatus {
     let daemon_running = probe.daemon_running();
     // An ordinary daemon that does not run needs no administrator terminal,
     // only a command that starts it.
-    let (live_state, message) = if installed && !elevated && !daemon_running {
+    let (live_state, message) = if !installed && !daemon_running {
+        (NOT_RUNNING, NOT_INSTALLED.to_owned())
+    } else if installed && !elevated && !daemon_running {
         (
             NOT_RUNNING,
             "the daemon is not running: the first daifuku command or agent hook starts it, or run `daifuku reload`".to_owned(),
@@ -161,7 +172,7 @@ pub fn gather(probe: &impl Probe, command: &str, refused: bool) -> LocalStatus {
         (
             NEEDS_ADMINISTRATOR,
             format!(
-                "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: {command}"
+                "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: {command}"
             ),
         )
     };
@@ -319,7 +330,7 @@ mod tests {
                 "config_valid": true,
                 "config_error": null,
                 "live_state": "needs_administrator_terminal",
-                "message": "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: daifuku status --json",
+                "message": "fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status --json",
             })
         );
     }
@@ -338,7 +349,11 @@ mod tests {
             config: Ok("{\"cuont\": 3}"),
             ..Fake::all_there()
         };
-        for fake in [Fake::all_there(), nothing, broken] {
+        for (fake, state) in [
+            (Fake::all_there(), NEEDS_ADMINISTRATOR),
+            (nothing, NOT_RUNNING),
+            (broken, NEEDS_ADMINISTRATOR),
+        ] {
             let status = gather(&fake, COMMAND, true);
             for json in [true, false] {
                 let (text, code) = report(&status, json);
@@ -346,7 +361,7 @@ mod tests {
                 assert!(!text.contains('\n'), "{text}");
             }
             assert_eq!(value(&status).get("error"), None);
-            assert_eq!(value(&status)["live_state"], json!(NEEDS_ADMINISTRATOR));
+            assert_eq!(value(&status)["live_state"], json!(state));
         }
     }
 
@@ -394,8 +409,13 @@ mod tests {
         );
         assert_eq!(
             status.line(),
-            "daifuku not installed, daemon not running, no logon task, no ProgramData folder; fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: daifuku status"
+            "daifuku not installed, daemon not running, no logon task, no ProgramData folder; Daifuku is not installed: double-click daifuku.exe to install it"
         );
+        // Any other command says it too, but not of a daemon that is busy.
+        use std::io::ErrorKind::{NotFound, TimedOut};
+        assert_eq!(absent(NotFound, || false), Some(NOT_INSTALLED));
+        assert_eq!(absent(NotFound, || true), None);
+        assert_eq!(absent(TimedOut, || false), None);
     }
 
     #[test]
@@ -440,7 +460,7 @@ mod tests {
         assert_eq!(
             status.line(),
             format!(
-                "daifuku 0.1.2 installed, daemon running, logon task registered, config valid ({FILE}); fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin)) and run: daifuku status"
+                "daifuku 0.1.2 installed, daemon running, logon task registered, config valid ({FILE}); fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status"
             )
         );
         let unknown = gather(
