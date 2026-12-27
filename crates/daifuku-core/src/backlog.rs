@@ -51,9 +51,10 @@ impl Task {
 }
 
 /// Every task in a backlog's text, in the order the file has them, which is
-/// the order they are handed out in.
+/// the order they are handed out in. A byte order mark is skipped.
 #[must_use]
 pub fn parse(text: &str) -> Vec<Task> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut open: Option<(char, usize)> = None;
     let mut comment = false;
     let mut tasks = Vec::new();
@@ -299,6 +300,26 @@ Steps and sources.
         );
         let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["A1"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        let tasks =
+            parse("\u{feff}### A1. x | owner: | status: open\n### A2. y | owner: | status: open\n");
+        let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A1", "A2"]);
+        assert!(parse("\u{feff}```\n### X1. Example | status: open\n").is_empty());
+        assert!(parse("\u{feff}").is_empty());
+        assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn a_byte_order_mark_past_the_start_is_text() {
+        assert!(parse("\u{feff}\u{feff}### A1. x | owner: | status: open\n").is_empty());
+        let tasks =
+            parse("### A1. x\u{feff}y | owner: | status: open\n\u{feff}### A2. z | status: open\n");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "x\u{feff}y");
     }
 
     #[test]
