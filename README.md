@@ -306,7 +306,8 @@ config, logs and saved state. While another user of the PC still has Daifuku,
 it takes out only your part, the daemon, logon task and hooks, and the last
 one to uninstall removes the program. From an administrator terminal,
 `daifuku uninstall` does the same, and `daifuku uninstall --purge` removes
-those too, except the config the others share.
+those too, except the config the others share. While Daifuku runs on your
+desktop, uninstall it there: over SSH it refuses and removes nothing.
 `daifuku uninstall --dry-run`, with `--purge` or without, lists what it would
 remove. The downloaded `daifuku.exe`, or the folder you extracted a zip into,
 can be deleted at any time.

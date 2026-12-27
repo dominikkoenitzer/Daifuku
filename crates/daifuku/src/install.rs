@@ -1245,6 +1245,9 @@ fn uninstall_notes(facts: &Facts) -> Vec<String> {
     if !facts.elevated {
         notes.push("the real `daifuku uninstall` needs an administrator terminal".into());
     }
+    if daemon_out_of_reach() {
+        notes.push("the real `daifuku uninstall` refuses here: Daifuku runs on the desktop you are signed in to, where this terminal cannot stop it".into());
+    }
     notes.extend(account_hooks_warning(facts));
     notes
 }
@@ -1358,6 +1361,32 @@ const INSTALL_NEEDS: &str = "installing needs administrator rights: double-click
 
 /// [`INSTALL_NEEDS`] for uninstall.
 const UNINSTALL_NEEDS: &str = "uninstalling needs administrator rights: uninstall Daifuku in Settings > Apps > Installed apps, which asks Windows for them, or run this in an administrator terminal (press Win+X and choose Terminal (Admin), or Windows PowerShell (Admin) on Windows 10)";
+
+/// What uninstall says when [`daemon_out_of_reach`] finds one.
+const ON_THE_DESKTOP: &str = "Daifuku runs on the desktop you are signed in to, where this terminal cannot stop it, as over SSH. Nothing was removed: uninstall from an administrator terminal on that desktop, or sign out there first";
+
+/// Whether a daemon of this user runs in another Windows session. Its pipes
+/// carry that session's number, so no request to stop reaches it from here,
+/// and an uninstall would leave it running without its files.
+fn daemon_out_of_reach() -> bool {
+    let here = process::session();
+    local::daemon_in(
+        process::snapshot()
+            .values()
+            .map(|p| (p.pid, p.name.as_str())),
+        |pid| {
+            out_of_reach(process::session_of(pid), here, || {
+                process::runs_as_this_user(pid)
+            })
+        },
+    )
+}
+
+/// Whether a daemon in `session` is out of reach from the session `here` and
+/// this user's, which `mine` says. Another user's stays theirs to run.
+fn out_of_reach(session: Option<u32>, here: u32, mine: impl FnOnce() -> Option<bool>) -> bool {
+    session.is_some_and(|s| s != here) && mine() == Some(true)
+}
 
 /// What [`refuse_another_account`] says, ending in `fix`.
 fn another_account(fix: &str) -> String {
@@ -1698,6 +1727,9 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
         bail!("{UNINSTALL_NEEDS}");
     }
     refuse_another_account("remove Daifuku signed in as the account that installed it")?;
+    if daemon_out_of_reach() {
+        bail!("{ON_THE_DESKTOP}");
+    }
     let facts = Facts::gather()?;
     // No hook starts the daemon again from the folder being removed.
     let installing = setup::installing();
@@ -4707,6 +4739,17 @@ mod tests {
             "{refused}"
         );
         assert!(refused.ends_with(": FIX"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_daemon_of_this_user_in_another_session_is_out_of_reach() {
+        assert!(out_of_reach(Some(1), 0, || Some(true)));
+        // The one here gets the request to stop.
+        assert!(!out_of_reach(Some(1), 1, || Some(true)));
+        // Another user's keeps running, and nothing says whose one is.
+        assert!(!out_of_reach(Some(2), 0, || Some(false)));
+        assert!(!out_of_reach(Some(2), 0, || None));
+        assert!(!out_of_reach(None, 0, || Some(true)));
     }
 
     #[test]
