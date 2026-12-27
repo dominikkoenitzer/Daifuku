@@ -6,8 +6,8 @@ exactly one JSON document on standard output and nothing else there, errors
 included, so a script or an assistant can read every answer the same way.
 `daifuku events --follow --json` is the one that goes on: it prints one
 document per line, an event each, until it is stopped or fails.
-`install` and `uninstall` take it only with `--dry-run`; the hidden commands
-do not take it.
+`install` and `uninstall` take it only with `--dry-run`; `group`, `heavy`,
+`status-line` and the hidden commands do not take it.
 
 Characters past ASCII are written as `\u` escapes, so a script reads the
 same text in whatever code page its shell decodes the output in.
@@ -90,6 +90,7 @@ runs.
       "transcript_path": "C:\\src\\transcripts\\0e9b6c1a-3f42-4a8e-9a77-2b1c5d6e7f80.jsonl"
     }
   ],
+  "peers": [],
   "terminals": [
     { "window": 1050190, "label": "agents 1", "agent": true },
     {
@@ -103,8 +104,8 @@ runs.
     "account": "work",
     "folder": "C:\\Users\\you\\.claude-work",
     "age_seconds": 125,
-    "five_hour": { "used": 80, "resets_at": 1792548000, "resets_in_seconds": 3720, "pace": 3 },
-    "seven_day": { "used": 35, "resets_at": 1792839600, "resets_in_seconds": 274000, "pace": -12 },
+    "five_hour": { "used": 80, "resets_at": 1792548000, "resets_in_seconds": 3720, "pace": 1 },
+    "seven_day": { "used": 35, "resets_at": 1792839600, "resets_in_seconds": 295320, "pace": -16 },
     "warn": 77,
     "warning": true
   }]
@@ -170,8 +171,9 @@ and `usage` are empty.
 ```
 
 `window` is the new terminal's window handle, as `status` lists it. `label`
-is left out when none was given. `fleet` and `cell` say which fleet's grid
-it took a cell of, counted from 1: with `--cell`, or without any of
+is left out when none was given and the session it resumes has none.
+`fleet` and `cell` say which fleet's grid it took a cell of, counted from 1:
+with `--cell`, or without any of
 `--cell`, `--monitor` and `--area` while that fleet is open and has a free
 cell. Otherwise `monitor` and `area` say where it went instead: `monitor` is
 the device name of the monitor, and `area` the part of it the terminal
@@ -390,7 +392,7 @@ Fleets, agents and hotkeys come only from the daemon, so they are not in it;
 | `logon_task` | boolean | Whether this user's logon task is registered, or the one task earlier installs shared runs for this user. |
 | `config` | string or null | The config file, which need not exist; `null` when there is no ProgramData folder. |
 | `config_exists` | boolean | Whether the config file exists. Without one the defaults apply. |
-| `config_valid` | boolean | Whether the daemon would load it, read the way `config validate` reads it; `true` when there is no file. |
+| `config_valid` | boolean | Whether the daemon would load it, read the way `config validate` reads it; `true` when there is no file, `false` when there is no ProgramData folder. |
 | `config_error` | string or null | What is wrong with the config, on one line; `null` when it is valid. |
 | `live_state` | string | `"not_running"` when Daifuku is installed, the config asks for an ordinary daemon and none answers: none runs, and the next `daifuku` command or agent hook starts it, or it is starting or stopping. Also when Daifuku is not installed (`installed` is `false`) and no daemon runs; `message` then says how to install it. Otherwise `"needs_administrator_terminal"`: fleets, agents and hotkeys need an administrator terminal. |
 | `message` | string | The same for a person, ending in the command to run. |
