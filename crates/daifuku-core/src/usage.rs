@@ -356,6 +356,10 @@ mod tests {
             limits(r#"{"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":-3}}}"#)
                 .is_empty()
         );
+        assert!(
+            limits(r#"{"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":0}}}"#)
+                .is_empty()
+        );
         assert!(Limits::from_status_line("not json".as_bytes()).is_err());
     }
 
@@ -609,6 +613,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_moved_by_half_the_window_is_a_new_window() {
+        let end = 1_000_000;
+        assert_eq!(
+            watched(
+                &[],
+                &[
+                    (60, end, end - 7200),
+                    (10, end + FIVE_HOURS / 2, end - 7100)
+                ]
+            ),
+            vec![None, Some(Change::Reset { used: Some(10) })]
+        );
+    }
+
+    #[test]
+    fn a_reset_is_told_once_when_the_reset_time_moves_a_little() {
+        let end = 1_000_000;
+        assert_eq!(
+            watched(
+                &[],
+                &[
+                    (60, end, end - 10),
+                    (60, end, end + 1),
+                    (60, end + 5, end + 2),
+                    (60, end + 5, end + 6),
+                ]
+            ),
+            vec![None, Some(Change::Reset { used: None }), None, None]
+        );
+    }
+
+    #[test]
     fn a_window_is_told_once_when_it_reaches_its_stop() {
         let end = 1_000_000;
         let changes = watched(
@@ -629,6 +665,17 @@ mod tests {
                 }),
                 None
             ]
+        );
+        assert_eq!(
+            watched(
+                &stop_rules(),
+                &[(70, end, end - 7200), (75, end, end - 7100)]
+            )[1],
+            Some(Change::Limit {
+                used: 75,
+                share: 75
+            }),
+            "exactly the share stops"
         );
         // Without rules nothing stops.
         assert!(

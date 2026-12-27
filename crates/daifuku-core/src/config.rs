@@ -35,6 +35,11 @@ pub const SITE: &str = "https://portfolio-izanagi.vercel.app/get/daifuku";
 /// read, on any monitor sold today.
 pub const MAX_FLEET: u32 = 16;
 
+/// How `"elevated": true` takes effect once it stands in a config its user
+/// may write: any program of theirs could have put it there, so one install
+/// locks the file and only the next trusts it.
+pub const TWO_INSTALLS: &str = "run `daifuku install` twice from an administrator terminal: the first locks the config, the second, once you have looked through it, starts the elevated daemon";
+
 /// The whole config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -83,7 +88,7 @@ impl Default for Config {
 /// folders, so one fleet can work on one subscription and the next on
 /// another.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Account {
     /// Claude Code's folder, which it takes from `CLAUDE_CONFIG_DIR`. Left
     /// out, Claude Code uses its own, `.claude` in your profile.
@@ -111,7 +116,7 @@ pub struct Account {
 /// One rule for when an account's fleets get no more tasks, such as
 /// `{ "share": 75, "days": "mon-fri", "hours": "9-17" }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct StopAt {
     /// No task is handed out once this share of the window is used, in
     /// percent, 1 to 100.
@@ -263,7 +268,7 @@ impl Account {
 
 /// The status border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Border {
     /// Draw status borders at all.
     pub enabled: bool,
@@ -382,7 +387,7 @@ impl Palette {
 /// Colours of your own, as the file writes them. Each one is optional, so
 /// overriding one state keeps the palette's colour for the other three.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct OwnColours {
     /// Thinking and calling tools.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,7 +436,7 @@ impl StateColours {
 
 /// Keys that act on whatever fleets are open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Hotkeys {
     /// Focus the terminal that has waited longest for you.
     pub next_waiting: Option<HotkeyText>,
@@ -458,7 +463,7 @@ impl Default for Hotkeys {
 
 /// One fleet: a set of terminals opened and arranged together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Fleet {
     /// The name `daifuku open <name>` takes. Unique.
     pub name: String,
@@ -991,19 +996,19 @@ impl JsonSchema for Colour {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigError {
     /// Not JSON, or JSON of the wrong shape.
-    #[error("the config is not valid: {0}")]
+    #[error("the config is not valid: {}", one_line(.0))]
     Parse(String),
     /// A colour that is not `#rrggbb`.
-    #[error("`{0}` is not a colour, write it as #rrggbb")]
+    #[error("`{}` is not a colour, write it as #rrggbb", one_line(.0))]
     Colour(String),
     /// Two fleets with one name.
-    #[error("two fleets are called `{0}`")]
+    #[error("two fleets are called `{}`", one_line(.0))]
     DuplicateFleet(String),
     /// A fleet with no name.
     #[error("a fleet needs a name")]
     UnnamedFleet,
     /// A count outside 1 to 16.
-    #[error("fleet `{name}` asks for {count} terminals, the range is 1 to {MAX_FLEET}")]
+    #[error("fleet `{}` asks for {count} terminals, the range is 1 to {MAX_FLEET}", one_line(.name))]
     Count {
         /// The fleet.
         name: String,
@@ -1012,7 +1017,9 @@ pub enum ConfigError {
     },
     /// A monitor that is neither a keyword nor a device name.
     #[error(
-        "fleet `{name}`: monitor `{text}` is not portrait, landscape, primary, secondary, cursor or a device name such as \\\\.\\DISPLAY2"
+        "fleet `{}`: monitor `{}` is not portrait, landscape, primary, secondary, cursor or a device name such as \\\\.\\DISPLAY2",
+        one_line(.name),
+        one_line(.text)
     )]
     Monitor {
         /// The fleet.
@@ -1022,11 +1029,12 @@ pub enum ConfigError {
     },
     /// An area name that is not one of the halves or `full`.
     #[error(
-        "`{0}` is not an area, write full, left, right, top, bottom or {{ \"x\", \"y\", \"width\", \"height\" }}"
+        "`{}` is not an area, write full, left, right, top, bottom or {{ \"x\", \"y\", \"width\", \"height\" }}",
+        one_line(.0)
     )]
     AreaName(String),
     /// An area that does not fit on its monitor.
-    #[error("fleet `{name}`: area {reason}")]
+    #[error("fleet `{}`: area {}", one_line(.name), one_line(.reason))]
     Area {
         /// The fleet.
         name: String,
@@ -1036,16 +1044,18 @@ pub enum ConfigError {
     /// A priority for a fleet whose terminals run no command, so no group
     /// to run at it.
     #[error(
-        "fleet `{0}` has a priority but no command: a priority applies to the command a terminal runs"
+        "fleet `{}` has a priority but no command: a priority applies to the command a terminal runs",
+        one_line(.0)
     )]
     PriorityWithoutCommand(String),
     /// A fleet that resumes sessions but runs no command to resume them in.
     #[error(
-        "fleet `{0}` resumes sessions but has no command: a session resumes in the command a terminal runs"
+        "fleet `{}` resumes sessions but has no command: a session resumes in the command a terminal runs",
+        one_line(.0)
     )]
     ResumeWithoutCommand(String),
     /// A hotkey that does not parse.
-    #[error("hotkey `{text}`: {reason}")]
+    #[error("hotkey `{}`: {}", one_line(.text), one_line(.reason))]
     Hotkey {
         /// As written.
         text: String,
@@ -1053,7 +1063,7 @@ pub enum ConfigError {
         reason: String,
     },
     /// One combination bound twice.
-    #[error("`{key}` is bound twice, by {first} and {second}")]
+    #[error("`{}` is bound twice, by {} and {}", one_line(.key), one_line(.first), one_line(.second))]
     DuplicateHotkey {
         /// The combination, as Daifuku spells it.
         key: String,
@@ -1064,7 +1074,7 @@ pub enum ConfigError {
     },
     /// A fleet to open with another that is not in the file, or is that
     /// fleet itself.
-    #[error("fleet `{name}` opens `{other}` with it, which is {reason}")]
+    #[error("fleet `{}` opens `{}` with it, which is {reason}", one_line(.name), one_line(.other))]
     With {
         /// The fleet.
         name: String,
@@ -1077,7 +1087,7 @@ pub enum ConfigError {
     #[error("{0}")]
     Size(String),
     /// A fleet's account that is not under `accounts`.
-    #[error("fleet `{name}` signs in with account `{account}`, which is not under accounts")]
+    #[error("fleet `{}` signs in with account `{}`, which is not under accounts", one_line(.name), one_line(.account))]
     UnknownAccount {
         /// The fleet.
         name: String,
@@ -1086,18 +1096,24 @@ pub enum ConfigError {
     },
     /// A fleet's backlog that is not a full path.
     #[error(
-        "fleet `{0}`: backlog is not a full path, write it from the drive, such as C:\\work\\BACKLOG.md"
+        "fleet `{}`: backlog is not a full path, write it from the drive, such as C:\\work\\BACKLOG.md",
+        one_line(.0)
     )]
     Backlog(String),
     /// An account that cannot be told apart from another, names no folder,
     /// or names one that is not a full path.
-    #[error("account `{name}`: {reason}")]
+    #[error("account `{}`: {}", one_line(.name), one_line(.reason))]
     Account {
         /// The account.
         name: String,
         /// What is wrong with it.
         reason: String,
     },
+}
+
+/// Text from the file as an error echoes it, with a line break written the way the file writes it.
+fn one_line(text: &str) -> String {
+    text.replace('\n', "\\n").replace('\r', "\\r")
 }
 
 /// A config file's bytes as text: UTF-8, or UTF-16 when the file starts with
@@ -1293,6 +1309,8 @@ fn plain_value(got: &str) -> String {
             .to_owned()
         })
 }
+
+object_only!(Account, StopAt, Border, OwnColours, Hotkeys, Fleet);
 
 /// A config's top level, an object only: a derived struct reads `[]` as the default config.
 struct TopLevel(Config);
@@ -1755,6 +1773,15 @@ mod tests {
     }
 
     #[test]
+    fn the_defaults_are_the_documented_ones() {
+        let c = Config::default();
+        assert!(!c.sound && !c.elevated);
+        assert!(c.border.enabled && c.border.pulse && c.border.state_widths);
+        let f = &c.fleets[0];
+        assert!(!f.admin && !f.no_profile && !f.resume);
+    }
+
+    #[test]
     fn a_list_at_the_top_is_refused_as_the_wrong_type() {
         for text in ["[]", "[ ]", "\n  [\n  ]\n", r#"["x"]"#, r#"[{"name":"a"}]"#] {
             let e = Config::from_json(text).unwrap_err();
@@ -2010,6 +2037,12 @@ mod tests {
                 Err(ConfigError::Count { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_fleet_takes_up_to_16_terminals() {
+        let text = r#"{"fleets":[{"name":"a","count":16}]}"#;
+        assert_eq!(Config::from_json(text).unwrap().fleets[0].count, 16);
     }
 
     #[test]
@@ -2523,6 +2556,21 @@ mod tests {
     }
 
     #[test]
+    fn a_width_of_0_draws_as_1() {
+        for state_widths in [false, true] {
+            let zero = Border {
+                width: 0,
+                state_widths,
+                ..Border::default()
+            };
+            let one = Border { width: 1, ..zero };
+            for &s in &AgentState::ALL {
+                assert_eq!(zero.width_for(s), one.width_for(s), "{s:?}, {state_widths}");
+            }
+        }
+    }
+
+    #[test]
     fn palettes_keep_four_distinct_colours_and_your_own_win() {
         for p in [Palette::Catppuccin, Palette::Colorblind] {
             let c = p.colours();
@@ -2736,6 +2784,33 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_rule_takes_both_ends_of_its_ranges() {
+        let rule = |json: &str| serde_json::from_str::<StopAt>(json).unwrap().problem();
+        assert_eq!(rule(r#"{"share":100,"last_minutes":10080}"#), None);
+        assert_eq!(rule(r#"{"share":1,"last_minutes":1}"#), None);
+    }
+
+    #[test]
+    fn day_names_are_taken_in_any_case() {
+        let rule = |json: &str| serde_json::from_str::<StopAt>(json).unwrap();
+        let weekend = rule(r#"{"share":50,"days":"Sat-SUN"}"#);
+        assert_eq!(weekend.problem(), None);
+        let five = LimitWindow::FiveHour;
+        assert!(weekend.holds(five, 1_000_000 + 7200, at(6, 10)));
+        assert!(!weekend.holds(five, 1_000_000 + 7200, at(4, 10)));
+    }
+
+    #[test]
+    fn a_warning_takes_a_share_of_100() {
+        let folder = if cfg!(windows) { r"C:\\a" } else { "/a" };
+        let text = format!(r#"{{"accounts":{{"work":{{"claude":"{folder}","warn":100}}}}}}"#);
+        assert_eq!(
+            Config::from_json(&text).unwrap().accounts["work"].warn,
+            Some(100)
+        );
+    }
+
+    #[test]
     fn hours_take_digits_only() {
         for text in ["+8-18", "8-+18", "+8-+18", " +8 - 18"] {
             let e = hour_span(text).unwrap_err();
@@ -2782,6 +2857,7 @@ mod tests {
         assert!(!work.holds(five, reset, at(5, 10)));
         assert!(!work.holds(LimitWindow::SevenDay, reset, at(0, 10)));
         let night = rule(r#"{"share":50,"days":"sat,sun","hours":"22-6"}"#);
+        assert!(night.holds(five, reset, at(6, 22)));
         assert!(night.holds(five, reset, at(6, 23)));
         assert!(night.holds(five, reset, at(5, 5)));
         assert!(!night.holds(five, reset, at(5, 6)));

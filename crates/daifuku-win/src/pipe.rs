@@ -15,8 +15,8 @@
 //!
 //! Both are created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a process that
 //! grabbed the name first makes the daemon fail loudly instead of sharing it,
-//! and the control client checks before it sends anything that whoever
-//! answers is elevated or runs as the same account as the client.
+//! and a client checks before it sends anything that whoever answers is
+//! elevated or runs as the same account as the client.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -82,9 +82,10 @@ impl Pipe {
     ///
     /// - Hook: full access for SYSTEM and Administrators, read and write for
     ///   the signed-in user alone, by their SID (another person signed in at
-    ///   the same time is not let in), and a medium no-write-up label. For a
-    ///   pipe,
-    ///   generic write includes the right to create server instances, so the
+    ///   the same time is not let in), and a medium label that keeps
+    ///   processes below it from opening the pipe at all: one that could only
+    ///   read would still take an instance. For a pipe, generic write
+    ///   includes the right to create server instances, so the
     ///   elevated daemon grants the user `FILE_GENERIC_READ` and
     ///   `FILE_WRITE_DATA` only (`0x12008b`): otherwise any of the user's
     ///   processes could add a server of its own and collect hook lines. A
@@ -105,19 +106,23 @@ impl Pipe {
         };
         match (self, elevated) {
             (Self::Hook, true) => format!(
-                "D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NW;;;ME)",
+                "D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NWNRNX;;;ME)",
                 user("0x12008b")
             ),
             (Self::Hook | Self::Control, false) => {
-                format!("D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NW;;;ME)", user("GRGW"))
+                format!(
+                    "D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NWNRNX;;;ME)",
+                    user("GRGW")
+                )
             }
             (Self::Control, true) => "D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)".to_owned(),
         }
     }
 }
 
-/// What the control client says of a server it will not talk to.
-pub const NOT_THE_DAEMON: &str = "the process answering on Daifuku's control pipe is neither an elevated daemon nor one of yours";
+/// What a client says of a server it will not talk to.
+pub const NOT_THE_DAEMON: &str =
+    "the process answering on Daifuku's pipe is neither an elevated daemon nor one of yours";
 
 /// One server instance of a pipe. The daemon creates a few per pipe, one
 /// thread each, and every thread loops on [`Instance::accept`].
@@ -493,27 +498,38 @@ impl Drop for Connection<'_> {
 ///
 /// # Errors
 ///
-/// When no daemon is listening, the control server is neither elevated nor
-/// this user's, or the exchange fails.
+/// When no daemon is listening, the server is neither elevated nor this
+/// user's, or the exchange fails.
 pub fn send(pipe: Pipe, line: &str, wait: Duration) -> io::Result<Option<String>> {
     send_to(&pipe.name(), pipe, line, wait)
 }
 
+/// [`send`] on the control pipe, for a caller with only `answer` left for
+/// the reply. The daemon bounds its commands, but not one that hangs.
+///
+/// # Errors
+///
+/// As [`send`], and with [`io::ErrorKind::TimedOut`] past `answer`.
+pub fn request(line: &str, wait: Duration, answer: Duration) -> io::Result<String> {
+    let handle = open(trusted_server, &Pipe::Control.name(), Pipe::Control, wait)?;
+    exchange(raw(&handle), raw(&event()?), line, wait, Some(answer))
+}
+
 fn send_to(name: &str, pipe: Pipe, line: &str, wait: Duration) -> io::Result<Option<String>> {
-    // The hook asks for exactly what its access list grants the user.
-    let access = match pipe {
-        Pipe::Hook => FILE_WRITE_DATA.0,
-        Pipe::Control => GENERIC_READ.0 | GENERIC_WRITE.0,
-    };
+    send_if(trusted_server, name, pipe, line, wait)
+}
+
+/// [`send`], to a server whose process id `trusted` accepts.
+fn send_if(
+    trusted: impl Fn(u32) -> bool,
+    name: &str,
+    pipe: Pipe,
+    line: &str,
+    wait: Duration,
+) -> io::Result<Option<String>> {
     let deadline = Instant::now() + wait;
-    let handle = connect(name, access, deadline)?;
+    let handle = open(trusted, name, pipe, wait)?;
     let h = raw(&handle);
-    if pipe == Pipe::Control && !trusted_server(server_of(h)) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            NOT_THE_DAEMON,
-        ));
-    }
     let event = event()?;
     if pipe == Pipe::Hook {
         // A server that never reads, such as one that took the name while no
@@ -525,7 +541,28 @@ fn send_to(name: &str, pipe: Pipe, line: &str, wait: Duration) -> io::Result<Opt
         wait_until_read(h, deadline);
         return Ok(None);
     }
-    exchange(h, raw(&event), line, wait).map(Some)
+    exchange(h, raw(&event), line, wait, None).map(Some)
+}
+
+/// Connects to `name` within `wait`, to a server that `trusted` accepts.
+fn open(
+    trusted: impl Fn(u32) -> bool,
+    name: &str,
+    pipe: Pipe,
+    wait: Duration,
+) -> io::Result<OwnedHandle> {
+    // The hook asks for exactly what its access list grants the user.
+    let access = match pipe {
+        Pipe::Hook => FILE_WRITE_DATA.0,
+        Pipe::Control => GENERIC_READ.0 | GENERIC_WRITE.0,
+    };
+    let handle = connect(name, access, Instant::now() + wait)?;
+    // A hook's line names folders, tools and questions, so it is held back
+    // from a stranger as a command is.
+    if !trusted(server_of(raw(&handle))) {
+        return Err(stranger());
+    }
+    Ok(handle)
 }
 
 /// Sends one hook line and reads the daemon's one-line answer: `wait` for a
@@ -552,10 +589,7 @@ fn ask_at(name: &str, line: &str, wait: Duration, answer: Duration) -> io::Resul
     )?;
     let h = raw(&handle);
     if !trusted_server(server_of(h)) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the process answering on Daifuku's hook pipe is neither an elevated daemon nor one of yours",
-        ));
+        return Err(stranger());
     }
     let event = event()?;
     write_all(h, raw(&event), line.as_bytes(), Some(Instant::now() + wait))?;
@@ -628,23 +662,35 @@ fn connect(name: &str, access: u32, deadline: Instant) -> io::Result<OwnedHandle
 }
 
 /// Writes `line` to the daemon within `wait`, so a server that never reads
-/// cannot hold the write, and reads its reply, which the daemon bounds. A
+/// cannot hold the write, and reads its reply, which the daemon bounds, and
+/// `answer` when it is given. A
 /// daemon that closes its end before it reads the line stopped before it
 /// answered, as one that closes it mid-reply.
-fn exchange(handle: HANDLE, event: HANDLE, line: &str, wait: Duration) -> io::Result<String> {
+fn exchange(
+    handle: HANDLE,
+    event: HANDLE,
+    line: &str,
+    wait: Duration,
+    answer: Option<Duration>,
+) -> io::Result<String> {
     write_all(handle, event, line.as_bytes(), Some(Instant::now() + wait)).map_err(|e| {
         match os_error(&e) {
             Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => stopped(),
             _ => e,
         }
     })?;
-    read_reply(handle, event)
+    read_reply(handle, event, answer.map(|a| Instant::now() + a))
 }
 
-/// Whether the control client may talk to process `server`: an elevated one,
+/// Another account's process answers on the pipe.
+fn stranger() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, NOT_THE_DAEMON)
+}
+
+/// Whether a client may talk to process `server`: an elevated one,
 /// which only an administrator could have started, or one of this same
-/// account, which can do nothing with a request the account could not do
-/// itself. Another user's process is turned away.
+/// account, which can do nothing with a request, and learn nothing from a hook,
+/// that the account could not itself. Another user's process is turned away.
 fn trusted_server(server: u32) -> bool {
     process::is_elevated(server) == Some(true) || process::runs_as_this_user(server) == Some(true)
 }
@@ -652,8 +698,8 @@ fn trusted_server(server: u32) -> bool {
 /// Reads the daemon's reply, which is one whole line. A line cut short means
 /// the daemon exited while it answered: a broken pipe ends a read as the end
 /// of the line does, and what came before it is not a reply.
-fn read_reply(handle: HANDLE, event: HANDLE) -> io::Result<String> {
-    let reply = read_line(handle, event, None, MAX_REPLY)?;
+fn read_reply(handle: HANDLE, event: HANDLE, deadline: Option<Instant>) -> io::Result<String> {
+    let reply = read_line(handle, event, deadline, MAX_REPLY)?;
     if !reply.ends_with('\n') {
         return Err(stopped());
     }
@@ -721,7 +767,7 @@ mod tests {
         let sid = crate::setup::user_sid().unwrap();
         assert_eq!(
             sddl,
-            &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})S:(ML;;NW;;;ME)")
+            &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})S:(ML;;NWNRNX;;;ME)")
         );
         // Not every interactive or signed-in user, nor everyone.
         assert!(!sddl.contains(";IU)") && !sddl.contains(";AU)") && !sddl.contains(";WD)"));
@@ -735,10 +781,10 @@ mod tests {
         assert!(sddl.contains(&format!("(A;;0x12008b;;;{sid})")));
         // Not every interactive user: only this one.
         assert!(!sddl.contains(";IU)"));
-        assert!(sddl.contains("ML;;NW;;;ME"));
+        assert!(sddl.contains("ML;;NWNRNX;;;ME"));
         // No execute, no delete, no ownership for the user.
         assert!(!sddl.contains(";GA;;;IU)"));
-        assert!(&Pipe::Hook.sddl(false).contains("ML;;NW;;;ME"));
+        assert!(&Pipe::Hook.sddl(false).contains("ML;;NWNRNX;;;ME"));
     }
 
     #[test]
@@ -772,6 +818,24 @@ mod tests {
             panic!("an ordinary process added a server instance");
         };
         assert_eq!(os_error(&e), Some(ERROR_ACCESS_DENIED.0));
+    }
+
+    /// One that opened the control pipe only to read would hold it, and with
+    /// it every command, until the daemon hangs up.
+    #[test]
+    fn a_process_below_medium_integrity_opens_neither_pipe() {
+        use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        for pipe in [Pipe::Hook, Pipe::Control] {
+            for access in [FILE_WRITE_DATA.0, GENERIC_READ.0, FILE_READ_ATTRIBUTES.0] {
+                let name = private_name();
+                let _held = create(&name, &pipe.sddl(false), true, 1).unwrap();
+                let open = || connect(&name, access, Instant::now() + Duration::from_millis(50));
+                let low = crate::test_support::as_low_integrity(open);
+                assert!(low.is_err(), "{pipe:?} with {access:#x}");
+                let ordinary = crate::test_support::as_ordinary_user(open);
+                assert!(ordinary.is_ok(), "{pipe:?} with {access:#x}: {ordinary:?}");
+            }
+        }
     }
 
     #[test]
@@ -847,6 +911,37 @@ mod tests {
         assert_eq!(e.to_string(), "Daifuku stopped before it answered");
     }
 
+    /// A daemon that hangs over a command would hold `daifuku wait` past its
+    /// `--timeout`.
+    #[test]
+    fn a_reply_with_a_deadline_is_not_waited_for_past_it() {
+        let name = private_name();
+        let mut instance = instances_at(&name, &Pipe::Control.sddl(false), 1)
+            .unwrap()
+            .remove(0);
+        let (done, hold) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let mut connection = instance.accept().unwrap();
+            let line = connection.read_line(Duration::from_secs(2));
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+            line.unwrap()
+        });
+        let wait = Duration::from_secs(2);
+        let client = open(trusted_server, &name, Pipe::Control, wait).unwrap();
+        let start = Instant::now();
+        let reply = exchange(
+            raw(&client),
+            raw(&event().unwrap()),
+            "{}\n",
+            wait,
+            Some(Duration::from_millis(300)),
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        done.send(()).unwrap();
+        assert_eq!(server.join().unwrap(), "{}\n");
+    }
+
     #[test]
     fn a_control_server_of_another_account_is_not_answered() {
         // The System process runs as SYSTEM, not elevated as this user is.
@@ -856,6 +951,37 @@ mod tests {
             assert!(!trusted_server(4));
         }
         assert!(!trusted_server(u32::MAX));
+    }
+
+    /// Another user signed in to the same PC can take the name while no
+    /// daemon runs. Neither pipe's client gives such a server a word.
+    #[test]
+    fn a_stranger_who_took_the_name_is_told_nothing() {
+        for (pipe, wait) in [
+            (Pipe::Hook, Duration::from_millis(500)),
+            (Pipe::Control, Duration::from_secs(2)),
+        ] {
+            let name = private_name();
+            let mut instance = instances_at(&name, &pipe.sddl(false), 1).unwrap().remove(0);
+            let server = std::thread::spawn(move || {
+                instance
+                    .accept()
+                    .unwrap()
+                    .read_line(Duration::from_secs(1))
+                    .unwrap_or_default()
+            });
+            let asked = std::cell::Cell::new(0);
+            let stranger = |server| {
+                asked.set(server);
+                false
+            };
+            let sent = send_if(stranger, &name, pipe, "{\"cwd\":\"x\"}\n", wait);
+            let e = sent.unwrap_err();
+            assert_eq!(asked.get(), process::current(), "the server is known");
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{pipe:?}: {e}");
+            assert_eq!(e.to_string(), NOT_THE_DAEMON);
+            assert_eq!(server.join().unwrap(), "", "{pipe:?}");
+        }
     }
 
     /// A hook that asks for a task holds its instance until the answer comes.
@@ -1030,7 +1156,7 @@ mod tests {
             // The daemon exits: its end is closed, and the client reads what
             // was written and then a broken pipe.
             drop(server);
-            let reply = read_reply(raw(&client), raw(&event().unwrap()));
+            let reply = read_reply(raw(&client), raw(&event().unwrap()), None);
             if whole {
                 assert_eq!(reply.unwrap(), sent);
             } else {
@@ -1053,7 +1179,7 @@ mod tests {
                 let written = event().unwrap();
                 write_all(raw(&server), raw(&written), sent.as_bytes(), None).unwrap();
             });
-            read_reply(raw(&client), raw(&event().unwrap()))
+            read_reply(raw(&client), raw(&event().unwrap()), None)
         });
         assert_eq!(reply.unwrap(), sent);
     }
@@ -1067,7 +1193,7 @@ mod tests {
         // The daemon exits before it reads the request.
         drop(server);
         let wait = Duration::from_secs(1);
-        let e = exchange(raw(&client), raw(&event().unwrap()), "{}\n", wait).unwrap_err();
+        let e = exchange(raw(&client), raw(&event().unwrap()), "{}\n", wait, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
         assert_eq!(e.to_string(), "Daifuku stopped before it answered");
     }

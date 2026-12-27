@@ -9,8 +9,8 @@
 //!
 //! The id runs up to the first full stop. A task is open while no owner is
 //! written and its status starts with `open`, and finished once its status
-//! starts with `done` or `closed`. Headings inside fenced code are text, not
-//! tasks. Daifuku only reads the file: the agent a
+//! starts with `done` or `closed`. Headings inside fenced code or an HTML
+//! comment are text, not tasks. Daifuku only reads the file: the agent a
 //! task is handed to reads its text there, and writes its own name and
 //! status in as it works.
 
@@ -51,13 +51,17 @@ impl Task {
 }
 
 /// Every task in a backlog's text, in the order the file has them, which is
-/// the order they are handed out in.
+/// the order they are handed out in. A byte order mark is skipped.
 #[must_use]
 pub fn parse(text: &str) -> Vec<Task> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut open: Option<(char, usize)> = None;
+    let mut comment = false;
     let mut tasks = Vec::new();
     for line in text.lines() {
-        if let Some((mark, length, bare)) = fence(line) {
+        if comment || (open.is_none() && opens_comment(line)) {
+            comment = !line.contains("-->");
+        } else if let Some((mark, length, bare)) = fence(line) {
             match open {
                 None => open = Some((mark, length)),
                 Some((m, l)) if m == mark && length >= l && bare => open = None,
@@ -68,6 +72,12 @@ pub fn parse(text: &str) -> Vec<Task> {
         }
     }
     tasks
+}
+
+/// Whether a line starts an HTML comment, which goes on until `-->`.
+fn opens_comment(line: &str) -> bool {
+    let rest = line.trim_start_matches(' ');
+    line.len() - rest.len() <= 3 && rest.starts_with("<!--")
 }
 
 /// The fence a line opens or closes code with: its character, how many,
@@ -168,6 +178,20 @@ mod tests {
         assert_eq!(tasks.len(), 4, "every heading still parses");
         assert_eq!(repeated_ids(&tasks), ["A1"]);
         assert!(repeated_ids(&tasks[..2]).is_empty());
+    }
+
+    #[test]
+    fn a_task_in_an_html_comment_is_not_one() {
+        let ids = |text: &str| {
+            let tasks = parse(text);
+            tasks.into_iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        let text = "<!--\n### A1. Example | status: open\n```\n-->\n### A2. Real | status: open\n\
+             <!-- one line -->\n### A3. Real | status: open\n\
+             ```\n<!--\n```\n### A4. Real | status: open\n\
+             See <!-- here\n### A5. Real | status: open\n\
+             \x20   <!-- code\n### A6. Real | status: open\n";
+        assert_eq!(ids(text), ["A2", "A3", "A4", "A5", "A6"]);
     }
 
     const BACKLOG: &str = "\
@@ -276,6 +300,26 @@ Steps and sources.
         );
         let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["A1"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        let tasks =
+            parse("\u{feff}### A1. x | owner: | status: open\n### A2. y | owner: | status: open\n");
+        let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A1", "A2"]);
+        assert!(parse("\u{feff}```\n### X1. Example | status: open\n").is_empty());
+        assert!(parse("\u{feff}").is_empty());
+        assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn a_byte_order_mark_past_the_start_is_text() {
+        assert!(parse("\u{feff}\u{feff}### A1. x | owner: | status: open\n").is_empty());
+        let tasks =
+            parse("### A1. x\u{feff}y | owner: | status: open\n\u{feff}### A2. z | status: open\n");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "x\u{feff}y");
     }
 
     #[test]

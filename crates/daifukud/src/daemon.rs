@@ -240,6 +240,9 @@ struct Daemon {
     /// that are still open, and what `daifuku restore` opens for each once it
     /// went, as after an answer to Windows Terminal's question.
     asked: std::collections::BTreeMap<u64, Spawn>,
+    /// The cells of peers whose fleet is not known, or has fewer cells, while
+    /// the config file has a mistake: taken up again once it loads.
+    seats: std::collections::BTreeMap<u64, FleetCell>,
     /// The Windows Terminal process of each terminal of ours, a peer's or a
     /// fleet's own, and a watch on each such process.
     host_of: std::collections::BTreeMap<u64, u32>,
@@ -476,6 +479,7 @@ impl Daemon {
             dormant_boot_id: 0,
             closed: Vec::new(),
             asked: std::collections::BTreeMap::new(),
+            seats: std::collections::BTreeMap::new(),
             host_of: std::collections::BTreeMap::new(),
             hosts: HashMap::new(),
             went: Vec::new(),
@@ -568,6 +572,19 @@ impl Daemon {
             Ok(c) => {
                 self.config = c;
                 self.config_error = None;
+                // Missing or empty, as while an editor writes it, the file says
+                // nothing of the fleets.
+                let mut seats = if text.trim().is_empty() {
+                    std::collections::BTreeMap::new()
+                } else {
+                    std::mem::take(&mut self.seats)
+                };
+                if !seats.is_empty() {
+                    // A window can go without an event.
+                    seats.retain(|w, _| self.peers.iter().any(|p| p.window == *w));
+                    self.rejoin_fleets(seats.into_iter().collect());
+                    self.save_peers();
+                }
                 self.drop_unresumed();
                 tracing::info!(path = %self.config_path.display(), fleets = self.config.fleets.len(), "config loaded");
             }
@@ -837,7 +854,14 @@ impl Daemon {
             tracing::debug!(window = format!("{w:#x}"), event = %message.event.hook_event_name, state = ?self.agents.window_state(w), "agent state");
             self.refresh_borders();
         }
-        self.hand_out(w, message, agent, answering?)
+        let task = self.hand_out(w, message, agent, answering?)?;
+        // Else it would show done, to `daifuku wait` as well, until its first
+        // tool.
+        if self.agents.goes_on(session) {
+            self.note_states();
+            self.refresh_borders();
+        }
+        Some(task)
     }
 
     /// Whether `event`, from `agent` in terminal `w`, is of a session an agent
@@ -2299,6 +2323,11 @@ impl Daemon {
             return;
         };
         self.left.remove(&w);
+        // A hook in an agent's first second can name the shell above it,
+        // which outlives the agent and would keep the terminal open.
+        let sure = |p: &u32| self.agent_processes.get(p).is_some_and(|a| a.sure);
+        self.residents
+            .retain(|p, r| r.window != w || sure(p) || !chain.iter().any(|(above, _)| above == p));
         self.residents.insert(
             agent,
             Resident {
@@ -2856,6 +2885,7 @@ impl Daemon {
         self.residents.retain(|_, r| r.window != w);
         self.left.remove(&w);
         self.seen.remove(&w);
+        self.seats.remove(&w);
         self.drop_closed_fleets();
         forgot
     }
@@ -3379,7 +3409,9 @@ impl Daemon {
                     window: p.window,
                     boot_id,
                     closed_with_fleet: false,
-                    in_cell: self.cell_of(p.window),
+                    in_cell: self
+                        .cell_of(p.window)
+                        .or_else(|| self.seats.get(&p.window).cloned()),
                     sign_in,
                     asked: self.asked.contains_key(&p.window),
                     opening: None,
@@ -3545,6 +3577,15 @@ impl Daemon {
         self.snap_sharing(&before, &[]);
     }
 
+    /// Keeps the cell of the peer in window `w`, which it could not take back,
+    /// while the config in use is not the one in the file. With that one in use
+    /// the fleet or the cell is really gone.
+    fn hold_seat(&mut self, w: u64, seat: FleetCell) {
+        if self.config_error.is_some() {
+            self.seats.insert(w, seat);
+        }
+    }
+
     /// [`Daemon::rejoin_fleets`] for each seat, leaving the snap to it.
     fn rejoin_each(&mut self, seats: Vec<(u64, FleetCell)>) {
         for (w, seat) in seats {
@@ -3552,6 +3593,7 @@ impl Daemon {
                 continue;
             }
             let Some(definition) = self.definition(&seat.fleet) else {
+                self.hold_seat(w, seat);
                 continue;
             };
             let before = self.open_fleets();
@@ -3571,6 +3613,7 @@ impl Daemon {
                 }
                 Ok(false) => {
                     tracing::info!(%window, fleet = %definition.name, cell = seat.cell, "a peer's cell is taken, it stays beside its fleet");
+                    self.hold_seat(w, seat);
                 }
                 Err(e) => {
                     tracing::warn!(%window, error = %e, "could not put a peer back in its fleet");
@@ -5156,6 +5199,12 @@ mod tests {
             self.report("outer", name, source, &[pid])
         }
 
+        /// The outer agent is handed a task and ends the turn on it as well.
+        fn rests(&mut self) {
+            assert!(self.outer("Stop", ""));
+            assert!(!self.outer("Stop", ""));
+        }
+
         /// The inner one reports, its hook naming its own process with the
         /// outer one above it, or the outer one's when not `own`.
         fn inner(&mut self, own: bool, name: &str, source: &str) -> bool {
@@ -5223,7 +5272,7 @@ mod tests {
     fn an_agent_run_after_the_outer_one_stopped_is_an_inner_one_when_its_process_says_so() {
         let mut c = Crew::new();
         c.outer("PreToolUse", "");
-        assert!(c.outer("Stop", ""));
+        c.rests();
         for name in ["SessionStart", "UserPromptSubmit", "Stop"] {
             assert!(!c.inner(true, name, "startup"));
         }
@@ -5234,7 +5283,7 @@ mod tests {
     #[test]
     fn a_new_session_takes_the_place_of_one_that_rests_and_gives_it_back() {
         let mut c = Crew::new();
-        c.outer("Stop", "");
+        c.rests();
         c.inner(false, "SessionStart", "startup");
         assert_eq!(c.kept(), Some("outer"), "it may be an inner one");
         c.inner(false, "UserPromptSubmit", "");
@@ -5254,7 +5303,7 @@ mod tests {
     fn each_session_left_without_a_word_has_the_place_back_when_it_reports() {
         let mut c = Crew::new();
         let pid = c.outer.id();
-        c.outer("Stop", "");
+        c.rests();
         c.inner(false, "UserPromptSubmit", "");
         c.inner(false, "Stop", "");
         c.report("third", "UserPromptSubmit", "", &[pid]);
@@ -5313,6 +5362,17 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_handed_a_task_shows_working_at_once() {
+        let mut c = Crew::new();
+        c.outer("UserPromptSubmit", "");
+        assert!(c.outer("Stop", ""));
+        assert_eq!(c.d.agents.window_state(7), Some(AgentState::Working));
+        // It holds one already: this stop is the end of its turn.
+        assert!(!c.outer("Stop", ""));
+        assert_eq!(c.d.agents.window_state(7), Some(AgentState::Done));
+    }
+
+    #[test]
     fn a_change_to_a_file_with_a_task_handed_out_is_seen_without_a_stop() {
         let write = |c: &Crew, text: &str| {
             // Past any clock's step, so the change shows.
@@ -5337,7 +5397,7 @@ mod tests {
 
         // Another fleet still names the old file, and its own moved on.
         let mut c = Crew::new();
-        assert!(c.outer("Stop", ""));
+        c.rests();
         let old = c.d.config.fleets[0].backlog.clone().unwrap();
         let mut docs = c.d.config.fleets[0].clone();
         docs.name = "docs".into();
@@ -6076,6 +6136,40 @@ mod tests {
         }
         assert_eq!(closed, [7]);
         assert!(!process::runs(ping.0, ping.1));
+    }
+
+    #[test]
+    fn a_shell_named_by_an_early_hook_does_not_keep_the_terminal_open() {
+        let mut d = crew_daemon();
+        d.fleets[0].slots.push(Some(9));
+        let (mut shell, mut agent) = (sleeper(), sleeper());
+        // The first hook came within a second of the agent's start.
+        d.note_resident(7, shell.id(), &[99, agent.id(), shell.id(), 1], 1);
+        assert!(d.residents.contains_key(&shell.id()));
+        // Another terminal's agent is none of its business.
+        let mut far = sleeper();
+        resident(&mut d, 9, far.id());
+        d.note_resident(7, agent.id(), &[99, agent.id(), shell.id(), 1], 1);
+        let mut left: Vec<u32> = d.residents.keys().copied().collect();
+        left.sort_unstable();
+        let mut agents = [agent.id(), far.id()];
+        agents.sort_unstable();
+        assert_eq!(left, agents, "the agent and not its shell");
+        let _ = agent.kill();
+        let _ = agent.wait();
+        close_left_after(&mut d, std::time::Duration::ZERO);
+        assert_eq!(close_left_after(&mut d, LEFT_GRACE), [7]);
+        // An agent that runs another one stays: it named itself again.
+        let mut inner = sleeper();
+        let outer = far.id();
+        d.watch_agent(outer, "outer");
+        d.agent_processes.get_mut(&outer).unwrap().sure = true;
+        d.note_resident(9, inner.id(), &[99, inner.id(), outer, 1], 1);
+        assert_eq!(d.residents.len(), 2);
+        for child in [&mut shell, &mut far, &mut inner] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     #[test]
@@ -7436,10 +7530,12 @@ mod tests {
         d.save_peers();
         let text = std::fs::read_to_string(d.peers_file.as_ref().unwrap()).unwrap();
         let read = |alive: &[u64]| {
-            let file = peer::read_kept(&text).unwrap();
-            sort_kept(file, clock::boot_id(), process::session(), |w| {
-                alive.contains(&w)
-            })
+            let mut file = peer::read_kept(&text).unwrap();
+            // Over ssh the tests run where nobody signs in.
+            for k in &mut file.peers {
+                k.sign_in = Some(HERE);
+            }
+            sort_kept(file, clock::boot_id(), HERE, |w| alive.contains(&w))
         };
         let still = read(&[w, stopped]);
         let peers: Vec<u64> = still.open.iter().map(|(w, _, _)| *w).collect();
@@ -7623,6 +7719,46 @@ mod tests {
         let _ = host.wait();
         assert!(matches!(d.open(Some("crew"), true), Response::Ok { .. }));
         assert_eq!(*notes.opened.borrow(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_cell_waits_in_the_file_while_the_config_has_a_mistake() {
+        let folder = tempfile::Folder::new();
+        let mut d = daemon();
+        d.config_path = folder.0.join("daifuku.json");
+        d.peers_file = Some(folder.0.join("peers.json"));
+        let own = crate::test_support::OwnWindow::new();
+        d.peers.push(Peer {
+            window: own.0,
+            spawn: kept(Some("s"), own.0, 0).spawn,
+        });
+        let seat = FleetCell {
+            fleet: "work".into(),
+            cell: 2,
+        };
+        let in_file = |d: &Daemon| {
+            let text = std::fs::read_to_string(d.peers_file.as_ref().unwrap()).unwrap();
+            peer::read_kept(&text).unwrap().peers[0].in_cell.clone()
+        };
+        std::fs::write(&d.config_path, "{ no").unwrap();
+        d.load_config();
+        d.rejoin_fleets(vec![(own.0, seat.clone())]);
+        d.save_peers();
+        assert_eq!(in_file(&d), Some(seat.clone()));
+        // Empty or gone for a moment, as while an editor saves it.
+        std::fs::write(&d.config_path, "\n").unwrap();
+        d.load_config();
+        std::fs::remove_file(&d.config_path).unwrap();
+        d.load_config();
+        d.save_peers();
+        assert_eq!(in_file(&d), Some(seat.clone()));
+        // Mended, and the fleet is not in it: let go.
+        std::fs::write(&d.config_path, r#"{"fleets":[]}"#).unwrap();
+        d.load_config();
+        assert_eq!(in_file(&d), None);
+        // Nor is one held that a good config does not know.
+        d.rejoin_fleets(vec![(own.0, seat)]);
+        assert!(d.seats.is_empty());
     }
 
     #[test]

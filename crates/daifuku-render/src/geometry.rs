@@ -310,6 +310,16 @@ mod tests {
     fn an_empty_target_yields_an_empty_frame() {
         let g = frame_geometry(Rect::new(10, 10, 10, 10), 0, 0, true, 96);
         assert!(g.is_empty());
+        let target = Rect::new(0, 0, 200, 200);
+        assert!(
+            frame_geometry(target, 0, 0, true, 96).is_empty(),
+            "a width of 0"
+        );
+        let point = Rect::new(10, 10, 10, 10);
+        assert!(
+            frame_geometry(point, 4, -2, true, 96).is_empty(),
+            "a stroke of no length"
+        );
         let ok = frame_geometry(Rect::new(0, 0, 200, 200), WIDTH, OFFSET, true, 96);
         assert!(!ok.is_empty());
     }

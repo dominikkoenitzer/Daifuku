@@ -26,10 +26,11 @@ rights, started on demand by the first command line or hook event of a
 session, and it opens terminals as you. Set `"elevated": true` for fleets
 with `"admin": true`, whose administrator terminals only an elevated daemon
 can start, move and frame: Windows keeps an ordinary process away from an
-administrator's windows. The key takes effect at the next `daifuku install`,
-which registers a logon task to start the daemon elevated at sign-in, since
-an elevated daemon needs a start without a prompt, and from then on the
-daemon commands need an administrator terminal. Without it, a fleet
+administrator's windows. The key takes effect after two runs of `daifuku
+install`, as [above](#configuration): the first locks the config, the second
+registers a logon task to start the daemon elevated at sign-in, since an
+elevated daemon needs a start without a prompt. From then on the daemon
+commands need an administrator terminal. Without it, a fleet
 with `"admin": true` does not open and says why; `daifuku install` and
 `daifuku doctor` name the fleets that need the key.
 
@@ -238,7 +239,7 @@ What the guide covers, and where it goes.
 The id runs up to the first full stop: letters, digits, `-` and `_`, at
 most 32. A task is open while it has no owner and its status starts with
 `open`, and finished once its status starts with `done` or `closed`.
-Headings in fenced code are not tasks.
+Headings in fenced code or an HTML comment are not tasks.
 
 When the main thread of one of the fleet's Claude Code agents stops and it
 holds no task, Daifuku hands it the first open task nobody has, in the
@@ -389,7 +390,8 @@ list the profile's folder under `accounts` too to give it a name or a
 `warn`. The numbers are as old as the last answer any of the account's
 agents got, and `daifuku status` says how old; once a window resets they
 no longer hold until the next answer. Codex has no status line to report
-from.
+from. `daifuku uninstall` leaves the setting, which is yours, and names the
+file to take it out of.
 
 ### Stopping
 

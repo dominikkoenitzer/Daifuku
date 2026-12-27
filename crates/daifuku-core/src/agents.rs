@@ -313,9 +313,47 @@ pub fn remove_hooks(settings: &mut Value) -> usize {
     removed
 }
 
+/// Whether the settings have a status line that runs `daifuku status-line`,
+/// by itself or in a longer line. The user wrote it there, not install.
+#[must_use]
+pub fn calls_status_line(settings: &Value) -> bool {
+    let line = settings
+        .get("statusLine")
+        .and_then(|s| s.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    line.split_once("daifuku")
+        .is_some_and(|(_, after)| after.contains("status-line"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_line_that_runs_daifuku_is_known_in_every_form() {
+        let calls = |command: &str| {
+            calls_status_line(&json!({"statusLine": {"type": "command", "command": command}}))
+        };
+        assert!(calls("daifuku status-line"));
+        assert!(calls(
+            r#""C:\Program Files\Daifuku\Daifuku.exe" status-line --quiet"#
+        ));
+        assert!(calls("tee x | daifuku status-line --quiet"));
+        for other in [
+            "",
+            "my-status-line",
+            "status-line daifuku",
+            "daifuku status",
+        ] {
+            assert!(!calls(other), "{other}");
+        }
+        assert!(!calls_status_line(&json!({})));
+        assert!(!calls_status_line(
+            &json!({"statusLine": "daifuku status-line"})
+        ));
+    }
 
     #[test]
     fn only_daifuku_running_hook_counts_as_ours() {
@@ -459,6 +497,14 @@ mod tests {
         CLAUDE.add_hooks(&mut s, EXE).unwrap();
         assert_eq!(remove_hooks(&mut s), CLAUDE.events.len());
         assert_eq!(s, users, "only what Daifuku emptied goes");
+    }
+
+    #[test]
+    fn uninstall_keeps_an_event_that_is_not_a_list() {
+        let users = json!({"hooks": {"Custom": "left as it is"}});
+        let mut s = users.clone();
+        assert_eq!(remove_hooks(&mut s), 0);
+        assert_eq!(s, users);
     }
 
     #[test]

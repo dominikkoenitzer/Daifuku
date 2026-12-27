@@ -35,7 +35,7 @@ const EMPTY_CELL_COST: f64 = 0.25;
 
 /// Spacing around and between terminals, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Gaps {
     /// Margin between the outermost terminals and the edge of the area the
     /// fleet fills.
@@ -57,12 +57,15 @@ impl Default for Gaps {
 
 /// A grid shape: how many columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(remote = "Self")]
 pub struct Shape {
     /// Columns, at least one.
     pub columns: u32,
     /// Rows, at least one.
     pub rows: u32,
 }
+
+object_only!(Gaps, Shape);
 
 /// Plans a fleet's rectangles.
 pub struct Grid;

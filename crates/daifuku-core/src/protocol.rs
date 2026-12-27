@@ -708,7 +708,17 @@ pub fn to_line<T: Serialize>(message: &T) -> serde_json::Result<String> {
 ///
 /// When the line is not a message of that type.
 pub fn from_line<'a, T: Deserialize<'a>>(line: &'a str) -> serde_json::Result<T> {
-    serde_json::from_str(line.trim_end())
+    serde_json::from_str(line.trim_end()).map_err(on_one_line)
+}
+
+/// An error that echoes a name from the line keeps it on one line, with the line break written as in the line.
+fn on_one_line(error: serde_json::Error) -> serde_json::Error {
+    let text = error.to_string();
+    if text.contains(['\n', '\r']) {
+        serde::de::Error::custom(text.replace('\n', "\\n").replace('\r', "\\r"))
+    } else {
+        error
+    }
 }
 
 /// A window handle as typed: decimal, as `status --json` writes it, or hex
@@ -981,6 +991,32 @@ mod tests {
             event,
         })
         .collect()
+    }
+
+    #[test]
+    fn an_event_without_a_stop_or_a_label_still_reads() {
+        let top_up = FleetEvent::TopUp {
+            account: Some("work".into()),
+            folder: "f".into(),
+            limit: LimitWindow::SevenDay,
+            used: 40,
+            share: None,
+            resets_in_seconds: 90 * 60,
+        };
+        assert_eq!(
+            top_up.line(),
+            "top-up work: week 40%, no stop now, 1h 30m left"
+        );
+        let idle = FleetEvent::Idle {
+            window: 0x0010_064e,
+            label: None,
+            fleet: "crew".into(),
+            task: "C6".into(),
+        };
+        assert_eq!(
+            idle.line(),
+            "idle 0x0010064e: done, while C6 of crew's backlog waits for it"
+        );
     }
 
     #[test]

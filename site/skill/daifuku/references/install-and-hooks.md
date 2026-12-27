@@ -49,6 +49,8 @@ Codex entry:
 { "hooks": [ { "type": "command", "command": "& \"C:\\Program Files\\Daifuku\\daifuku.exe\" hook", "async": true, "timeout": 10 } ] }
 ```
 
+Claude Code's `Stop` entry is the exception: `"args": ["hook", "--ask"]` and no `async`, so Claude Code waits for it, as the hook that may hand the agent its next task from a fleet's `backlog`.
+
 Codex limits `SessionEnd` and `Interrupt` hooks, so there the timeout is `3`, and the `SessionEnd` entry has no `async`.
 
 A hook is Daifuku's when it runs a program named exactly `daifuku.exe` with `hook`. Uninstall removes exactly those.
@@ -76,5 +78,7 @@ daifuku uninstall
 ```
 
 It stops the daemon, removes any logon task, removes Daifuku's hooks from `%USERPROFILE%\.claude\settings.json` and `%USERPROFILE%\.codex\hooks.json`, removes `C:\Program Files\Daifuku` from the machine `PATH`, deletes that folder and removes the Settings > Apps entry. It keeps `C:\ProgramData\Daifuku` (config, logs, saved state) and `%LocalAppData%\Daifuku` (the logs and saved state of a daemon with the user's own rights). `daifuku uninstall --purge` deletes both folders too.
+
+One install serves every user of the PC. While another user still has Daifuku, uninstall takes only this user's part: the daemon, the logon task and the hooks. It then prints `kept         C:\Program Files\Daifuku: C:\Users\ben still has Daifuku; the last user to uninstall removes the program`, naming the other user's profile. With `--purge` it also deletes this user's own files, and leaves the shared config. Install notes each user in `C:\Program Files\Daifuku\users`; a user from before that note is known by Daifuku's hooks in the profile or by the logon task. To remove the program although that user is still there, uninstall from that account too, or take the hooks out of its settings and delete its file in `users`.
 
 A file it cannot remove is listed with `left`. Hooks in a file that `CLAUDE_CONFIG_DIR` or `CODEX_HOME` points to stay; remove those by hand.
