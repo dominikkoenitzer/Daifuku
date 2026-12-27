@@ -1193,7 +1193,7 @@ mod tests {
         // The daemon exits before it reads the request.
         drop(server);
         let wait = Duration::from_secs(1);
-        let e = exchange(raw(&client), raw(&event().unwrap()), "{}\n", wait).unwrap_err();
+        let e = exchange(raw(&client), raw(&event().unwrap()), "{}\n", wait, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
         assert_eq!(e.to_string(), "Daifuku stopped before it answered");
     }
