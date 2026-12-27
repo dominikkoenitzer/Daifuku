@@ -56,47 +56,53 @@ pub fn noted(file: &Path) -> Noted {
     }
 }
 
-/// The accounts those files name, for when Windows does not list them.
-pub fn accounts(to: &Path) -> Vec<(String, PathBuf)> {
-    let account = |file: PathBuf| {
-        let folder = std::fs::read_to_string(&file).ok()?;
-        let sid = file.file_name()?.to_str()?.to_owned();
-        Some((sid, PathBuf::from(folder.trim())))
-    };
+/// The accounts with such a file, for when Windows does not list them, each
+/// without its profile: the file names it.
+pub fn accounts(to: &Path) -> Vec<(String, Option<PathBuf>)> {
     entries(&to.join(FOLDER))
         .into_iter()
-        .filter_map(account)
+        .filter_map(|file| Some((file.file_name()?.to_str()?.to_owned(), None)))
         .collect()
 }
 
 /// The profile of a user other than `sid`, whose own is `profile`, who still
 /// has the Daifuku installed in `to`, among `accounts`, each a SID and its
-/// profile. What the user's file says decides, and one that is unclear counts
-/// as having it. For an install before those files, Daifuku's hooks in that
-/// profile do, or a logon task, which `has_task` finds by SID. An account
-/// whose profile is gone has nothing.
+/// profile, or `None` to take the one the user's file names. What that file
+/// says decides, and one that is unclear counts as having it; the file itself
+/// is returned when nothing says where the profile is. For an install before
+/// those files, Daifuku's hooks in that profile do, or a logon task, which
+/// `has_task` finds by SID. An account whose profile is gone has nothing.
 pub fn other(
     to: &Path,
     sid: &str,
     profile: &Path,
-    accounts: &[(String, PathBuf)],
+    accounts: &[(String, Option<PathBuf>)],
     has_task: impl Fn(&str) -> bool,
 ) -> Option<PathBuf> {
-    accounts
-        .iter()
-        .find(|(theirs, folder)| {
-            // An account that moved, as into a domain, can leave its old SID
-            // with the same profile.
-            !theirs.eq_ignore_ascii_case(sid)
-                && !super::install::same_path(folder, profile)
-                && folder.is_dir()
-                && match noted(&note_of(to, theirs)) {
-                    Noted::Has | Noted::Unclear => true,
-                    Noted::Left => false,
-                    Noted::Nothing => has_hooks(folder) || has_task(theirs),
-                }
-        })
-        .map(|(_, folder)| folder.clone())
+    accounts.iter().find_map(|(theirs, folder)| {
+        if theirs.eq_ignore_ascii_case(sid) {
+            return None;
+        }
+        let file = note_of(to, theirs);
+        let says = noted(&file);
+        let named = || {
+            let text = std::fs::read_to_string(&file).ok()?;
+            (says == Noted::Has).then(|| PathBuf::from(text.trim()))
+        };
+        let Some(folder) = folder.clone().or_else(named) else {
+            return (says == Noted::Unclear).then_some(file);
+        };
+        // An account that moved, as into a domain, can leave its old SID
+        // with the same profile.
+        let has = !super::install::same_path(&folder, profile)
+            && folder.is_dir()
+            && match says {
+                Noted::Has | Noted::Unclear => true,
+                Noted::Left => false,
+                Noted::Nothing => has_hooks(&folder) || has_task(theirs),
+            };
+        has.then_some(folder)
+    })
 }
 
 /// Whether an agent's settings in `profile` have Daifuku's hooks. Read as
@@ -194,7 +200,7 @@ mod tests {
         fn other_of(&self, accounts: &[(&str, PathBuf)], tasks: &[&str]) -> Option<String> {
             let accounts: Vec<_> = accounts
                 .iter()
-                .map(|(sid, folder)| ((*sid).to_owned(), folder.clone()))
+                .map(|(sid, folder)| ((*sid).to_owned(), Some(folder.clone())))
                 .collect();
             let found = other(
                 &self.program(),
@@ -203,6 +209,13 @@ mod tests {
                 &accounts,
                 |sid| tasks.contains(&sid),
             );
+            found.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        }
+
+        /// The same when Windows does not list the accounts.
+        fn other_by_files(&self) -> Option<String> {
+            let to = self.program();
+            let found = other(&to, ANNA, &self.profile("anna"), &accounts(&to), |_| false);
             found.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         }
 
@@ -229,10 +242,8 @@ mod tests {
         assert_eq!(pc.other(), None, "only her own");
         pc.installs(BEN, "ben");
         assert_eq!(pc.other().as_deref(), Some("ben"));
-        let mut named = accounts(&pc.program());
-        named.sort();
-        let of = |sid: &str, user| (sid.to_owned(), pc.profile(user));
-        assert_eq!(named, [of(ANNA, "anna"), of(BEN, "ben")]);
+        // Without Windows' list, or with no folder in it, the file says where.
+        assert_eq!(pc.other_by_files(), pc.other());
         let bens = note_of(&pc.program(), BEN);
         assert_eq!(noted(&bens), Noted::Has);
         leave(&bens).unwrap();
@@ -288,6 +299,9 @@ mod tests {
         std::fs::write(&bens, [0xff, 0xfe, 0x00]).unwrap();
         assert_eq!(noted(&bens), Noted::Unclear);
         assert_eq!(pc.other().as_deref(), Some("ben"));
+        assert_eq!(pc.other_by_files().as_deref(), Some(BEN), "the file itself");
+        leave(&bens).unwrap();
+        assert_eq!(pc.other_by_files(), None);
     }
 
     #[test]

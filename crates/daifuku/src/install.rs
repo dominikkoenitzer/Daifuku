@@ -313,8 +313,15 @@ const STATUS_LINE_LEFT: &str =
     "its `statusLine`, which you set yourself, still calls daifuku; take it out";
 
 /// Why an uninstall leaves the program, its `PATH` entry and the one in
-/// Settings: the user whose profile is `other`.
-fn program_kept(other: &Path) -> String {
+/// Settings: the user whose profile is `other`, or whose file beside the
+/// programs in `dir` it is, when that does not read.
+fn program_kept(dir: &Path, other: &Path) -> String {
+    if other.starts_with(dir.join(users::FOLDER)) {
+        return format!(
+            "{} does not read, so another user may still have Daifuku; delete it if none does",
+            other.display()
+        );
+    }
     format!(
         "{} still has Daifuku; the last user to uninstall removes the program",
         other.display()
@@ -844,7 +851,7 @@ impl Step {
                 }
             }
             Self::KeepProgram { dir, other, .. } => {
-                vec![at("keep_program", dir, Some(program_kept(other)))]
+                vec![at("keep_program", dir, Some(program_kept(dir, other)))]
             }
             Self::KeepShared { dir, purge, .. } => vec![at(
                 "keep_folder",
@@ -1423,7 +1430,11 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                     config::io_reason(&e)
                 );
             }
-            println!("kept         {}: {}", dir.display(), program_kept(other));
+            println!(
+                "kept         {}: {}",
+                dir.display(),
+                program_kept(dir, other)
+            );
         }
         Step::KeepShared { dir, sid, purge } => {
             if *purge {
@@ -3740,6 +3751,12 @@ mod tests {
         assert_eq!(
             kept.as_deref(),
             Some(r"C:\Users\ben still has Daifuku; the last user to uninstall removes the program")
+        );
+        let program = Path::new("/p/Daifuku");
+        let unclear = program_kept(program, &users::note_of(program, "S-1-5-21-9"));
+        assert!(
+            unclear.contains("S-1-5-21-9 does not read, so"),
+            "{unclear}"
         );
         // Without the program there is nothing to leave for anyone.
         f.installed = false;

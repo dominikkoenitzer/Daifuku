@@ -17,12 +17,13 @@ use crate::wide::{from_wide, to_wide};
 const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
 /// The SID and the profile folder of every person's account that has signed
-/// in on this PC, wherever that folder is. Any user may read it.
+/// in on this PC, wherever that folder is, `None` for one whose folder does
+/// not read. Any user may read it.
 ///
 /// # Errors
 ///
 /// When the list cannot be read.
-pub fn profiles() -> io::Result<Vec<(String, PathBuf)>> {
+pub fn profiles() -> io::Result<Vec<(String, Option<PathBuf>)>> {
     let path = to_wide(PROFILES);
     let mut key = HKEY::default();
     // SAFETY: path is NUL terminated and key is a valid out pointer.
@@ -61,10 +62,9 @@ pub fn profiles() -> io::Result<Vec<(String, PathBuf)>> {
             check(read)?;
         }
         let sid = from_wide(&name);
-        if is_person(&sid)
-            && let Some(folder) = read_text(&format!(r"{PROFILES}\{sid}"), "ProfileImagePath")
-        {
-            all.push((sid, PathBuf::from(folder)));
+        if is_person(&sid) {
+            let folder = read_text(&format!(r"{PROFILES}\{sid}"), "ProfileImagePath");
+            all.push((sid, folder.map(PathBuf::from)));
         }
     }
     Ok(all)
@@ -103,6 +103,7 @@ mod tests {
             .iter()
             .find(|(s, _)| s.eq_ignore_ascii_case(&sid))
             .unwrap_or_else(|| panic!("{sid}: {all:?}"));
+        let folder = folder.as_ref().unwrap();
         assert!(folder.is_absolute() && folder.is_dir(), "{folder:?}");
     }
 }
