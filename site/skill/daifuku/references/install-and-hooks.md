@@ -49,6 +49,8 @@ Codex entry:
 { "hooks": [ { "type": "command", "command": "& \"C:\\Program Files\\Daifuku\\daifuku.exe\" hook", "async": true, "timeout": 10 } ] }
 ```
 
+Claude Code's `Stop` entry is the exception: `"args": ["hook", "--ask"]` and no `async`, so Claude Code waits for it, as the hook that may hand the agent its next task from a fleet's `backlog`.
+
 Codex limits `SessionEnd` and `Interrupt` hooks, so there the timeout is `3`, and the `SessionEnd` entry has no `async`.
 
 A hook is Daifuku's when it runs a program named exactly `daifuku.exe` with `hook`. Uninstall removes exactly those.

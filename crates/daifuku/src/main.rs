@@ -3136,6 +3136,62 @@ mod tests {
         assert!(tasks_text(&[]).starts_with("no fleet has a backlog"));
     }
 
+    /// The JSON doc and the skill name the commands people see that take
+    /// `--json` only with `--dry-run`, and those that take no `--json`.
+    #[test]
+    fn the_docs_name_the_commands_without_json() {
+        let cli = Cli::command();
+        let parses = |args: &[&str]| Cli::try_parse_from(["daifuku"].iter().chain(args)).is_ok();
+        let quoted = |names: Vec<&str>| names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>();
+        let seen = || cli.get_subcommands().filter(|c| !c.is_hide_set());
+        let takes_json = |c: &clap::Command| c.get_arguments().any(|a| a.get_id() == "json");
+        let dry_run_only = quoted(
+            seen()
+                .filter(|c| takes_json(c))
+                .map(clap::Command::get_name)
+                .filter(|n| !parses(&[n, "--json"]) && parses(&[n, "--json", "--dry-run"]))
+                .collect(),
+        );
+        let without = quoted(
+            seen()
+                .filter(|c| !takes_json(c))
+                .map(clap::Command::get_name)
+                .collect(),
+        );
+        assert!(
+            !dry_run_only.is_empty(),
+            "the docs name commands that take --json only with --dry-run"
+        );
+        let (last, rest) = without.split_last().expect("a command without --json");
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let dry_run = format!(
+            "{} take it only with `--dry-run`",
+            dry_run_only.join(" and ")
+        );
+        let json_doc = one_line(include_str!("../../../docs/json-output.md"));
+        let skill = one_line(include_str!("../../../site/skill/daifuku/SKILL.md"));
+        for (name, text, wanted) in [
+            (
+                "docs/json-output.md",
+                json_doc,
+                format!(
+                    "or fails. {dry_run}; {} and the hidden commands do not take it",
+                    without.join(", ")
+                ),
+            ),
+            (
+                "the skill",
+                skill,
+                format!(
+                    "with `--json`: {dry_run}, and {} and {last} not at all.",
+                    rest.join(", ")
+                ),
+            ),
+        ] {
+            assert!(text.contains(&wanted), "{name} should say: {wanted}");
+        }
+    }
+
     #[test]
     fn the_hook_is_not_offered_to_people() {
         let cli = Cli::command();

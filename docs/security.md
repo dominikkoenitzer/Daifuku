@@ -78,7 +78,9 @@ show any user, and names the command to run in an administrator terminal.
 **The hook pipe** takes state reports from agent hooks, and usage reports
 from `daifuku status-line`. The signed-in user,
 by their own SID, may open it to read and to write data from a normal process
-(a medium label), and nothing more: not create server instances of it, so no
+(a medium label). For an elevated daemon that is all: not create server
+instances of it. A daemon with the user's own rights creates every instance
+the pipe allows when it starts, so none is left to create. Either way no
 other process can listen in and collect the hooks' reports. The daemon
 writes on it only to answer a Claude Code `Stop` hook that asks, with the
 task it hands that agent from its fleet's backlog, or with nothing. Another
