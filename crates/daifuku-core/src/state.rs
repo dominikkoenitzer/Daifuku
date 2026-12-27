@@ -588,6 +588,7 @@ impl<W: Ord + Copy> Agents<W> {
         };
         match self.sessions.get(&event.session_id) {
             Some(s) => s.is_late(event),
+            // Everywhere else the later to arrive wins at the same time; here it would bring an ended session back.
             None => self
                 .ended
                 .iter()
@@ -959,6 +960,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_stamped_with_the_same_time_as_the_last_tool_counts() {
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PostToolUse"), 10));
+        assert!(a.apply(1, &at(ev("s", "Stop"), 10)));
+        assert_eq!(a.window_state(1), Some(AgentState::Done));
+    }
+
+    #[test]
+    fn an_event_stamped_with_the_same_time_as_the_end_does_not_bring_the_session_back() {
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PreToolUse"), 10));
+        a.apply(1, &at(ev("s", "SessionEnd"), 30));
+        assert!(!a.apply(1, &at(ev("s", "PostToolUse"), 30)));
+        assert!(a.is_empty());
+    }
+
+    #[test]
     fn an_event_stamped_with_the_same_time_as_the_last_moves_its_session() {
         let tool = |name: &str| HookEvent {
             tool_name: Some(name.into()),
@@ -1164,6 +1182,7 @@ mod tests {
 
     #[test]
     fn a_session_that_was_handed_a_task_is_the_latest_to_work() {
+        // The names stay in this order: at the same number the last by name would win.
         let mut a = Agents::new();
         a.apply(1, &ev("a", "Stop"));
         a.apply(1, &ev("b", "PreToolUse"));
