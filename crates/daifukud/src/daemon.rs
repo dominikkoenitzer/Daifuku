@@ -240,6 +240,9 @@ struct Daemon {
     /// that are still open, and what `daifuku restore` opens for each once it
     /// went, as after an answer to Windows Terminal's question.
     asked: std::collections::BTreeMap<u64, Spawn>,
+    /// The cells of peers whose fleet is not known, or has fewer cells, while
+    /// the config file has a mistake: taken up again once it loads.
+    seats: std::collections::BTreeMap<u64, FleetCell>,
     /// The Windows Terminal process of each terminal of ours, a peer's or a
     /// fleet's own, and a watch on each such process.
     host_of: std::collections::BTreeMap<u64, u32>,
@@ -476,6 +479,7 @@ impl Daemon {
             dormant_boot_id: 0,
             closed: Vec::new(),
             asked: std::collections::BTreeMap::new(),
+            seats: std::collections::BTreeMap::new(),
             host_of: std::collections::BTreeMap::new(),
             hosts: HashMap::new(),
             went: Vec::new(),
@@ -568,6 +572,19 @@ impl Daemon {
             Ok(c) => {
                 self.config = c;
                 self.config_error = None;
+                // Missing or empty, as while an editor writes it, the file says
+                // nothing of the fleets.
+                let mut seats = if text.trim().is_empty() {
+                    std::collections::BTreeMap::new()
+                } else {
+                    std::mem::take(&mut self.seats)
+                };
+                if !seats.is_empty() {
+                    // A window can go without an event.
+                    seats.retain(|w, _| self.peers.iter().any(|p| p.window == *w));
+                    self.rejoin_fleets(seats.into_iter().collect());
+                    self.save_peers();
+                }
                 self.drop_unresumed();
                 tracing::info!(path = %self.config_path.display(), fleets = self.config.fleets.len(), "config loaded");
             }
@@ -2868,6 +2885,7 @@ impl Daemon {
         self.residents.retain(|_, r| r.window != w);
         self.left.remove(&w);
         self.seen.remove(&w);
+        self.seats.remove(&w);
         self.drop_closed_fleets();
         forgot
     }
@@ -3391,7 +3409,9 @@ impl Daemon {
                     window: p.window,
                     boot_id,
                     closed_with_fleet: false,
-                    in_cell: self.cell_of(p.window),
+                    in_cell: self
+                        .cell_of(p.window)
+                        .or_else(|| self.seats.get(&p.window).cloned()),
                     sign_in,
                     asked: self.asked.contains_key(&p.window),
                     opening: None,
@@ -3557,6 +3577,15 @@ impl Daemon {
         self.snap_sharing(&before, &[]);
     }
 
+    /// Keeps the cell of the peer in window `w`, which it could not take back,
+    /// while the config in use is not the one in the file. With that one in use
+    /// the fleet or the cell is really gone.
+    fn hold_seat(&mut self, w: u64, seat: FleetCell) {
+        if self.config_error.is_some() {
+            self.seats.insert(w, seat);
+        }
+    }
+
     /// [`Daemon::rejoin_fleets`] for each seat, leaving the snap to it.
     fn rejoin_each(&mut self, seats: Vec<(u64, FleetCell)>) {
         for (w, seat) in seats {
@@ -3564,6 +3593,7 @@ impl Daemon {
                 continue;
             }
             let Some(definition) = self.definition(&seat.fleet) else {
+                self.hold_seat(w, seat);
                 continue;
             };
             let before = self.open_fleets();
@@ -3583,6 +3613,7 @@ impl Daemon {
                 }
                 Ok(false) => {
                     tracing::info!(%window, fleet = %definition.name, cell = seat.cell, "a peer's cell is taken, it stays beside its fleet");
+                    self.hold_seat(w, seat);
                 }
                 Err(e) => {
                     tracing::warn!(%window, error = %e, "could not put a peer back in its fleet");
@@ -7686,6 +7717,46 @@ mod tests {
         let _ = host.wait();
         assert!(matches!(d.open(Some("crew"), true), Response::Ok { .. }));
         assert_eq!(*notes.opened.borrow(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_cell_waits_in_the_file_while_the_config_has_a_mistake() {
+        let folder = tempfile::Folder::new();
+        let mut d = daemon();
+        d.config_path = folder.0.join("daifuku.json");
+        d.peers_file = Some(folder.0.join("peers.json"));
+        let own = crate::test_support::OwnWindow::new();
+        d.peers.push(Peer {
+            window: own.0,
+            spawn: kept(Some("s"), own.0, 0).spawn,
+        });
+        let seat = FleetCell {
+            fleet: "work".into(),
+            cell: 2,
+        };
+        let in_file = |d: &Daemon| {
+            let text = std::fs::read_to_string(d.peers_file.as_ref().unwrap()).unwrap();
+            peer::read_kept(&text).unwrap().peers[0].in_cell.clone()
+        };
+        std::fs::write(&d.config_path, "{ no").unwrap();
+        d.load_config();
+        d.rejoin_fleets(vec![(own.0, seat.clone())]);
+        d.save_peers();
+        assert_eq!(in_file(&d), Some(seat.clone()));
+        // Empty or gone for a moment, as while an editor saves it.
+        std::fs::write(&d.config_path, "\n").unwrap();
+        d.load_config();
+        std::fs::remove_file(&d.config_path).unwrap();
+        d.load_config();
+        d.save_peers();
+        assert_eq!(in_file(&d), Some(seat.clone()));
+        // Mended, and the fleet is not in it: let go.
+        std::fs::write(&d.config_path, r#"{"fleets":[]}"#).unwrap();
+        d.load_config();
+        assert_eq!(in_file(&d), None);
+        // Nor is one held that a good config does not know.
+        d.rejoin_fleets(vec![(own.0, seat)]);
+        assert!(d.seats.is_empty());
     }
 
     #[test]

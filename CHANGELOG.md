@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Starting with a mistake in the config no longer takes the terminals of a
+  fleet with `resume`, or spawned into a cell, out of their cells for good:
+  they are back in them once the file loads. The fleet's key opened new agents
+  over them.
 - Without Windows Terminal, install ends with installing that first, and
   `daifuku open` and `spawn` say how to get it.
 - Every text on `"elevated": true` says that it takes two installs: the first
