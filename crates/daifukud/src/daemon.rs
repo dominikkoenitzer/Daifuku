@@ -7530,10 +7530,12 @@ mod tests {
         d.save_peers();
         let text = std::fs::read_to_string(d.peers_file.as_ref().unwrap()).unwrap();
         let read = |alive: &[u64]| {
-            let file = peer::read_kept(&text).unwrap();
-            sort_kept(file, clock::boot_id(), process::session(), |w| {
-                alive.contains(&w)
-            })
+            let mut file = peer::read_kept(&text).unwrap();
+            // Over ssh the tests run where nobody signs in.
+            for k in &mut file.peers {
+                k.sign_in = Some(HERE);
+            }
+            sort_kept(file, clock::boot_id(), HERE, |w| alive.contains(&w))
         };
         let still = read(&[w, stopped]);
         let peers: Vec<u64> = still.open.iter().map(|(w, _, _)| *w).collect();
