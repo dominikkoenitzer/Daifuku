@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use daifuku_core::agents;
 
 /// The folder in the install folder with one file per user who installed,
-/// named by SID and holding that user's profile folder. Beside the programs
-/// only administrators can write it, and it goes with them.
+/// named by SID and holding that user's profile folder, or nothing once that
+/// user uninstalled. Beside the programs only administrators can write it,
+/// and it goes with them.
 pub const FOLDER: &str = "users";
 
 /// The most of another user's settings file read, in bytes.
@@ -27,21 +28,40 @@ pub fn note(file: &Path, profile: &Path) -> std::io::Result<()> {
     std::fs::write(file, profile.to_string_lossy().as_bytes())
 }
 
+/// Empties that file: the user has uninstalled.
+pub fn leave(file: &Path) -> std::io::Result<()> {
+    note(file, Path::new(""))
+}
+
+/// The profile the file at `file` names, `None` when it is not there.
+fn noted(file: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file).ok()?;
+    Some(PathBuf::from(text.trim()))
+}
+
+/// Whether the file says that its user has Daifuku.
+pub fn has_it(file: &Path) -> bool {
+    noted(file).is_some_and(|p| p.is_absolute())
+}
+
+/// Whether the file says that its user uninstalled. One whose install left
+/// no file has not.
+pub fn has_left(file: &Path) -> bool {
+    noted(file).is_some_and(|p| p.as_os_str().is_empty())
+}
+
 /// Whether a user other than `sid`, whose profile is `profile`, still has
 /// the Daifuku installed in `to`: one whose install left its file, as long
 /// as that profile is there, or, for an install before those files, one
 /// with Daifuku's hooks in the settings in a profile beside this one.
 pub fn others(to: &Path, sid: &str, profile: &Path) -> bool {
-    let noted = entries(&to.join(FOLDER)).into_iter().any(|file| {
+    let still = entries(&to.join(FOLDER)).into_iter().any(|file| {
         let own = file
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case(sid));
-        !own && std::fs::read_to_string(&file).is_ok_and(|p| {
-            let p = Path::new(p.trim());
-            p.is_absolute() && p.is_dir()
-        })
+        !own && has_it(&file) && noted(&file).is_some_and(|p| p.is_dir())
     });
-    noted
+    still
         || profile.parent().is_some_and(|all| {
             entries(all)
                 .into_iter()
@@ -159,8 +179,11 @@ mod tests {
         assert!(!pc.others(), "only her own");
         pc.installs(BEN, "ben");
         assert!(pc.others());
-        std::fs::remove_file(note_of(&pc.program(), BEN)).unwrap();
+        let bens = note_of(&pc.program(), BEN);
+        assert!(has_it(&bens) && !has_left(&bens));
+        leave(&bens).unwrap();
         assert!(!pc.others(), "Ben uninstalled");
+        assert!(!has_it(&bens) && has_left(&bens));
         pc.installs(BEN, "ben");
         std::fs::remove_dir_all(pc.profile("ben")).unwrap();
         assert!(!pc.others(), "Ben's account is gone");
@@ -172,6 +195,8 @@ mod tests {
         let exe = r"C:\Program Files\Daifuku\daifuku.exe";
         pc.hooks("anna", exe);
         assert!(!pc.others(), "her own hooks");
+        let hers = note_of(&pc.program(), ANNA);
+        assert!(!has_it(&hers) && !has_left(&hers), "nothing is noted");
         pc.hooks("ben", r"C:\Tools\other.exe");
         assert!(!pc.others(), "hooks of something else");
         pc.hooks("ben", exe);

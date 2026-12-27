@@ -1084,6 +1084,15 @@ fn hook(ask: bool) {
         }
     };
     let gone = |sent: &std::io::Result<_>| matches!(sent, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    // An agent that was open at an uninstall keeps its hooks to its end. While
+    // another user has Daifuku the program is still there, and must not come
+    // back for this one.
+    let left = || {
+        daifuku_win::paths::install_dir()
+            .zip(daifuku_win::setup::user_sid())
+            .is_some_and(|(dir, sid)| users::has_left(&users::note_of(&dir, &sid)))
+    };
+    let start = || !left() && start_daemon();
     let mut sent = deliver(wait);
     // During an update no daemon runs, and none may be started. Agents run
     // their hooks in the background, so waiting it out holds nobody up; for
@@ -1102,7 +1111,7 @@ fn hook(ask: bool) {
         };
         let deliver =
             || send(Pipe::Hook, &plain, std::time::Duration::from_millis(500)).map(|_| None);
-        if gone(&deliver()) && start_daemon() {
+        if gone(&deliver()) && start() {
             let _ = deliver();
         }
         return;
@@ -1110,7 +1119,7 @@ fn hook(ask: bool) {
     // The default install has no logon task, so the first event of a session
     // finds no daemon: start one and let the agent carry on. Later events
     // find it running and pay nothing for this.
-    if gone(&sent) && start_daemon() {
+    if gone(&sent) && start() {
         sent = deliver(std::time::Duration::from_secs(1));
     }
     let task = sent

@@ -282,7 +282,8 @@ pub enum Step {
     /// away again, leaving `owner`, the user's SID, its owner.
     LockKeptConfig { file: PathBuf, owner: String },
     /// Keep the binaries in `dir`, their `PATH` entry and the one in Settings
-    /// > Apps, as another user still has Daifuku, and forget the user `sid`.
+    /// > Apps, as another user still has Daifuku, and note that the user `sid`
+    /// has it no more.
     KeepProgram { dir: PathBuf, sid: String },
     /// Keep the data folder `dir`, which other users share, and with `purge`
     /// delete what is in it for the user `sid` alone.
@@ -338,7 +339,7 @@ impl Facts {
         );
         let profile = paths::profile_dir();
         let home = profile.clone().context("no profile folder for this user")?;
-        let noted = users::note_of(&to, &sid).is_file();
+        let noted = users::has_it(&users::note_of(&to, &sid));
         let others = users::others(&to, &sid, &home);
         let exe = to.join("daifuku.exe").to_string_lossy().into_owned();
         let (files, accounts_unread) = hook_files();
@@ -1376,9 +1377,7 @@ fn run(step: &Step) -> anyhow::Result<bool> {
         }
         Step::KeepProgram { dir, sid } => {
             let note = users::note_of(dir, sid);
-            if let Err(e) = std::fs::remove_file(&note)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Err(e) = users::leave(&note) {
                 println!(
                     "left         {} ({})",
                     note.display(),
@@ -3685,7 +3684,8 @@ mod tests {
             sid: SID.into(),
         })
         .unwrap();
-        assert!(to.join("daifuku.exe").is_file() && other.is_file() && !mine.exists());
+        assert!(to.join("daifuku.exe").is_file());
+        assert!(users::has_it(&other) && users::has_left(&mine));
         let (left, removed) = remove_binaries(&to, &dir);
         assert!(left.is_empty() && removed.is_ok(), "{left:?} {removed:?}");
         assert!(!to.exists());
