@@ -88,7 +88,7 @@ impl Default for Config {
 /// folders, so one fleet can work on one subscription and the next on
 /// another.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Account {
     /// Claude Code's folder, which it takes from `CLAUDE_CONFIG_DIR`. Left
     /// out, Claude Code uses its own, `.claude` in your profile.
@@ -116,7 +116,7 @@ pub struct Account {
 /// One rule for when an account's fleets get no more tasks, such as
 /// `{ "share": 75, "days": "mon-fri", "hours": "9-17" }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct StopAt {
     /// No task is handed out once this share of the window is used, in
     /// percent, 1 to 100.
@@ -268,7 +268,7 @@ impl Account {
 
 /// The status border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Border {
     /// Draw status borders at all.
     pub enabled: bool,
@@ -387,7 +387,7 @@ impl Palette {
 /// Colours of your own, as the file writes them. Each one is optional, so
 /// overriding one state keeps the palette's colour for the other three.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct OwnColours {
     /// Thinking and calling tools.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -436,7 +436,7 @@ impl StateColours {
 
 /// Keys that act on whatever fleets are open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Hotkeys {
     /// Focus the terminal that has waited longest for you.
     pub next_waiting: Option<HotkeyText>,
@@ -463,7 +463,7 @@ impl Default for Hotkeys {
 
 /// One fleet: a set of terminals opened and arranged together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
+#[serde(remote = "Self", deny_unknown_fields, default)]
 pub struct Fleet {
     /// The name `daifuku open <name>` takes. Unique.
     pub name: String,
@@ -1309,6 +1309,8 @@ fn plain_value(got: &str) -> String {
             .to_owned()
         })
 }
+
+object_only!(Account, StopAt, Border, OwnColours, Hotkeys, Fleet);
 
 /// A config's top level, an object only: a derived struct reads `[]` as the default config.
 struct TopLevel(Config);
