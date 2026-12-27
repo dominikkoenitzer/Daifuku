@@ -286,9 +286,9 @@ pub enum Step {
     /// Take the write install gave on the config kept in the data folder
     /// away again, leaving `owner`, the user's SID, its owner.
     LockKeptConfig { file: PathBuf, owner: String },
-    /// Keep the binaries in `dir`, their `PATH` entry and the one in Settings
-    /// > Apps, as the user with the profile `other` still has Daifuku, and note that the user `sid`
-    /// has it no more.
+    /// Keep the binaries in `dir`, their `PATH` entry and the one in Windows
+    /// Settings, as the user with the profile `other` still has Daifuku, and
+    /// note that the user `sid` has it no more.
     KeepProgram {
         dir: PathBuf,
         sid: String,
