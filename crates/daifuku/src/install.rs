@@ -1961,8 +1961,11 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
         doctor.check(fix.is_none(), &label, fix.as_deref().unwrap_or_default());
     }
 
-    let running = send(Pipe::Hook, "{}\n", Duration::from_millis(200)).is_ok();
-    let start_fix = if wants_elevated && !registered {
+    let reached = send(Pipe::Hook, "{}\n", Duration::from_millis(200));
+    let running = reached.is_ok();
+    let start_fix = if matches!(status_reply(reached), StatusReply::Stranger) {
+        stranger_fix(wants_elevated, &task)
+    } else if wants_elevated && !registered {
         // No task to run yet.
         to_elevate.to_owned()
     } else if wants_elevated {
@@ -2032,11 +2035,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
             StatusReply::Refused | StatusReply::Stranger => doctor.check(
                 false,
                 "daemon answers",
-                &format!(
-                    "{}: end it, then {}",
-                    daifuku_win::pipe::NOT_THE_DAEMON,
-                    start_again(wants_elevated, &task),
-                ),
+                &stranger_fix(wants_elevated, &task),
             ),
             StatusReply::Silent => doctor.check(
                 false,
@@ -2199,6 +2198,16 @@ fn patient_status(tries: usize, mut ask: impl FnMut() -> StatusReply) -> StatusR
         }
     }
     StatusReply::Stuck
+}
+
+/// What to do about another account's process that answers in the daemon's
+/// place.
+fn stranger_fix(wants_elevated: bool, task: &str) -> String {
+    format!(
+        "{}: end it, then {}",
+        daifuku_win::pipe::NOT_THE_DAEMON,
+        start_again(wants_elevated, task)
+    )
 }
 
 /// Reads what [`send`] returned for `status`. A wait that timed out is how

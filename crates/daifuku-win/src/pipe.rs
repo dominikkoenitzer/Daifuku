@@ -15,8 +15,8 @@
 //!
 //! Both are created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a process that
 //! grabbed the name first makes the daemon fail loudly instead of sharing it,
-//! and the control client checks before it sends anything that whoever
-//! answers is elevated or runs as the same account as the client.
+//! and a client checks before it sends anything that whoever answers is
+//! elevated or runs as the same account as the client.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -116,8 +116,9 @@ impl Pipe {
     }
 }
 
-/// What the control client says of a server it will not talk to.
-pub const NOT_THE_DAEMON: &str = "the process answering on Daifuku's control pipe is neither an elevated daemon nor one of yours";
+/// What a client says of a server it will not talk to.
+pub const NOT_THE_DAEMON: &str =
+    "the process answering on Daifuku's pipe is neither an elevated daemon nor one of yours";
 
 /// One server instance of a pipe. The daemon creates a few per pipe, one
 /// thread each, and every thread loops on [`Instance::accept`].
@@ -493,13 +494,24 @@ impl Drop for Connection<'_> {
 ///
 /// # Errors
 ///
-/// When no daemon is listening, the control server is neither elevated nor
-/// this user's, or the exchange fails.
+/// When no daemon is listening, the server is neither elevated nor this
+/// user's, or the exchange fails.
 pub fn send(pipe: Pipe, line: &str, wait: Duration) -> io::Result<Option<String>> {
     send_to(&pipe.name(), pipe, line, wait)
 }
 
 fn send_to(name: &str, pipe: Pipe, line: &str, wait: Duration) -> io::Result<Option<String>> {
+    send_if(trusted_server, name, pipe, line, wait)
+}
+
+/// [`send`], to a server whose process id `trusted` accepts.
+fn send_if(
+    trusted: impl Fn(u32) -> bool,
+    name: &str,
+    pipe: Pipe,
+    line: &str,
+    wait: Duration,
+) -> io::Result<Option<String>> {
     // The hook asks for exactly what its access list grants the user.
     let access = match pipe {
         Pipe::Hook => FILE_WRITE_DATA.0,
@@ -508,11 +520,10 @@ fn send_to(name: &str, pipe: Pipe, line: &str, wait: Duration) -> io::Result<Opt
     let deadline = Instant::now() + wait;
     let handle = connect(name, access, deadline)?;
     let h = raw(&handle);
-    if pipe == Pipe::Control && !trusted_server(server_of(h)) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            NOT_THE_DAEMON,
-        ));
+    // A hook's line names folders, tools and questions, so it is held back
+    // from a stranger as a command is.
+    if !trusted(server_of(h)) {
+        return Err(stranger());
     }
     let event = event()?;
     if pipe == Pipe::Hook {
@@ -552,10 +563,7 @@ fn ask_at(name: &str, line: &str, wait: Duration, answer: Duration) -> io::Resul
     )?;
     let h = raw(&handle);
     if !trusted_server(server_of(h)) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the process answering on Daifuku's hook pipe is neither an elevated daemon nor one of yours",
-        ));
+        return Err(stranger());
     }
     let event = event()?;
     write_all(h, raw(&event), line.as_bytes(), Some(Instant::now() + wait))?;
@@ -641,10 +649,15 @@ fn exchange(handle: HANDLE, event: HANDLE, line: &str, wait: Duration) -> io::Re
     read_reply(handle, event)
 }
 
-/// Whether the control client may talk to process `server`: an elevated one,
+/// Another account's process answers on the pipe.
+fn stranger() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, NOT_THE_DAEMON)
+}
+
+/// Whether a client may talk to process `server`: an elevated one,
 /// which only an administrator could have started, or one of this same
-/// account, which can do nothing with a request the account could not do
-/// itself. Another user's process is turned away.
+/// account, which can do nothing with a request, and learn nothing from a hook,
+/// that the account could not itself. Another user's process is turned away.
 fn trusted_server(server: u32) -> bool {
     process::is_elevated(server) == Some(true) || process::runs_as_this_user(server) == Some(true)
 }
@@ -856,6 +869,37 @@ mod tests {
             assert!(!trusted_server(4));
         }
         assert!(!trusted_server(u32::MAX));
+    }
+
+    /// Another user signed in to the same PC can take the name while no
+    /// daemon runs. Neither pipe's client gives such a server a word.
+    #[test]
+    fn a_stranger_who_took_the_name_is_told_nothing() {
+        for (pipe, wait) in [
+            (Pipe::Hook, Duration::from_millis(500)),
+            (Pipe::Control, Duration::from_secs(2)),
+        ] {
+            let name = private_name();
+            let mut instance = instances_at(&name, &pipe.sddl(false), 1).unwrap().remove(0);
+            let server = std::thread::spawn(move || {
+                instance
+                    .accept()
+                    .unwrap()
+                    .read_line(Duration::from_secs(1))
+                    .unwrap_or_default()
+            });
+            let asked = std::cell::Cell::new(0);
+            let stranger = |server| {
+                asked.set(server);
+                false
+            };
+            let sent = send_if(stranger, &name, pipe, "{\"cwd\":\"x\"}\n", wait);
+            let e = sent.unwrap_err();
+            assert_eq!(asked.get(), process::current(), "the server is known");
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{pipe:?}: {e}");
+            assert_eq!(e.to_string(), NOT_THE_DAEMON);
+            assert_eq!(server.join().unwrap(), "", "{pipe:?}");
+        }
     }
 
     /// A hook that asks for a task holds its instance until the answer comes.

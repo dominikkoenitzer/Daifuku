@@ -67,9 +67,10 @@ nothing with more rights than the user has: a fleet with `"admin": true` is
 refused with a message naming the `elevated` key. For an elevated daemon,
 only SYSTEM and Administrators are in the list, and the pipe carries a high
 mandatory label, so no process below high integrity can open it whatever
-else is true. Before it sends anything, the command line checks that
-whoever answers on the pipe runs elevated or as the same user, so a process
-of another account that squatted the name cannot collect commands. From a
+else is true. Before they send anything, the command line and the hooks
+check that whoever answers on their pipe runs elevated or as the same user,
+so a process of another account that took the name while no daemon ran can
+collect neither commands nor what agents report. From a
 terminal that is not elevated, against an elevated daemon, `daifuku status`
 reports only what files, the registry, the process list and Task Scheduler
 show any user, and names the command to run in an administrator terminal.

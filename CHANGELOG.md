@@ -27,6 +27,10 @@
   called a missing file. The last one to uninstall removes it.
 - What an agent reports while an update runs is no longer lost: the hook waits
   up to five seconds for the new daemon.
+- Agent hooks and `daifuku status-line` report only to a daemon that runs
+  elevated or as you. Another user signed in to the same PC could take the
+  pipe's name before the daemon started, and read folders and questions.
+  `doctor` says when someone did.
 - The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
   events`.
 
