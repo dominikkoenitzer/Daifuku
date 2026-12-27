@@ -143,14 +143,16 @@
     "code": "{\n  \"fleets\": [\n    { \"name\": \"agents\", \"count\": 6, \"monitor\": \"portrait\" },\n    {\n      \"name\": \"site\",\n      \"count\": 4,\n      \"monitor\": \"primary\",\n      \"directory\": \"C:\\\\src\\\\site\",\n      \"hotkey\": \"ctrl + alt + w\"\n    }\n  ]\n}"
   },
   "new": {
-    "version": "0.4.7",
+    "version": "0.4.8",
     "items": [
-      "Signing out of Windows no longer loses the terminals <code>daifuku restore</code> opens again.",
-      "A session whose terminal did not open, such as one in a folder on a drive that is not there yet, is kept and tried again at the next <code>open</code>.",
-      "An agent that runs another one in a tool no longer loses its state, its label or its next task to it.",
-      "A window you open while a fleet opens is no longer taken for one of its terminals.",
-      "On a PC with several users, Daifuku no longer runs a config that another account may change.",
-      "<code>daifuku open</code> and <code>daifuku close</code> fail and say how many when some terminals did not open or close."
+      "A mistake in the config at the start no longer puts open terminals out of their cells for good: they are back once the file loads.",
+      "Without Windows Terminal, install and <code>daifuku open</code> say how to get it.",
+      "With several subagents at work, a question from one of them is no longer missed, and an agent that was handed a task shows working at once.",
+      "Uninstall takes only your own part while another user of the PC still has Daifuku.",
+      "What an agent reports while an update runs is no longer lost.",
+      "Agent hooks report only to a daemon that runs elevated or as you.",
+      "Daifuku now refuses a list where the config needs an object.",
+      "<code>daifuku uninstall</code> over SSH removes nothing and says where to run it."
     ]
   },
   "requirements": [
