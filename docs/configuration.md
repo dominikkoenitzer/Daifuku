@@ -390,7 +390,8 @@ list the profile's folder under `accounts` too to give it a name or a
 `warn`. The numbers are as old as the last answer any of the account's
 agents got, and `daifuku status` says how old; once a window resets they
 no longer hold until the next answer. Codex has no status line to report
-from.
+from. `daifuku uninstall` leaves the setting, which is yours, and names the
+file to take it out of.
 
 ### Stopping
 

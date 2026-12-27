@@ -172,6 +172,8 @@ pub struct Facts {
     pub profile: PathBuf,
     /// Whether an install by this user is noted beside the programs.
     pub noted: bool,
+    /// The settings files whose status line runs `daifuku status-line`.
+    pub status_lines: Vec<PathBuf>,
     /// The profile folder of another user of this PC who still has Daifuku.
     pub other: Option<PathBuf>,
 }
@@ -272,6 +274,9 @@ pub enum Step {
         file: PathBuf,
         change: Result<usize, String>,
     },
+    /// Leave the status line in `file`, which the user set to
+    /// `daifuku status-line`, and say so.
+    LeaveStatusLine { file: PathBuf },
     /// Take `dir` off the machine `PATH`; `present` when it is on it.
     RemoveFromPath { dir: PathBuf, present: bool },
     /// Delete the binaries and their folder; `present` when it exists.
@@ -301,6 +306,11 @@ pub enum Step {
     /// Keep a data folder, which holds `what`.
     KeepData { dir: PathBuf, what: &'static str },
 }
+
+/// What an uninstall says of a status line of Claude Code's that calls
+/// Daifuku.
+const STATUS_LINE_LEFT: &str =
+    "its `statusLine`, which you set yourself, still calls daifuku; take it out";
 
 /// Why an uninstall leaves the program, its `PATH` entry and the one in
 /// Settings: the user whose profile is `other`.
@@ -354,6 +364,15 @@ impl Facts {
         });
         let exe = to.join("daifuku.exe").to_string_lossy().into_owned();
         let (files, accounts_unread) = hook_files();
+        let status_lines = files
+            .iter()
+            .map(|f| &f.file)
+            .filter(|f| {
+                let calls = |s: &mut serde_json::Value| Ok(agents::calls_status_line(s).into());
+                f.is_file() && predict_edit(f, shell, profile.as_deref(), calls) == Ok(1)
+            })
+            .cloned()
+            .collect();
         let hooks = files
             .into_iter()
             .map(
@@ -438,6 +457,7 @@ impl Facts {
             legacy_task_ours,
             hooks,
             accounts_unread,
+            status_lines,
             size,
             app_entry: apps::exists(),
             profile: home,
@@ -702,6 +722,9 @@ pub fn uninstall_plan(facts: &Facts, purge: bool) -> Vec<Step> {
             change: h.uninstall.clone(),
         });
     }
+    for file in &facts.status_lines {
+        steps.push(Step::LeaveStatusLine { file: file.clone() });
+    }
     let other = facts.other.clone().filter(|_| facts.installed);
     let shared = other.is_some();
     if let Some(other) = other {
@@ -954,6 +977,9 @@ impl Step {
                 )],
                 Err(why) => vec![at("leave_hooks", file, Some(why.clone()))],
             },
+            Self::LeaveStatusLine { file } => {
+                vec![at("leave_status_line", file, Some(STATUS_LINE_LEFT.into()))]
+            }
             Self::RemoveFromPath { dir, present } => {
                 if *present {
                     vec![at("remove_from_path", dir, Some("the machine PATH".into()))]
@@ -1576,6 +1602,9 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                     ),
                 }
             }
+        }
+        Step::LeaveStatusLine { file } => {
+            println!("left         {}: {STATUS_LINE_LEFT}", file.display());
         }
         Step::RemoveFromPath { dir, .. } => match environment::remove_from_machine_path(dir) {
             Ok(true) => {
@@ -2976,6 +3005,7 @@ mod tests {
             app_entry: false,
             profile: PathBuf::from(r"C:\Users\u"),
             noted: false,
+            status_lines: Vec::new(),
             other: None,
         }
     }
@@ -3639,6 +3669,27 @@ mod tests {
             purged.last(),
             Some(&("remove_folder", r"C:\ProgramData\Daifuku".to_owned()))
         );
+    }
+
+    /// The user put it there, as the docs say, so it is the user's to remove.
+    #[test]
+    fn an_uninstall_names_a_status_line_that_still_calls_daifuku() {
+        let mut f = installed();
+        let file = PathBuf::from(r"C:\Users\u\.claude\settings.json");
+        let left = |f: &Facts| -> Vec<_> {
+            uninstall_plan(f, false)
+                .iter()
+                .flat_map(Step::describe)
+                .filter(|s| s.action == "leave_status_line")
+                .collect()
+        };
+        assert!(left(&f).is_empty());
+        f.status_lines.push(file.clone());
+        let said = left(&f);
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].target, file.display().to_string());
+        assert_eq!(said[0].detail.as_deref(), Some(STATUS_LINE_LEFT));
+        assert!(!names(&install_plan(&f, &ALL)).contains(&"leave_status_line"));
     }
 
     #[test]

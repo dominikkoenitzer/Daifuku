@@ -34,6 +34,7 @@
 - `daifuku wait` keeps to its `--timeout` when the daemon hangs, and says
   `exited`, not `closed`, when an agent ended in a terminal of your own that
   is still open.
+- Uninstall names each settings file whose status line still calls Daifuku.
 - The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
   events`.
 

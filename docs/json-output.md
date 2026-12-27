@@ -501,6 +501,7 @@ real command's other options: `--no-hooks` and `--no-start` for install,
 | `start_daemon` | install | Start the daemon now with your own rights, no logon task. |
 | `add_hooks` | install | Add or update Daifuku's hooks in an agent's settings. |
 | `keep_hooks` | install | The settings have the hooks already. |
+| `leave_status_line` | uninstall | Claude Code's status line in this file runs `daifuku status-line`. You set it yourself, so it stays; take it out. |
 | `leave_hooks` | both | The settings stay as they are; `detail` says why. |
 | `remove_hooks` | uninstall | Remove Daifuku's hooks from an agent's settings. |
 | `keep_program` | uninstall | Another user of this PC still has Daifuku, whose profile folder `detail` names: the program, its `PATH` entry and the one in Settings stay for them, and the last one to uninstall removes them. It takes the place of the next three. |
