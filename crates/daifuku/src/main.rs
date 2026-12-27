@@ -471,10 +471,10 @@ fn main() -> ExitCode {
             ..
         } => {
             let result = install_cmd(no_hooks, no_start);
-            if pause && result.is_ok() {
-                println!("{INSTALLED}");
+            if pause && let Ok(ready) = &result {
+                println!("{}", last_word(*ready));
             }
-            let code = setup_result(result);
+            let code = setup_result(result.map(drop));
             if pause {
                 wait_for_enter();
             }
@@ -635,9 +635,16 @@ fn bare(own_console: bool, typed_input: bool, elevated: bool) -> Bare {
     }
 }
 
-/// The last word of an install started by a double click.
+/// The last word of an install started by a double click: `ready` as
+/// `install::install` returns it.
 #[cfg_attr(not(windows), allow(dead_code))]
-const INSTALLED: &str = "\nDaifuku is installed. In a new terminal, `daifuku doctor` checks the setup and `daifuku config` opens the settings.";
+const fn last_word(ready: bool) -> &'static str {
+    if ready {
+        "\nDaifuku is installed. In a new terminal, `daifuku doctor` checks the setup and `daifuku config` opens the settings."
+    } else {
+        "\nThe daemon does not run yet: look through the config, then open this program once more, or run `daifuku install` from an administrator terminal."
+    }
+}
 
 /// The offer to install, when Explorer started this with no command.
 /// `None` when this is not that case and the help should print instead.
@@ -678,10 +685,10 @@ fn from_explorer() -> Option<ExitCode> {
     }
     if !ask {
         let result = install_cmd(false, false);
-        if result.is_ok() {
-            println!("{INSTALLED}");
+        if let Ok(ready) = &result {
+            println!("{}", last_word(*ready));
         }
-        let code = setup_result(result);
+        let code = setup_result(result.map(drop));
         wait_for_enter();
         return Some(code);
     }
@@ -876,7 +883,7 @@ fn setup_result(r: anyhow::Result<()>) -> ExitCode {
 }
 
 #[cfg(windows)]
-fn install_cmd(no_hooks: bool, no_start: bool) -> anyhow::Result<()> {
+fn install_cmd(no_hooks: bool, no_start: bool) -> anyhow::Result<bool> {
     install::install(&install::Options { no_hooks, no_start })
         .inspect_err(|e| install::log_failure("install", e))
 }
@@ -951,7 +958,7 @@ fn doctor_cmd(json: bool) -> ExitCode {
 }
 
 #[cfg(not(windows))]
-fn install_cmd(_: bool, _: bool) -> anyhow::Result<()> {
+fn install_cmd(_: bool, _: bool) -> anyhow::Result<bool> {
     anyhow::bail!("daifuku runs on Windows only")
 }
 

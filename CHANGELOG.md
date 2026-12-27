@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Without Windows Terminal, install ends with installing that first, and
+  `daifuku open` and `spawn` say how to get it.
+- Every text on `"elevated": true` says that it takes two installs: the first
+  locks the config, the second starts the elevated daemon. A double click that
+  did the first no longer ends with "Daifuku is installed", and `daifuku
+  doctor` no longer names a logon task that is not there.
+
 ## 0.4.7, 2026-12-25
 
 - Signing out of Windows no longer loses the terminals `daifuku restore` and

@@ -356,12 +356,7 @@ impl Facts {
         let kept = config_exists && (locked || config_to_carry(&data).is_ok());
         // One that cannot be read counts as open, and so does one in a folder
         // where it could have been put.
-        let config_open = kept
-            && !(locked
-                && matches!(
-                    setup::config_is_locked(&data.join("daifuku.json")),
-                    Ok(true)
-                ));
+        let config_open = kept && !config_locked(&data);
         let config = if kept {
             read_config(&data.join("daifuku.json")).ok()
         } else {
@@ -1003,10 +998,11 @@ fn admin_without_elevation(config: &Config) -> Option<String> {
         .collect();
     (!config.elevated && !admin.is_empty()).then(|| {
         format!(
-            "{} {} administrator terminals, which needs \"elevated\": true in the config and `daifuku install` again; without it the daemon runs with your own rights and refuses {}",
+            "{} {} administrator terminals, which needs \"elevated\": true at the top of the config; without it the daemon runs with your own rights and refuses {}. To turn it on, set it and {}",
             admin.join(", "),
             if admin.len() == 1 { "opens" } else { "open" },
             if admin.len() == 1 { "it" } else { "them" },
+            config::TWO_INSTALLS
         )
     })
 }
@@ -1016,7 +1012,7 @@ fn admin_without_elevation(config: &Config) -> Option<String> {
 /// the install starts no daemon; `None` when it does not.
 fn elevation_held_back(facts: &Facts) -> Option<&'static str> {
     (facts.config_open && facts.config.as_ref().is_some_and(|c| c.elevated)).then_some(
-        "the config asks for \"elevated\": true but could be changed without administrator rights, so this install only locks it to administrators and starts no daemon: check it with `daifuku config`, then run `daifuku install` again",
+        "the config asks for \"elevated\": true but could be changed without administrator rights, so this install, the first of two, only locks it to administrators and starts no daemon: check it with `daifuku config`, then run `daifuku install` again, which starts the elevated daemon",
     )
 }
 
@@ -1136,7 +1132,11 @@ fn account_hooks_warning(facts: &Facts) -> Option<String> {
     })
 }
 
-pub fn install(options: &Options) -> anyhow::Result<()> {
+/// Installs, or updates in place, as [`install_plan`] lists it.
+///
+/// Returns whether Daifuku is set up: `false` when this install only locked a
+/// config that asks for elevation and another one has to follow.
+pub fn install(options: &Options) -> anyhow::Result<bool> {
     if !process::current_is_elevated() {
         bail!("installing needs an administrator terminal");
     }
@@ -1160,17 +1160,19 @@ pub fn install(options: &Options) -> anyhow::Result<()> {
         }
     }
 
-    if terminal::find().is_none() {
+    let terminal = terminal::find().is_some();
+    if !terminal {
         println!(
             "\nWindows Terminal is not installed; fleets need it (winget install Microsoft.WindowsTerminal)."
         );
     }
-    if let Some(note) = elevation_held_back(&facts)
+    let held_back = elevation_held_back(&facts);
+    if let Some(note) = held_back
         .map(str::to_owned)
         .or_else(|| setup_held_note(&facts))
     {
         println!("\nNote: {note}.");
-        return Ok(());
+        return Ok(held_back.is_none());
     }
     // From the config on disk, which an update keeps, so the key named is
     // the one the daemon registers.
@@ -1178,10 +1180,10 @@ pub fn install(options: &Options) -> anyhow::Result<()> {
     if let Some(note) = kept.as_ref().ok().and_then(admin_without_elevation) {
         println!("\nNote: {note}.");
     }
-    if let Some(line) = first_fleet_line(&kept, options.no_start, started) {
+    if let Some(line) = first_fleet_line(&kept, options.no_start, started, terminal) {
         println!("\n{line}");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The line that ends an install, from the config kept, `--no-start` and
@@ -1190,9 +1192,10 @@ fn first_fleet_line(
     kept: &Result<Config, String>,
     no_start: bool,
     started: bool,
+    terminal: bool,
 ) -> Option<String> {
     let elevated_kept = matches!(kept, Ok(c) if c.elevated);
-    Some(match kept.as_ref().map(how_to_open) {
+    let line = match kept.as_ref().map(how_to_open) {
         // An elevated daemon waits for the logon task at the next sign-in;
         // an ordinary one is started on demand by `daifuku open` or a hook.
         Ok(Some(how)) if no_start && elevated_kept => {
@@ -1209,7 +1212,17 @@ fn first_fleet_line(
         ),
         Ok(Some(how)) => format!("To open your first fleet, {how}."),
         Ok(None) => return None,
-        Err(e) => format!("The config does not read, so the daemon runs on its defaults: {e}"),
+        Err(e) => {
+            return Some(format!(
+                "The config does not read, so the daemon runs on its defaults: {e}"
+            ));
+        }
+    };
+    // No key and no command opens anything without it.
+    Some(if terminal {
+        line
+    } else {
+        format!("Install Windows Terminal first.\n{line}")
     })
 }
 
@@ -1683,13 +1696,13 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     // task is no fault there.
     let wants_elevated = matches!(&config, Some(Ok(c)) if c.elevated);
     let task = setup::user_sid().map(|sid| task_name(&sid));
+    let to_elevate = elevate_fix(paths::data_dir().is_some_and(|d| config_locked(&d)));
+    let registered = wants_elevated
+        && task
+            .as_deref()
+            .is_some_and(|t| setup::task_exists(t).is_ok_and(|found| found));
     if wants_elevated {
-        doctor.check(
-            task.as_deref()
-                .is_some_and(|t| setup::task_exists(t).is_ok_and(|found| found)),
-            "logon task registered",
-            "run `daifuku install`",
-        );
+        doctor.check(registered, "logon task registered", to_elevate);
     }
     let task = task.unwrap_or_else(|| task_name("<your SID>"));
     doctor.check(
@@ -1806,7 +1819,10 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     }
 
     let running = send(Pipe::Hook, "{}\n", Duration::from_millis(200)).is_ok();
-    let start_fix = if wants_elevated {
+    let start_fix = if wants_elevated && !registered {
+        // No task to run yet.
+        to_elevate.to_owned()
+    } else if wants_elevated {
         format!("sign out and in, or `schtasks /Run /TN {task}`")
     } else {
         "run `daifuku reload`, which starts it".to_owned()
@@ -1834,7 +1850,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                 doctor.check(
                     s.elevated == wants_elevated,
                     "daemon rights as the config asks",
-                    &rights_fix(s.elevated, &task),
+                    &rights_fix(s.elevated, &task, to_elevate),
                 );
                 doctor.check(
                     s.version == env!("CARGO_PKG_VERSION"),
@@ -1994,16 +2010,38 @@ fn stuck_fix(session: u32, wants_elevated: bool, task: &str) -> String {
     )
 }
 
+/// Whether only administrators may change the config in the data folder
+/// `data`, and the folder: then one install trusts it with elevation. Install
+/// and doctor both ask this. What cannot be read counts as open.
+fn config_locked(data: &Path) -> bool {
+    matches!(setup::is_locked(data), Ok(true))
+        && matches!(
+            setup::config_is_locked(&data.join("daifuku.json")),
+            Ok(true)
+        )
+}
+
+/// How to get the elevated daemon the config asks for, whose file is `locked`
+/// to administrators or not yet.
+const fn elevate_fix(locked: bool) -> &'static str {
+    if locked {
+        "run `daifuku install` from an administrator terminal, which registers the logon task and starts the elevated daemon through it"
+    } else {
+        config::TWO_INSTALLS
+    }
+}
+
 /// What to do about a daemon that runs `elevated` while the config asks for
-/// the other, whose logon task is `task`.
-fn rights_fix(elevated: bool, task: &str) -> String {
+/// the other, whose logon task is `task`; `to_elevate` as [`elevate_fix`]
+/// says it.
+fn rights_fix(elevated: bool, task: &str, to_elevate: &str) -> String {
     if elevated {
         format!(
             "it runs elevated, which the config does not ask for: run `daifuku install` again, which stops it, removes the logon task {task} if there is one and starts it with your own rights; or set \"elevated\": true to keep it"
         )
     } else {
         format!(
-            "the config says \"elevated\": true, but it runs with your own rights: run `daifuku install` again from an administrator terminal, which registers {task} to start it elevated, and start it through that task, not by hand"
+            "the config says \"elevated\": true, but it runs with your own rights: {to_elevate}. It then starts through the logon task {task}, not by hand"
         )
     }
 }
@@ -3019,6 +3057,7 @@ mod tests {
         assert!(!steps.contains(&"start_daemon"), "{steps:?}");
         let note = elevation_held_back(&f).unwrap();
         assert!(note.contains("run `daifuku install` again"), "{note}");
+        assert!(note.contains("the first of two"), "{note}");
         // The next install finds it locked.
         f.config_open = false;
         assert!(task_of(&f).is_some_and(|(elevated, _)| elevated));
@@ -3091,6 +3130,7 @@ mod tests {
                 .unwrap()
                 .starts_with("`a` opens administrator terminals"),
         );
+        assert!(note.contains("`daifuku install` twice"), "{note}");
         let asked =
             Config::from_json(r#"{"elevated":true,"fleets":[{"name":"a","admin":true}]}"#).unwrap();
         assert_eq!(admin_without_elevation(&asked), None);
@@ -4288,16 +4328,16 @@ mod tests {
         );
         let ordinary = Ok(Config::default());
         assert_eq!(
-            first_fleet_line(&ordinary, false, true).as_deref(),
+            first_fleet_line(&ordinary, false, true, true).as_deref(),
             Some(again.as_str())
         );
         // The key does nothing until the daemon that registers it runs.
         assert_eq!(
-            first_fleet_line(&ordinary, false, false).as_deref(),
+            first_fleet_line(&ordinary, false, false, true).as_deref(),
             Some(open)
         );
         assert_eq!(
-            first_fleet_line(&ordinary, true, true).as_deref(),
+            first_fleet_line(&ordinary, true, true, true).as_deref(),
             Some(open)
         );
         let elevated = Ok(Config {
@@ -4305,25 +4345,52 @@ mod tests {
             ..Config::default()
         });
         assert_eq!(
-            first_fleet_line(&elevated, true, true).as_deref(),
+            first_fleet_line(&elevated, true, true, true).as_deref(),
             Some("After your next sign-in, press ctrl + alt + return to open your first fleet.")
         );
         assert_eq!(
-            first_fleet_line(&elevated, false, true).as_deref(),
+            first_fleet_line(&elevated, false, true, true).as_deref(),
             Some(press)
         );
         let mut none = Config::default();
         none.fleets.clear();
-        assert_eq!(first_fleet_line(&Ok(none), false, false), None);
+        assert_eq!(first_fleet_line(&Ok(none), false, false, false), None);
         let broken = Err("expected value at line 1 column 1".to_owned());
         for started in [true, false] {
             assert_eq!(
-                first_fleet_line(&broken, false, started).as_deref(),
+                first_fleet_line(&broken, false, started, started).as_deref(),
                 Some(
                     "The config does not read, so the daemon runs on its defaults: expected value at line 1 column 1"
                 )
             );
         }
+    }
+
+    #[test]
+    fn without_windows_terminal_the_last_line_asks_for_it_first() {
+        let line =
+            |terminal| first_fleet_line(&Ok(Config::default()), false, true, terminal).unwrap();
+        assert_eq!(
+            line(false),
+            format!("Install Windows Terminal first.\n{}", line(true))
+        );
+    }
+
+    #[test]
+    fn a_first_install_of_two_is_not_called_done() {
+        assert!(crate::last_word(true).contains("Daifuku is installed"));
+        let held = crate::last_word(false);
+        assert!(!held.contains("is installed"), "{held}");
+        assert!(held.contains("does not run yet"), "{held}");
+    }
+
+    #[test]
+    fn doctor_asks_for_two_installs_only_while_the_config_is_open() {
+        assert!(elevate_fix(false).contains("`daifuku install` twice"));
+        assert!(!elevate_fix(true).contains("twice"));
+        let fix = rights_fix(false, "TASK", elevate_fix(false));
+        assert!(fix.contains("twice") && fix.contains("TASK"), "{fix}");
+        assert!(!rights_fix(true, "TASK", elevate_fix(false)).contains("twice"));
     }
 
     #[test]

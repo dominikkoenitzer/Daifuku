@@ -32,9 +32,11 @@ started), red its turn ended on an error, such as a rate limit.
 It works with Claude Code and Codex, in Windows Terminal. The daemon and its
 fleets run with your own rights by default. For fleets that open as
 administrator, which also keeps them out of a tiling window manager's reach,
-set `"elevated": true` at the top of the config, run `daifuku install` again,
-and set `"admin": true` on those fleets. The agent in such a terminal, and
-every command it runs, then runs as administrator.
+set `"elevated": true` at the top of the config and `"admin": true` on those
+fleets, then run `daifuku install` twice from an administrator terminal: the
+first locks the config, the second, once you have looked through it, starts
+the elevated daemon. The agent in such a terminal, and every command it runs,
+then runs as administrator.
 
 After install, `daifuku` works by name in every new terminal, and
 `daifuku doctor` checks the whole setup and says how to fix anything that is
