@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.8, 2026-12-27
 
 - Starting with a mistake in the config no longer takes the terminals of a
   fleet with `resume`, or spawned into a cell, out of their cells for good:
@@ -43,6 +43,15 @@
   that agent again. Its shell was taken for a second agent.
 - A sandboxed program, below medium integrity, can no longer open Daifuku's
   pipes to read, which held up commands for seconds at a time.
+- Daifuku now refuses a list where the config needs an object. It read the
+  list by position and used it without a word.
+- A backlog file that starts with a byte order mark is read from its first
+  task on.
+- Errors about the config and from the daemon stay on one line, also when a
+  name in them holds a line break.
+- `daifuku uninstall` over SSH, or in any other session than the desktop where
+  Daifuku runs, removes nothing and says where to run it. It left the daemon
+  running without its files.
 - The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
   events`.
 
