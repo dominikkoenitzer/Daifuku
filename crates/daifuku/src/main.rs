@@ -41,6 +41,8 @@ mod demo;
 mod install;
 mod local;
 mod output;
+#[cfg(windows)]
+mod users;
 mod validate;
 mod wait;
 
@@ -485,7 +487,7 @@ fn main() -> ExitCode {
             from_settings: true,
             ..
         } => uninstall_from_settings(purge),
-        Command::Uninstall { purge, .. } => setup_result(uninstall_cmd(purge)),
+        Command::Uninstall { purge, .. } => setup_result(uninstall_cmd(purge).map(drop)),
         Command::Doctor { format } => doctor_cmd(format.json),
         Command::Open { fleet, format } => control(&Request::Open { fleet }, format.json),
         Command::Snap { format } => control(&Request::Snap, format.json),
@@ -760,10 +762,12 @@ fn uninstall_from_settings(purge: bool) -> ExitCode {
     if process::current_is_elevated() {
         println!("Removing Daifuku.\n");
         let result = uninstall_cmd(purge);
-        if result.is_ok() {
-            println!("\nDaifuku is removed.");
+        match result {
+            Ok(true) => println!("\nDaifuku is removed."),
+            Ok(false) => println!("\nDaifuku is removed for you."),
+            Err(_) => {}
         }
-        let code = setup_result(result);
+        let code = setup_result(result.map(drop));
         wait_a_while();
         return code;
     }
@@ -804,7 +808,7 @@ fn uninstall_from_settings(purge: bool) -> ExitCode {
 
 #[cfg(not(windows))]
 fn uninstall_from_settings(purge: bool) -> ExitCode {
-    setup_result(uninstall_cmd(purge))
+    setup_result(uninstall_cmd(purge).map(drop))
 }
 
 /// Opens the config in the program Windows opens `.json` files with, or in
@@ -890,7 +894,7 @@ fn install_cmd(no_hooks: bool, no_start: bool) -> anyhow::Result<bool> {
 }
 
 #[cfg(windows)]
-fn uninstall_cmd(purge: bool) -> anyhow::Result<()> {
+fn uninstall_cmd(purge: bool) -> anyhow::Result<bool> {
     install::uninstall(purge).inspect_err(|e| install::log_failure("uninstall", e))
 }
 
@@ -964,7 +968,7 @@ fn install_cmd(_: bool, _: bool) -> anyhow::Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn uninstall_cmd(_: bool) -> anyhow::Result<()> {
+fn uninstall_cmd(_: bool) -> anyhow::Result<bool> {
     anyhow::bail!("daifuku runs on Windows only")
 }
 

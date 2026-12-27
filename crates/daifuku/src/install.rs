@@ -49,6 +49,7 @@ use daifuku_win::{environment, paths, process, setup, terminal};
 
 use crate::local;
 use crate::output::{Finding, Plan, PlanStep};
+use crate::users;
 
 const BINARIES: [&str; 2] = ["daifuku.exe", "daifukud.exe"];
 
@@ -167,6 +168,12 @@ pub struct Facts {
     pub size: u64,
     /// Whether Settings > Apps lists Daifuku already.
     pub app_entry: bool,
+    /// This user's profile folder.
+    pub profile: PathBuf,
+    /// Whether an install by this user is noted beside the programs.
+    pub noted: bool,
+    /// Whether another user of this PC still has Daifuku.
+    pub others: bool,
 }
 
 /// One agent's settings file, as [`Facts`] finds it.
@@ -206,6 +213,14 @@ pub enum Step {
     RepairDaemon { daemon: Option<Daemon>, to: PathBuf },
     /// List Daifuku in Settings > Apps with `values`.
     AppEntry { values: Vec<(&'static str, Value)> },
+    /// Note in `file` that the user with this `profile` has Daifuku, so that
+    /// another user's uninstall leaves the programs; `present` when it is
+    /// there already.
+    NoteUser {
+        file: PathBuf,
+        profile: PathBuf,
+        present: bool,
+    },
     /// Put `dir` on the machine `PATH`; `present` when it is there already.
     AddToPath { dir: PathBuf, present: bool },
     /// Lock the data folder to administrators; `found` as [`Facts::data_locked`].
@@ -266,11 +281,26 @@ pub enum Step {
     /// Take the write install gave on the config kept in the data folder
     /// away again, leaving `owner`, the user's SID, its owner.
     LockKeptConfig { file: PathBuf, owner: String },
+    /// Keep the binaries in `dir`, their `PATH` entry and the one in Settings
+    /// > Apps, as another user still has Daifuku, and forget the user `sid`.
+    KeepProgram { dir: PathBuf, sid: String },
+    /// Keep the data folder `dir`, which other users share, and with `purge`
+    /// delete what is in it for the user `sid` alone.
+    KeepShared {
+        dir: PathBuf,
+        sid: String,
+        purge: bool,
+    },
     /// Delete a data folder, which holds `what`.
     RemoveData { dir: PathBuf, what: &'static str },
     /// Keep a data folder, which holds `what`.
     KeepData { dir: PathBuf, what: &'static str },
 }
+
+/// Why an uninstall leaves the program, its `PATH` entry and the one in
+/// Settings.
+const PROGRAM_KEPT: &str =
+    "another user of this PC still has Daifuku; the last one to uninstall removes the program";
 
 /// What the data folder in ProgramData holds.
 const DATA: &str = "config, logs and saved state";
@@ -307,6 +337,9 @@ impl Facts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
         let profile = paths::profile_dir();
+        let home = profile.clone().context("no profile folder for this user")?;
+        let noted = users::note_of(&to, &sid).is_file();
+        let others = users::others(&to, &sid, &home);
         let exe = to.join("daifuku.exe").to_string_lossy().into_owned();
         let (files, accounts_unread) = hook_files();
         let hooks = files
@@ -395,6 +428,9 @@ impl Facts {
             accounts_unread,
             size,
             app_entry: apps::exists(),
+            profile: home,
+            noted,
+            others,
         })
     }
 }
@@ -507,6 +543,11 @@ pub fn install_plan(facts: &Facts, options: &Options) -> Vec<Step> {
     }
     steps.push(Step::AppEntry {
         values: app_entry(&facts.to, facts.size),
+    });
+    steps.push(Step::NoteUser {
+        file: users::note_of(&facts.to, &facts.sid),
+        profile: facts.profile.clone(),
+        present: facts.noted,
     });
     steps.push(Step::AddToPath {
         dir: facts.to.clone(),
@@ -649,25 +690,40 @@ pub fn uninstall_plan(facts: &Facts, purge: bool) -> Vec<Step> {
             change: h.uninstall.clone(),
         });
     }
-    steps.push(Step::RemoveFromPath {
-        dir: facts.to.clone(),
-        present: facts.on_path,
-    });
-    steps.push(Step::RemoveBinaries {
-        dir: facts.to.clone(),
-        present: facts.installed,
-    });
-    steps.push(Step::RemoveAppEntry {
-        present: facts.app_entry,
-    });
+    let shared = facts.installed && facts.others;
+    if shared {
+        steps.push(Step::KeepProgram {
+            dir: facts.to.clone(),
+            sid: facts.sid.clone(),
+        });
+    } else {
+        steps.push(Step::RemoveFromPath {
+            dir: facts.to.clone(),
+            present: facts.on_path,
+        });
+        steps.push(Step::RemoveBinaries {
+            dir: facts.to.clone(),
+            present: facts.installed,
+        });
+        steps.push(Step::RemoveAppEntry {
+            present: facts.app_entry,
+        });
+    }
     // Kept, it stays the user's, so the next install trusts no elevation in it.
-    if !purge && facts.config_open {
+    if (shared || !purge) && facts.config_open {
         steps.push(Step::LockKeptConfig {
             file: facts.data.join("daifuku.json"),
             owner: facts.sid.clone(),
         });
     }
-    let data = facts.data_locked.is_some().then_some((&facts.data, DATA));
+    let mut data = facts.data_locked.is_some().then_some((&facts.data, DATA));
+    if shared && let Some((dir, _)) = data.take() {
+        steps.push(Step::KeepShared {
+            dir: dir.clone(),
+            sid: facts.sid.clone(),
+            purge,
+        });
+    }
     let folders = data
         .into_iter()
         .chain(facts.user_data.iter().map(|d| (d, USER_DATA)));
@@ -738,6 +794,29 @@ impl Step {
                     text_of(values, "DisplayName"),
                     text_of(values, "DisplayVersion")
                 )),
+            )],
+            Self::NoteUser { file, present, .. } => {
+                if *present {
+                    Vec::new()
+                } else {
+                    vec![at(
+                        "note_user",
+                        file,
+                        Some("so another user's uninstall leaves the program".into()),
+                    )]
+                }
+            }
+            Self::KeepProgram { dir, .. } => {
+                vec![at("keep_program", dir, Some(PROGRAM_KEPT.into()))]
+            }
+            Self::KeepShared { dir, purge, .. } => vec![at(
+                "keep_folder",
+                dir,
+                Some(if *purge {
+                    "shared with another user; your own files in it go".into()
+                } else {
+                    "shared with another user".into()
+                }),
             )],
             Self::AddToPath { dir, present: true } => vec![at(
                 "keep_path",
@@ -1287,6 +1366,41 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                 config::io_reason(&e)
             ),
         },
+        Step::NoteUser { file, profile, .. } => {
+            if let Err(e) = users::note(file, profile) {
+                println!(
+                    "not noted    that you have Daifuku, so another user's uninstall may remove it: {}",
+                    config::io_reason(&e)
+                );
+            }
+        }
+        Step::KeepProgram { dir, sid } => {
+            let note = users::note_of(dir, sid);
+            if let Err(e) = std::fs::remove_file(&note)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                println!(
+                    "left         {} ({})",
+                    note.display(),
+                    config::io_reason(&e)
+                );
+            }
+            println!("kept         {}: {PROGRAM_KEPT}", dir.display());
+        }
+        Step::KeepShared { dir, sid, purge } => {
+            if *purge {
+                let gone = users::remove_own_files(dir, sid).map_err(|e| {
+                    anyhow!(config::failed(
+                        &format!("could not remove your files in {}", dir.display()),
+                        &e
+                    ))
+                })?;
+                if gone > 0 {
+                    println!("removed      your saved state from {}", dir.display());
+                }
+            }
+            println!("kept         {} (shared with another user)", dir.display());
+        }
         Step::AddToPath { dir, .. } => match environment::add_to_machine_path(dir) {
             Ok(true) => {
                 environment::broadcast_environment_change();
@@ -1525,7 +1639,9 @@ fn how_to_open(config: &Config) -> Option<String> {
     })
 }
 
-pub fn uninstall(purge: bool) -> anyhow::Result<()> {
+/// Uninstalls as [`uninstall_plan`] lists it. Returns whether the program is
+/// gone: `false` when another user still has it.
+pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
     if !process::current_is_elevated() {
         bail!("{UNINSTALL_NEEDS}");
     }
@@ -1539,6 +1655,9 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
     drop(installing);
     if let Some(warning) = account_hooks_warning(&facts) {
         println!("\n{warning}");
+    }
+    if facts.installed && facts.others {
+        return Ok(false);
     }
     // This program, moved aside because it runs, goes once it has exited.
     let moved = std::env::temp_dir().join(aside_name("daifuku.exe"));
@@ -1558,7 +1677,7 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
             .stderr(std::process::Stdio::null())
             .spawn();
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The arguments for a `cmd.exe` without a window that deletes `file` once
@@ -2281,6 +2400,8 @@ fn remove_binaries(dir: &Path, aside: &Path) -> (Vec<PathBuf>, std::io::Result<(
     // Old binaries an install renamed aside go first; one a program still
     // runs from is moved as the binaries are.
     let _ = setup::remove_old_binaries(dir);
+    // Whoever is still in it has no account here any more.
+    let _ = std::fs::remove_dir_all(dir.join(users::FOLDER));
     let old = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -2588,7 +2709,7 @@ fn files_for(
 
 /// Whether two paths name the same file as written: in any case and with or
 /// without a separator at the end.
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let key = |p: &Path| {
         p.components()
             .map(|c| c.as_os_str().to_ascii_lowercase())
@@ -2832,6 +2953,9 @@ mod tests {
             terminal: true,
             size: 3_000_000,
             app_entry: false,
+            profile: PathBuf::from(r"C:\Users\u"),
+            noted: false,
+            others: false,
         }
     }
 
@@ -2844,6 +2968,7 @@ mod tests {
         f.on_path = true;
         f.installed = true;
         f.app_entry = true;
+        f.noted = true;
         f.data_locked = Some(true);
         f.config_exists = true;
         f.config_kept = true;
@@ -2882,6 +3007,10 @@ mod tests {
                 ("copy", r"C:\Program Files\Daifuku\daifuku.exe".to_owned()),
                 ("copy", r"C:\Program Files\Daifuku\daifukud.exe".to_owned()),
                 ("add_app_entry", ENTRY.to_owned()),
+                (
+                    "note_user",
+                    format!(r"C:\Program Files\Daifuku\users\{SID}")
+                ),
                 ("add_to_path", r"C:\Program Files\Daifuku".to_owned()),
                 ("create_folder", r"C:\ProgramData\Daifuku".to_owned()),
                 (
@@ -3492,6 +3621,78 @@ mod tests {
     }
 
     #[test]
+    fn an_uninstall_leaves_the_program_while_another_user_has_it() {
+        let mut f = installed();
+        f.others = true;
+        f.config_open = true;
+        let mine = PathBuf::from(r"C:\Users\u\AppData\Local\Daifuku");
+        f.user_data = Some(mine.clone());
+        f.task = true;
+        for purge in [false, true] {
+            let steps = uninstall_plan(&f, purge);
+            let own = if purge {
+                "remove_folder"
+            } else {
+                "keep_folder"
+            };
+            assert_eq!(
+                actions(&steps),
+                [
+                    ("stop_daemon", "daifukud".to_owned()),
+                    ("remove_task", task_name(SID)),
+                    (
+                        "remove_hooks",
+                        r"C:\Users\u\.claude\settings.json".to_owned()
+                    ),
+                    ("remove_hooks", r"C:\Users\u\.codex\hooks.json".to_owned()),
+                    ("keep_program", r"C:\Program Files\Daifuku".to_owned()),
+                    (
+                        "keep_config",
+                        r"C:\ProgramData\Daifuku\daifuku.json".to_owned()
+                    ),
+                    ("keep_folder", r"C:\ProgramData\Daifuku".to_owned()),
+                    (own, mine.display().to_string()),
+                ],
+                "purge: {purge}"
+            );
+            assert!(steps.iter().any(
+                |s| matches!(s, Step::KeepShared { sid, purge: p, .. } if sid == SID && *p == purge)
+            ));
+        }
+        // Without the program there is nothing to leave for anyone.
+        f.installed = false;
+        assert!(names(&uninstall_plan(&f, false)).contains(&"remove_app_entry"));
+    }
+
+    #[test]
+    fn an_uninstall_that_leaves_the_program_forgets_its_user_and_the_last_one_takes_all() {
+        let dir = std::env::temp_dir().join(format!("daifuku-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (to, home) = (dir.join("Daifuku"), dir.join("u"));
+        std::fs::create_dir_all(&home).unwrap();
+        let (mine, other) = (users::note_of(&to, SID), users::note_of(&to, "S-1-5-21-9"));
+        for file in [&mine, &other] {
+            run(&Step::NoteUser {
+                file: file.clone(),
+                profile: home.clone(),
+                present: false,
+            })
+            .unwrap();
+        }
+        std::fs::write(to.join("daifuku.exe"), "x").unwrap();
+        run(&Step::KeepProgram {
+            dir: to.clone(),
+            sid: SID.into(),
+        })
+        .unwrap();
+        assert!(to.join("daifuku.exe").is_file() && other.is_file() && !mine.exists());
+        let (left, removed) = remove_binaries(&to, &dir);
+        assert!(left.is_empty() && removed.is_ok(), "{left:?} {removed:?}");
+        assert!(!to.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_uninstall_that_keeps_the_config_takes_the_users_write_off_it() {
         let mut f = installed();
         f.config_open = true;
@@ -3665,9 +3866,9 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             )
         );
-        assert_eq!(json["steps"][7]["action"], "start_daemon");
+        assert_eq!(json["steps"][8]["action"], "start_daemon");
         assert_eq!(
-            json["steps"][7]["detail"],
+            json["steps"][8]["detail"],
             "with your own rights, no logon task"
         );
         assert_eq!(json["notes"].as_array().map(Vec::len), Some(1));

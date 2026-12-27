@@ -22,6 +22,9 @@
 - An agent that was handed a task shows working at once. It showed done until
   its first tool, and `daifuku wait` took that for the end.
 - A task heading inside an HTML comment in a backlog is not handed out.
+- Uninstall takes only your own part while another user of the PC still has
+  Daifuku, and says so. It removed the program for everyone, whose hooks then
+  called a missing file. The last one to uninstall removes it.
 - The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
   events`.
 

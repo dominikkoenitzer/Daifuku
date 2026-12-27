@@ -302,9 +302,11 @@ dots next to Daifuku and choose Uninstall (on Windows 10, Settings > Apps >
 Apps & features, Daifuku, Uninstall). Windows asks for permission, and a
 window lists what was removed. Uninstall takes out the program, its entry in
 Settings, the `PATH` entry, any logon task and the hooks, and keeps your
-config, logs and saved state. From an administrator terminal,
+config, logs and saved state. While another user of the PC still has Daifuku,
+it takes out only your part, the daemon, logon task and hooks, and the last
+one to uninstall removes the program. From an administrator terminal,
 `daifuku uninstall` does the same, and `daifuku uninstall --purge` removes
-those too.
+those too, except the config the others share.
 `daifuku uninstall --dry-run`, with `--purge` or without, lists what it would
 remove. The downloaded `daifuku.exe`, or the folder you extracted a zip into,
 can be deleted at any time.
