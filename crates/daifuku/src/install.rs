@@ -172,8 +172,8 @@ pub struct Facts {
     pub profile: PathBuf,
     /// Whether an install by this user is noted beside the programs.
     pub noted: bool,
-    /// Whether another user of this PC still has Daifuku.
-    pub others: bool,
+    /// The profile folder of another user of this PC who still has Daifuku.
+    pub other: Option<PathBuf>,
 }
 
 /// One agent's settings file, as [`Facts`] finds it.
@@ -282,9 +282,13 @@ pub enum Step {
     /// away again, leaving `owner`, the user's SID, its owner.
     LockKeptConfig { file: PathBuf, owner: String },
     /// Keep the binaries in `dir`, their `PATH` entry and the one in Settings
-    /// > Apps, as another user still has Daifuku, and note that the user `sid`
+    /// > Apps, as the user with the profile `other` still has Daifuku, and note that the user `sid`
     /// has it no more.
-    KeepProgram { dir: PathBuf, sid: String },
+    KeepProgram {
+        dir: PathBuf,
+        sid: String,
+        other: PathBuf,
+    },
     /// Keep the data folder `dir`, which other users share, and with `purge`
     /// delete what is in it for the user `sid` alone.
     KeepShared {
@@ -299,9 +303,13 @@ pub enum Step {
 }
 
 /// Why an uninstall leaves the program, its `PATH` entry and the one in
-/// Settings.
-const PROGRAM_KEPT: &str =
-    "another user of this PC still has Daifuku; the last one to uninstall removes the program";
+/// Settings: the user whose profile is `other`.
+fn program_kept(other: &Path) -> String {
+    format!(
+        "{} still has Daifuku; the last user to uninstall removes the program",
+        other.display()
+    )
+}
 
 /// What the data folder in ProgramData holds.
 const DATA: &str = "config, logs and saved state";
@@ -339,8 +347,11 @@ impl Facts {
         );
         let profile = paths::profile_dir();
         let home = profile.clone().context("no profile folder for this user")?;
-        let noted = users::has_it(&users::note_of(&to, &sid));
-        let others = users::others(&to, &sid, &home);
+        let noted = users::noted(&users::note_of(&to, &sid)) == users::Noted::Has;
+        let accounts = daifuku_win::accounts::profiles().unwrap_or_else(|_| users::accounts(&to));
+        let other = users::other(&to, &sid, &home, &accounts, |sid| {
+            setup::task_exists(&task_name(sid)).unwrap_or(false)
+        });
         let exe = to.join("daifuku.exe").to_string_lossy().into_owned();
         let (files, accounts_unread) = hook_files();
         let hooks = files
@@ -431,7 +442,7 @@ impl Facts {
             app_entry: apps::exists(),
             profile: home,
             noted,
-            others,
+            other,
         })
     }
 }
@@ -691,9 +702,11 @@ pub fn uninstall_plan(facts: &Facts, purge: bool) -> Vec<Step> {
             change: h.uninstall.clone(),
         });
     }
-    let shared = facts.installed && facts.others;
-    if shared {
+    let other = facts.other.clone().filter(|_| facts.installed);
+    let shared = other.is_some();
+    if let Some(other) = other {
         steps.push(Step::KeepProgram {
+            other,
             dir: facts.to.clone(),
             sid: facts.sid.clone(),
         });
@@ -807,8 +820,8 @@ impl Step {
                     )]
                 }
             }
-            Self::KeepProgram { dir, .. } => {
-                vec![at("keep_program", dir, Some(PROGRAM_KEPT.into()))]
+            Self::KeepProgram { dir, other, .. } => {
+                vec![at("keep_program", dir, Some(program_kept(other)))]
             }
             Self::KeepShared { dir, purge, .. } => vec![at(
                 "keep_folder",
@@ -1375,7 +1388,7 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                 );
             }
         }
-        Step::KeepProgram { dir, sid } => {
+        Step::KeepProgram { dir, sid, other } => {
             let note = users::note_of(dir, sid);
             if let Err(e) = users::leave(&note) {
                 println!(
@@ -1384,7 +1397,7 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                     config::io_reason(&e)
                 );
             }
-            println!("kept         {}: {PROGRAM_KEPT}", dir.display());
+            println!("kept         {}: {}", dir.display(), program_kept(other));
         }
         Step::KeepShared { dir, sid, purge } => {
             if *purge {
@@ -1655,7 +1668,7 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
     if let Some(warning) = account_hooks_warning(&facts) {
         println!("\n{warning}");
     }
-    if facts.installed && facts.others {
+    if facts.installed && facts.other.is_some() {
         return Ok(false);
     }
     // This program, moved aside because it runs, goes once it has exited.
@@ -2954,7 +2967,7 @@ mod tests {
             app_entry: false,
             profile: PathBuf::from(r"C:\Users\u"),
             noted: false,
-            others: false,
+            other: None,
         }
     }
 
@@ -3622,7 +3635,7 @@ mod tests {
     #[test]
     fn an_uninstall_leaves_the_program_while_another_user_has_it() {
         let mut f = installed();
-        f.others = true;
+        f.other = Some(PathBuf::from(r"C:\Users\ben"));
         f.config_open = true;
         let mine = PathBuf::from(r"C:\Users\u\AppData\Local\Daifuku");
         f.user_data = Some(mine.clone());
@@ -3658,6 +3671,16 @@ mod tests {
                 |s| matches!(s, Step::KeepShared { sid, purge: p, .. } if sid == SID && *p == purge)
             ));
         }
+        // One plain line, which names who still has it.
+        let kept = uninstall_plan(&f, false)
+            .iter()
+            .flat_map(Step::describe)
+            .find(|s| s.action == "keep_program")
+            .and_then(|s| s.detail);
+        assert_eq!(
+            kept.as_deref(),
+            Some(r"C:\Users\ben still has Daifuku; the last user to uninstall removes the program")
+        );
         // Without the program there is nothing to leave for anyone.
         f.installed = false;
         assert!(names(&uninstall_plan(&f, false)).contains(&"remove_app_entry"));
@@ -3682,10 +3705,12 @@ mod tests {
         run(&Step::KeepProgram {
             dir: to.clone(),
             sid: SID.into(),
+            other: home.clone(),
         })
         .unwrap();
         assert!(to.join("daifuku.exe").is_file());
-        assert!(users::has_it(&other) && users::has_left(&mine));
+        assert_eq!(users::noted(&other), users::Noted::Has);
+        assert_eq!(users::noted(&mine), users::Noted::Left);
         let (left, removed) = remove_binaries(&to, &dir);
         assert!(left.is_empty() && removed.is_ok(), "{left:?} {removed:?}");
         assert!(!to.exists());

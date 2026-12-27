@@ -503,7 +503,7 @@ real command's other options: `--no-hooks` and `--no-start` for install,
 | `keep_hooks` | install | The settings have the hooks already. |
 | `leave_hooks` | both | The settings stay as they are; `detail` says why. |
 | `remove_hooks` | uninstall | Remove Daifuku's hooks from an agent's settings. |
-| `keep_program` | uninstall | Another user of this PC still has Daifuku: the program, its `PATH` entry and the one in Settings stay for them, and the last one to uninstall removes them. It takes the place of the next three. |
+| `keep_program` | uninstall | Another user of this PC still has Daifuku, whose profile folder `detail` names: the program, its `PATH` entry and the one in Settings stay for them, and the last one to uninstall removes them. It takes the place of the next three. |
 | `remove_from_path` | uninstall | Take the install folder off the machine `PATH`. |
 | `remove_folder` | uninstall | Delete the install folder, or with `--purge` the data folder. |
 | `remove_app_entry` | uninstall | Take Daifuku out of Settings > Apps > Installed apps. |

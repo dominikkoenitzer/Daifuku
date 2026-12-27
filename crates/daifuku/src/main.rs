@@ -1090,7 +1090,9 @@ fn hook(ask: bool) {
     let left = || {
         daifuku_win::paths::install_dir()
             .zip(daifuku_win::setup::user_sid())
-            .is_some_and(|(dir, sid)| users::has_left(&users::note_of(&dir, &sid)))
+            .is_some_and(|(dir, sid)| {
+                users::noted(&users::note_of(&dir, &sid)) == users::Noted::Left
+            })
     };
     let start = || !left() && start_daemon();
     let mut sent = deliver(wait);

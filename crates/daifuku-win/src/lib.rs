@@ -28,6 +28,7 @@
 #![cfg(windows)]
 
 pub mod access;
+pub mod accounts;
 pub mod apps;
 pub mod clock;
 pub mod console;
