@@ -1771,6 +1771,15 @@ mod tests {
     }
 
     #[test]
+    fn the_defaults_are_the_documented_ones() {
+        let c = Config::default();
+        assert!(!c.sound && !c.elevated);
+        assert!(c.border.enabled && c.border.pulse && c.border.state_widths);
+        let f = &c.fleets[0];
+        assert!(!f.admin && !f.no_profile && !f.resume);
+    }
+
+    #[test]
     fn a_list_at_the_top_is_refused_as_the_wrong_type() {
         for text in ["[]", "[ ]", "\n  [\n  ]\n", r#"["x"]"#, r#"[{"name":"a"}]"#] {
             let e = Config::from_json(text).unwrap_err();
@@ -2026,6 +2035,12 @@ mod tests {
                 Err(ConfigError::Count { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_fleet_takes_up_to_16_terminals() {
+        let text = r#"{"fleets":[{"name":"a","count":16}]}"#;
+        assert_eq!(Config::from_json(text).unwrap().fleets[0].count, 16);
     }
 
     #[test]
@@ -2539,6 +2554,21 @@ mod tests {
     }
 
     #[test]
+    fn a_width_of_0_draws_as_1() {
+        for state_widths in [false, true] {
+            let zero = Border {
+                width: 0,
+                state_widths,
+                ..Border::default()
+            };
+            let one = Border { width: 1, ..zero };
+            for &s in &AgentState::ALL {
+                assert_eq!(zero.width_for(s), one.width_for(s), "{s:?}, {state_widths}");
+            }
+        }
+    }
+
+    #[test]
     fn palettes_keep_four_distinct_colours_and_your_own_win() {
         for p in [Palette::Catppuccin, Palette::Colorblind] {
             let c = p.colours();
@@ -2752,6 +2782,33 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_rule_takes_both_ends_of_its_ranges() {
+        let rule = |json: &str| serde_json::from_str::<StopAt>(json).unwrap().problem();
+        assert_eq!(rule(r#"{"share":100,"last_minutes":10080}"#), None);
+        assert_eq!(rule(r#"{"share":1,"last_minutes":1}"#), None);
+    }
+
+    #[test]
+    fn day_names_are_taken_in_any_case() {
+        let rule = |json: &str| serde_json::from_str::<StopAt>(json).unwrap();
+        let weekend = rule(r#"{"share":50,"days":"Sat-SUN"}"#);
+        assert_eq!(weekend.problem(), None);
+        let five = LimitWindow::FiveHour;
+        assert!(weekend.holds(five, 1_000_000 + 7200, at(6, 10)));
+        assert!(!weekend.holds(five, 1_000_000 + 7200, at(4, 10)));
+    }
+
+    #[test]
+    fn a_warning_takes_a_share_of_100() {
+        let folder = if cfg!(windows) { r"C:\\a" } else { "/a" };
+        let text = format!(r#"{{"accounts":{{"work":{{"claude":"{folder}","warn":100}}}}}}"#);
+        assert_eq!(
+            Config::from_json(&text).unwrap().accounts["work"].warn,
+            Some(100)
+        );
+    }
+
+    #[test]
     fn hours_take_digits_only() {
         for text in ["+8-18", "8-+18", "+8-+18", " +8 - 18"] {
             let e = hour_span(text).unwrap_err();
@@ -2798,6 +2855,7 @@ mod tests {
         assert!(!work.holds(five, reset, at(5, 10)));
         assert!(!work.holds(LimitWindow::SevenDay, reset, at(0, 10)));
         let night = rule(r#"{"share":50,"days":"sat,sun","hours":"22-6"}"#);
+        assert!(night.holds(five, reset, at(6, 22)));
         assert!(night.holds(five, reset, at(6, 23)));
         assert!(night.holds(five, reset, at(5, 5)));
         assert!(!night.holds(five, reset, at(5, 6)));

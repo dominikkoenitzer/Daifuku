@@ -404,6 +404,7 @@ mod tests {
         assert!(!status.installed);
         assert_eq!(status.installed_version, None);
         assert_eq!(status.config, None);
+        assert!(!status.config_exists);
         assert!(!status.config_valid);
         assert_eq!(
             status.config_error.as_deref(),
@@ -454,6 +455,23 @@ mod tests {
             gather(&Fake::all_there(), COMMAND, true).live_state,
             NEEDS_ADMINISTRATOR
         );
+    }
+
+    #[test]
+    fn an_ordinary_daemon_without_a_config_is_started_by_the_next_command() {
+        let no_file = Fake {
+            daemon: false,
+            config: Err(std::io::ErrorKind::NotFound),
+            ..Fake::all_there()
+        };
+        let no_folder = Fake {
+            daemon: false,
+            file: None,
+            ..Fake::all_there()
+        };
+        for fake in [no_file, no_folder] {
+            assert_eq!(gather(&fake, COMMAND).live_state, NOT_RUNNING);
+        }
     }
 
     #[test]
