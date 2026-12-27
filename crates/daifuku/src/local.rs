@@ -156,7 +156,7 @@ pub fn gather(probe: &impl Probe, command: &str, refused: bool) -> LocalStatus {
     let daemon_running = probe.daemon_running();
     // An ordinary daemon that does not run needs no administrator terminal,
     // only a command that starts it.
-    let (live_state, message) = if !installed && !daemon_running {
+    let (live_state, message) = if !installed && !daemon_running && !refused {
         (NOT_RUNNING, NOT_INSTALLED.to_owned())
     } else if installed && !elevated && !daemon_running {
         (
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn the_report_is_not_an_error_and_exits_0_whatever_it_finds() {
-        let nothing = Fake {
+        let nothing = || Fake {
             installed: false,
             version: Some("0.1.2"),
             daemon: false,
@@ -349,12 +349,14 @@ mod tests {
             config: Ok("{\"cuont\": 3}"),
             ..Fake::all_there()
         };
-        for (fake, state) in [
-            (Fake::all_there(), NEEDS_ADMINISTRATOR),
-            (nothing, NOT_RUNNING),
-            (broken, NEEDS_ADMINISTRATOR),
+        for (fake, refused, state) in [
+            (Fake::all_there(), true, NEEDS_ADMINISTRATOR),
+            // A refusal comes from a daemon that is there.
+            (nothing(), true, NEEDS_ADMINISTRATOR),
+            (nothing(), false, NOT_RUNNING),
+            (broken, true, NEEDS_ADMINISTRATOR),
         ] {
-            let status = gather(&fake, COMMAND, true);
+            let status = gather(&fake, COMMAND, refused);
             for json in [true, false] {
                 let (text, code) = report(&status, json);
                 assert_eq!(code, 0, "{text}");
@@ -397,7 +399,7 @@ mod tests {
                 config: Ok(""),
             },
             "daifuku status",
-            true,
+            false,
         );
         assert!(!status.installed);
         assert_eq!(status.installed_version, None);
