@@ -16,6 +16,12 @@
   installed. They asked for an administrator terminal or for `daifuku doctor`.
 - Where a message names the administrator terminal, it also names Windows
   PowerShell (Admin), which is what Windows 10 calls it.
+- With several subagents at work, a question from one of them is no longer
+  missed when another one's report comes in first, and a border no longer stays
+  on waiting after the answer.
+- An agent that was handed a task shows working at once. It showed done until
+  its first tool, and `daifuku wait` took that for the end.
+- A task heading inside an HTML comment in a backlog is not handed out.
 
 ## 0.4.7, 2026-12-25
 

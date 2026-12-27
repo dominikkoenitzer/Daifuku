@@ -837,7 +837,14 @@ impl Daemon {
             tracing::debug!(window = format!("{w:#x}"), event = %message.event.hook_event_name, state = ?self.agents.window_state(w), "agent state");
             self.refresh_borders();
         }
-        self.hand_out(w, message, agent, answering?)
+        let task = self.hand_out(w, message, agent, answering?)?;
+        // Else it would show done, to `daifuku wait` as well, until its first
+        // tool.
+        if self.agents.goes_on(session) {
+            self.note_states();
+            self.refresh_borders();
+        }
+        Some(task)
     }
 
     /// Whether `event`, from `agent` in terminal `w`, is of a session an agent
@@ -5156,6 +5163,12 @@ mod tests {
             self.report("outer", name, source, &[pid])
         }
 
+        /// The outer agent is handed a task and ends the turn on it as well.
+        fn rests(&mut self) {
+            assert!(self.outer("Stop", ""));
+            assert!(!self.outer("Stop", ""));
+        }
+
         /// The inner one reports, its hook naming its own process with the
         /// outer one above it, or the outer one's when not `own`.
         fn inner(&mut self, own: bool, name: &str, source: &str) -> bool {
@@ -5223,7 +5236,7 @@ mod tests {
     fn an_agent_run_after_the_outer_one_stopped_is_an_inner_one_when_its_process_says_so() {
         let mut c = Crew::new();
         c.outer("PreToolUse", "");
-        assert!(c.outer("Stop", ""));
+        c.rests();
         for name in ["SessionStart", "UserPromptSubmit", "Stop"] {
             assert!(!c.inner(true, name, "startup"));
         }
@@ -5234,7 +5247,7 @@ mod tests {
     #[test]
     fn a_new_session_takes_the_place_of_one_that_rests_and_gives_it_back() {
         let mut c = Crew::new();
-        c.outer("Stop", "");
+        c.rests();
         c.inner(false, "SessionStart", "startup");
         assert_eq!(c.kept(), Some("outer"), "it may be an inner one");
         c.inner(false, "UserPromptSubmit", "");
@@ -5254,7 +5267,7 @@ mod tests {
     fn each_session_left_without_a_word_has_the_place_back_when_it_reports() {
         let mut c = Crew::new();
         let pid = c.outer.id();
-        c.outer("Stop", "");
+        c.rests();
         c.inner(false, "UserPromptSubmit", "");
         c.inner(false, "Stop", "");
         c.report("third", "UserPromptSubmit", "", &[pid]);
@@ -5313,6 +5326,17 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_handed_a_task_shows_working_at_once() {
+        let mut c = Crew::new();
+        c.outer("UserPromptSubmit", "");
+        assert!(c.outer("Stop", ""));
+        assert_eq!(c.d.agents.window_state(7), Some(AgentState::Working));
+        // It holds one already: this stop is the end of its turn.
+        assert!(!c.outer("Stop", ""));
+        assert_eq!(c.d.agents.window_state(7), Some(AgentState::Done));
+    }
+
+    #[test]
     fn a_change_to_a_file_with_a_task_handed_out_is_seen_without_a_stop() {
         let write = |c: &Crew, text: &str| {
             // Past any clock's step, so the change shows.
@@ -5337,7 +5361,7 @@ mod tests {
 
         // Another fleet still names the old file, and its own moved on.
         let mut c = Crew::new();
-        assert!(c.outer("Stop", ""));
+        c.rests();
         let old = c.d.config.fleets[0].backlog.clone().unwrap();
         let mut docs = c.d.config.fleets[0].clone();
         docs.name = "docs".into();
