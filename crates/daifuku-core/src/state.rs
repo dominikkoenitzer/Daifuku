@@ -252,6 +252,10 @@ struct Session<W> {
     /// over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompted: Option<u64>,
+    /// The hook time of the event `state` is from. Only one that sets it
+    /// makes an older one too late for it: the end of a subagent does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_at: Option<u64>,
     /// What the session last said about itself; missing from a file saved
     /// by an older version.
     #[serde(default)]
@@ -489,6 +493,7 @@ impl<W: Ord + Copy> Agents<W> {
                 if s.state == AgentState::Working {
                     s.state = AgentState::Done;
                 }
+                s.state_at = s.state_at.max(event.daifuku_at);
                 s.stamp(event);
                 s.detail.note(event);
                 if s.shown() != shown {
@@ -510,6 +515,7 @@ impl<W: Ord + Copy> Agents<W> {
                         at: None,
                         threads: BTreeMap::new(),
                         prompted: None,
+                        state_at: None,
                         detail: Detail::default(),
                         process: None,
                         compacting: None,
@@ -528,11 +534,16 @@ impl<W: Ord + Copy> Agents<W> {
                 } else {
                     entry.waiting.remove(&thread);
                     // A prompt typed on the main thread means none is up.
-                    if !overtaken {
-                        if thread.is_empty() && event.hook_event_name == "UserPromptSubmit" {
-                            entry.waiting.clear();
-                        }
+                    if thread.is_empty() && event.hook_event_name == "UserPromptSubmit" {
+                        // Overtaken, it leaves what was asked after it.
+                        let threads = &entry.threads;
+                        entry
+                            .waiting
+                            .retain(|t| overtaken && threads.get(t).copied() > event.daifuku_at);
+                    }
+                    if event.daifuku_at.is_none() || event.daifuku_at >= entry.state_at {
                         entry.state = state;
+                        entry.state_at = event.daifuku_at.or(entry.state_at);
                     }
                 }
                 if !overtaken {
@@ -1026,6 +1037,40 @@ mod tests {
         assert_eq!(a.sessions["s"].threads.len(), MAX_THREADS);
         a.apply(1, &at(ev("s", "PreToolUse"), 1000 + OVERTAKEN));
         assert_eq!(a.sessions["s"].threads.len(), 1, "the others are long done");
+    }
+
+    #[test]
+    fn a_subagents_end_overtakes_no_stop_and_no_prompt() {
+        for (name, then, shown) in [
+            ("UserPromptSubmit", "Stop", AgentState::Done),
+            ("Stop", "UserPromptSubmit", AgentState::Working),
+        ] {
+            let mut a = Agents::new();
+            a.apply(1, &at(ev("s", name), 10));
+            a.apply(1, &at(sub("s", "SubagentStop", "A"), 30));
+            a.apply(1, &at(ev("s", then), 20));
+            assert_eq!(a.window_state(1), Some(shown), "{then}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_was_overtaken_leaves_what_was_asked_after_it() {
+        let mut a = Agents::new();
+        a.apply(1, &at(sub("s", "PermissionRequest", "A"), 10));
+        a.apply(1, &at(sub("s", "PermissionRequest", "B"), 30));
+        a.apply(1, &at(ev("s", "UserPromptSubmit"), 20));
+        assert_eq!(a.window_state(1), Some(AgentState::Waiting));
+        a.apply(1, &at(sub("s", "PostToolUse", "B"), 40));
+        assert_eq!(a.window_state(1), Some(AgentState::Working), "A's is over");
+    }
+
+    #[test]
+    fn a_tool_from_before_the_idle_reminder_does_not_undo_it() {
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PreToolUse"), 10));
+        a.apply(1, &at(note("s", "idle_prompt"), 30));
+        assert!(!a.apply(1, &at(ev("s", "PostToolUse"), 20)));
+        assert_eq!(a.window_state(1), Some(AgentState::Done));
     }
 
     #[test]
