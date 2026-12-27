@@ -37,6 +37,8 @@
 - Uninstall names each settings file whose status line still calls Daifuku.
 - A terminal whose agent reported within a second of its start closes with
   that agent again. Its shell was taken for a second agent.
+- A sandboxed program, below medium integrity, can no longer open Daifuku's
+  pipes to read, which held up commands for seconds at a time.
 - The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
   events`.
 

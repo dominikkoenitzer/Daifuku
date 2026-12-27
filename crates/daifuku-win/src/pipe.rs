@@ -82,9 +82,10 @@ impl Pipe {
     ///
     /// - Hook: full access for SYSTEM and Administrators, read and write for
     ///   the signed-in user alone, by their SID (another person signed in at
-    ///   the same time is not let in), and a medium no-write-up label. For a
-    ///   pipe,
-    ///   generic write includes the right to create server instances, so the
+    ///   the same time is not let in), and a medium label that keeps
+    ///   processes below it from opening the pipe at all: one that could only
+    ///   read would still take an instance. For a pipe, generic write
+    ///   includes the right to create server instances, so the
     ///   elevated daemon grants the user `FILE_GENERIC_READ` and
     ///   `FILE_WRITE_DATA` only (`0x12008b`): otherwise any of the user's
     ///   processes could add a server of its own and collect hook lines. A
@@ -105,11 +106,14 @@ impl Pipe {
         };
         match (self, elevated) {
             (Self::Hook, true) => format!(
-                "D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NW;;;ME)",
+                "D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NWNRNX;;;ME)",
                 user("0x12008b")
             ),
             (Self::Hook | Self::Control, false) => {
-                format!("D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NW;;;ME)", user("GRGW"))
+                format!(
+                    "D:P(A;;GA;;;SY)(A;;GA;;;BA){}S:(ML;;NWNRNX;;;ME)",
+                    user("GRGW")
+                )
             }
             (Self::Control, true) => "D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)".to_owned(),
         }
@@ -763,7 +767,7 @@ mod tests {
         let sid = crate::setup::user_sid().unwrap();
         assert_eq!(
             sddl,
-            &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})S:(ML;;NW;;;ME)")
+            &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})S:(ML;;NWNRNX;;;ME)")
         );
         // Not every interactive or signed-in user, nor everyone.
         assert!(!sddl.contains(";IU)") && !sddl.contains(";AU)") && !sddl.contains(";WD)"));
@@ -777,10 +781,10 @@ mod tests {
         assert!(sddl.contains(&format!("(A;;0x12008b;;;{sid})")));
         // Not every interactive user: only this one.
         assert!(!sddl.contains(";IU)"));
-        assert!(sddl.contains("ML;;NW;;;ME"));
+        assert!(sddl.contains("ML;;NWNRNX;;;ME"));
         // No execute, no delete, no ownership for the user.
         assert!(!sddl.contains(";GA;;;IU)"));
-        assert!(&Pipe::Hook.sddl(false).contains("ML;;NW;;;ME"));
+        assert!(&Pipe::Hook.sddl(false).contains("ML;;NWNRNX;;;ME"));
     }
 
     #[test]
@@ -814,6 +818,24 @@ mod tests {
             panic!("an ordinary process added a server instance");
         };
         assert_eq!(os_error(&e), Some(ERROR_ACCESS_DENIED.0));
+    }
+
+    /// One that opened the control pipe only to read would hold it, and with
+    /// it every command, until the daemon hangs up.
+    #[test]
+    fn a_process_below_medium_integrity_opens_neither_pipe() {
+        use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        for pipe in [Pipe::Hook, Pipe::Control] {
+            for access in [FILE_WRITE_DATA.0, GENERIC_READ.0, FILE_READ_ATTRIBUTES.0] {
+                let name = private_name();
+                let _held = create(&name, &pipe.sddl(false), true, 1).unwrap();
+                let open = || connect(&name, access, Instant::now() + Duration::from_millis(50));
+                let low = crate::test_support::as_low_integrity(open);
+                assert!(low.is_err(), "{pipe:?} with {access:#x}");
+                let ordinary = crate::test_support::as_ordinary_user(open);
+                assert!(ordinary.is_ok(), "{pipe:?} with {access:#x}: {ordinary:?}");
+            }
+        }
     }
 
     #[test]

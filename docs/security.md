@@ -83,7 +83,7 @@ other process can listen in and collect the hooks' reports. The daemon
 writes on it only to answer a Claude Code `Stop` hook that asks, with the
 task it hands that agent from its fleet's backlog, or with nothing. Another
 person signed in at the same time is not let in at all. Processes below
-medium integrity cannot write to it.
+medium integrity cannot open it.
 
 A message names a window and an event. A forged one can set the state
 Daifuku shows for any live top-level window: draw, recolour or remove its

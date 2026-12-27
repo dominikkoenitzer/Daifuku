@@ -7,13 +7,22 @@ use windows::Win32::Foundation::HANDLE;
 /// every process has, and medium integrity. An elevated test run, as on
 /// CI, then meets the access checks an ordinary process meets.
 pub fn as_ordinary_user<T>(f: impl FnOnce() -> T) -> T {
+    with_label(windows::Win32::Security::WinMediumLabelSid, f)
+}
+
+/// The same at low integrity, as a program in a browser's sandbox runs.
+pub fn as_low_integrity<T>(f: impl FnOnce() -> T) -> T {
+    with_label(windows::Win32::Security::WinLowLabelSid, f)
+}
+
+fn with_label<T>(level: windows::Win32::Security::WELL_KNOWN_SID_TYPE, f: impl FnOnce() -> T) -> T {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Security::{
         CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
         GetLengthSid, PSID, RevertToSelf, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
         SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE,
         TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation,
-        TokenIntegrityLevel, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinMediumLabelSid,
+        TokenIntegrityLevel, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
 
@@ -49,7 +58,7 @@ pub fn as_ordinary_user<T>(f: impl FnOnce() -> T) -> T {
         buf
     }
 
-    let (mut admins, mut medium) = (sid(WinBuiltinAdministratorsSid), sid(WinMediumLabelSid));
+    let (mut admins, mut label) = (sid(WinBuiltinAdministratorsSid), sid(level));
     // SAFETY: every token is closed on every path, and the SID buffers
     // outlive the calls that read them.
     unsafe {
@@ -87,7 +96,7 @@ pub fn as_ordinary_user<T>(f: impl FnOnce() -> T) -> T {
         let _ = CloseHandle(restricted);
         duplicated.unwrap();
         let revert = Revert(ordinary);
-        let level = PSID(medium.as_mut_ptr().cast());
+        let level = PSID(label.as_mut_ptr().cast());
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: level,
