@@ -994,6 +994,32 @@ mod tests {
     }
 
     #[test]
+    fn an_event_without_a_stop_or_a_label_still_reads() {
+        let top_up = FleetEvent::TopUp {
+            account: Some("work".into()),
+            folder: "f".into(),
+            limit: LimitWindow::SevenDay,
+            used: 40,
+            share: None,
+            resets_in_seconds: 90 * 60,
+        };
+        assert_eq!(
+            top_up.line(),
+            "top-up work: week 40%, no stop now, 1h 30m left"
+        );
+        let idle = FleetEvent::Idle {
+            window: 0x0010_064e,
+            label: None,
+            fleet: "crew".into(),
+            task: "C6".into(),
+        };
+        assert_eq!(
+            idle.line(),
+            "idle 0x0010064e: done, while C6 of crew's backlog waits for it"
+        );
+    }
+
+    #[test]
     fn an_event_is_one_flat_object_and_one_line_for_a_person() {
         let events = events();
         assert_eq!(

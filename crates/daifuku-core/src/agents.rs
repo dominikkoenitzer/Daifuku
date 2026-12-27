@@ -500,6 +500,14 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_keeps_an_event_that_is_not_a_list() {
+        let users = json!({"hooks": {"Custom": "left as it is"}});
+        let mut s = users.clone();
+        assert_eq!(remove_hooks(&mut s), 0);
+        assert_eq!(s, users);
+    }
+
+    #[test]
     fn uninstall_keeps_the_users_hook_in_a_group_it_shares_with_ours() {
         let users = json!({"type": "command", "command": "C:/x/other.exe", "args": ["hook"]});
         let mut s = json!({"hooks": {"Stop": [{"matcher": "", "hooks": [
