@@ -22,6 +22,8 @@
 - An agent that was handed a task shows working at once. It showed done until
   its first tool, and `daifuku wait` took that for the end.
 - A task heading inside an HTML comment in a backlog is not handed out.
+- The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
+  events`.
 
 ## 0.4.7, 2026-12-25
 
