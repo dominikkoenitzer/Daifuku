@@ -1064,7 +1064,7 @@ fn hook(ask: bool) {
     let Some((window, agent)) = console::terminal_window_of(process::current()) else {
         return;
     };
-    let message = HookMessage {
+    let mut message = HookMessage {
         window,
         event,
         pid: agent,
@@ -1083,11 +1083,34 @@ fn hook(ask: bool) {
             send(Pipe::Hook, &line, wait).map(|_| None)
         }
     };
+    let gone = |sent: &std::io::Result<_>| matches!(sent, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     let mut sent = deliver(wait);
+    // During an update no daemon runs, and none may be started. Agents run
+    // their hooks in the background, so waiting it out holds nobody up; for
+    // the one that asks, an agent rests a few seconds longer, and it goes on
+    // as a plain report, as the time to answer is short by then. Codex waits
+    // for the end of a session, which the daemon sees by itself.
+    if gone(&sent)
+        && message.event.hook_event_name != "SessionEnd"
+        && wait::past_install(daifuku_win::setup::install_running, || {
+            std::thread::sleep(wait::INSTALL_PAUSE);
+        })
+    {
+        message.ask = false;
+        let Ok(plain) = to_line(&message) else {
+            return;
+        };
+        let deliver =
+            || send(Pipe::Hook, &plain, std::time::Duration::from_millis(500)).map(|_| None);
+        if gone(&deliver()) && start_daemon() {
+            let _ = deliver();
+        }
+        return;
+    }
     // The default install has no logon task, so the first event of a session
     // finds no daemon: start one and let the agent carry on. Later events
     // find it running and pay nothing for this.
-    if matches!(&sent, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && start_daemon() {
+    if gone(&sent) && start_daemon() {
         sent = deliver(std::time::Duration::from_secs(1));
     }
     let task = sent

@@ -209,6 +209,26 @@ pub fn follow(
     }
 }
 
+/// How long a hook waits between two looks at an install that runs.
+pub const INSTALL_PAUSE: Duration = Duration::from_millis(200);
+
+/// How often it looks: for five seconds, half of what an agent gives a hook.
+const INSTALL_LOOKS: usize = 25;
+
+/// Waits with `pause` while an install or uninstall is `running`, but not
+/// for ever. Says whether one ran, so whether to report once more.
+pub fn past_install(running: impl Fn() -> bool, mut pause: impl FnMut()) -> bool {
+    let mut ran = false;
+    for _ in 0..INSTALL_LOOKS {
+        if !running() {
+            break;
+        }
+        ran = true;
+        pause();
+    }
+    ran
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +447,20 @@ mod tests {
         );
         assert_eq!(first(&s, "nobody", Until::Done).0, Step::Unknown);
         assert_eq!(first(&s, "77", Until::Done).0, Step::Unknown);
+    }
+
+    #[test]
+    fn a_hook_waits_out_an_install_but_not_for_ever() {
+        let look = |lasts: usize| {
+            let pauses = std::cell::Cell::new(0);
+            let ran = past_install(|| pauses.get() < lasts, || pauses.set(pauses.get() + 1));
+            (ran, pauses.get())
+        };
+        assert_eq!(look(0), (false, 0), "no install, no wait");
+        assert_eq!(look(3), (true, 3));
+        assert_eq!(look(usize::MAX), (true, INSTALL_LOOKS));
+        // With the start of a daemon after it, within an agent's ten seconds.
+        let longest = INSTALL_PAUSE * u32::try_from(INSTALL_LOOKS).unwrap();
+        assert!(longest <= Duration::from_secs(5));
     }
 }

@@ -25,6 +25,8 @@
 - Uninstall takes only your own part while another user of the PC still has
   Daifuku, and says so. It removed the program for everyone, whose hooks then
   called a missing file. The last one to uninstall removes it.
+- What an agent reports while an update runs is no longer lost: the hook waits
+  up to five seconds for the new daemon.
 - The assistant skill covers `backlog`, `stop_at`, `daifuku task` and `daifuku
   events`.
 
