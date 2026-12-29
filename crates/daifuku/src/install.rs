@@ -1528,7 +1528,7 @@ fn run(step: &Step) -> anyhow::Result<bool> {
             if file.is_file() {
                 println!("kept config  {}", file.display());
             } else {
-                std::fs::write(file, starter_config())?;
+                std::fs::write(file, starter_config()).map_err(|e| write_failed(file, &e))?;
                 println!("wrote config {}", file.display());
             }
             if setup::others_may_write(file).unwrap_or(false) {
@@ -1544,9 +1544,10 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                     config::io_reason(&e)
                 ),
                 Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("could not lock {} to administrators", file.display())
-                    });
+                    return Err(anyhow!(config::failed(
+                        &format!("could not lock {} to administrators", file.display()),
+                        &e
+                    )));
                 }
             }
         }
@@ -1558,7 +1559,7 @@ fn run(step: &Step) -> anyhow::Result<bool> {
             elevated,
         } => {
             setup::create_task(name, &xml(&daemon.to_string_lossy(), sid, *elevated), data)
-                .context("could not register the logon task")?;
+                .map_err(|e| anyhow!(config::failed("could not register the logon task", &e)))?;
             if *elevated {
                 println!("logon task   {name}, elevated");
             } else {
@@ -1567,7 +1568,8 @@ fn run(step: &Step) -> anyhow::Result<bool> {
         }
         Step::RemoveLegacyTask { sid } => remove_legacy_task(sid),
         Step::StartTask { name } => {
-            setup::run_task(name).context("could not start the daemon")?;
+            setup::run_task(name)
+                .map_err(|e| anyhow!(config::failed("could not start the daemon", &e)))?;
             println!("started      daifukud");
         }
         // Nothing is lost when this fails: the first command or hook starts
@@ -2288,6 +2290,10 @@ fn status_reply(reply: std::io::Result<Option<String>>) -> StatusReply {
     match reply {
         Ok(Some(line)) => match from_line::<Response>(&line) {
             Ok(Response::Status(s)) => StatusReply::Status(s),
+            // Withdrawn after half a minute in the queue: longer than doctor waits.
+            Ok(Response::Error { message }) if message == daifuku_core::protocol::WAS_BUSY => {
+                StatusReply::Stuck
+            }
             _ => StatusReply::Silent,
         },
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => StatusReply::Busy,
@@ -2537,7 +2543,7 @@ fn remove_binaries(dir: &Path, aside: &Path) -> (Vec<PathBuf>, std::io::Result<(
 /// stop, and one that still holds its file after the wait has not stopped,
 /// so the install fails rather than start a second daemon beside it.
 fn put_binaries(exe: &Path, daemon: &Daemon, to: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(to)?;
+    std::fs::create_dir_all(to).map_err(|e| write_failed(to, &e))?;
     let _ = setup::remove_old_binaries(to);
     let [program, daemon_file] = BINARIES.map(|name| to.join(name));
     replacing(&program, |file| std::fs::copy(exe, file).map(drop))?;
@@ -2581,7 +2587,7 @@ fn replacing(to: &Path, mut write: impl FnMut(&Path) -> std::io::Result<()>) -> 
     ));
     if let Err(e) = write(&new) {
         let _ = std::fs::remove_file(&new);
-        return Err(e).with_context(|| format!("could not write {}", new.display()));
+        return Err(write_failed(&new, &e));
     }
     let Some(aside) = free_aside(to, name) else {
         let _ = std::fs::remove_file(&new);
@@ -2594,14 +2600,15 @@ fn replacing(to: &Path, mut write: impl FnMut(&Path) -> std::io::Result<()>) -> 
     if let Err(e) = std::fs::rename(&new, to) {
         let _ = std::fs::remove_file(&new);
         return match std::fs::rename(&aside, to) {
-            Ok(()) => Err(e).with_context(|| format!("could not write {}", to.display())),
-            Err(back) => Err(back).with_context(|| {
-                format!(
+            Ok(()) => Err(write_failed(to, &e)),
+            Err(back) => Err(anyhow!(config::failed(
+                &format!(
                     "could not write {} and could not give its old file {} the name back",
                     to.display(),
                     aside.display()
-                )
-            }),
+                ),
+                &back
+            ))),
         };
     }
     let _ = setup::delete_at_restart(&aside);
@@ -2690,9 +2697,17 @@ fn retrying(to: &Path, mut write: impl FnMut() -> std::io::Result<()>) -> anyhow
             Err(_) if start.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(Duration::from_millis(200));
             }
-            Err(e) => return Err(e).with_context(|| format!("could not write {}", to.display())),
+            Err(e) => return Err(write_failed(to, &e)),
         }
     }
+}
+
+/// Why `to` could not be written, in words and without the error number.
+fn write_failed(to: &Path, e: &std::io::Error) -> anyhow::Error {
+    anyhow!(config::failed(
+        &format!("could not write {}", to.display()),
+        e
+    ))
 }
 
 /// A file an agent's hooks live in.
@@ -2927,7 +2942,13 @@ fn edit_json(
     let changed = edit(&mut settings)?;
     if changed > 0 {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| anyhow!(config::io_reason(&e)))?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                anyhow!(
+                    "could not write {}: {}",
+                    path.display(),
+                    config::io_reason(&e)
+                )
+            })?;
         }
         let mut out = serde_json::to_string_pretty(&settings)?;
         out.push('\n');
@@ -4486,6 +4507,73 @@ mod tests {
         assert_eq!(names_in(&dir.0), ["daifuku.exe"]);
     }
 
+    /// Each way install can fail to write or register names what it is about
+    /// and says why in words, without the error number. Stand-in folder only.
+    #[test]
+    fn install_failures_name_their_file_without_an_error_number() {
+        let dir = Scratch::new("plain-failures");
+        let file = dir.0.join("file");
+        std::fs::write(&file, "").unwrap();
+        let under = file.join("Daifuku");
+        let held = dir.0.join("daifuku.exe");
+        std::fs::write(&held, "MZ old").unwrap();
+        let exe = dir.0.join("download.exe");
+        std::fs::write(&exe, "MZ new").unwrap();
+
+        let config = run(&Step::Config {
+            file: under.join("daifuku.json"),
+            write: true,
+            writer: None,
+        });
+        let task = run(&Step::RegisterTask {
+            name: "Daifuku stand-in".to_owned(),
+            daemon: under.join("daifukud.exe"),
+            sid: SID.to_owned(),
+            data: under.clone(),
+            elevated: false,
+        });
+        let binaries = put_binaries(&exe, &Daemon::Beside(exe.clone()), &under).map(drop);
+        let replaced = replacing(&held, |_| Err(std::io::Error::from_raw_os_error(32)));
+        let settings = edit_json(&under.join("settings.json"), |_| Ok(1)).map(drop);
+
+        let said: Vec<String> = [
+            config.map(drop),
+            task.map(drop),
+            binaries,
+            replaced,
+            settings,
+        ]
+        .into_iter()
+        .map(|r| format!("{:#}", r.unwrap_err()))
+        .collect();
+        for text in &said {
+            assert!(!text.contains("os error"), "{text}");
+        }
+        let config_file = under.join("daifuku.json");
+        assert!(
+            said[0].starts_with(&format!("could not write {}: ", config_file.display())),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[1].starts_with("could not register the logon task: "),
+            "{}",
+            said[1]
+        );
+        assert!(
+            said[2].starts_with(&format!("could not write {}: ", under.display())),
+            "{}",
+            said[2]
+        );
+        assert!(said[3].starts_with("could not write "), "{}", said[3]);
+        let settings_file = under.join("settings.json");
+        assert!(
+            said[4].starts_with(&format!("could not write {}: ", settings_file.display())),
+            "{}",
+            said[4]
+        );
+    }
+
     /// A file held so it cannot be renamed either, as a scanner may for a
     /// moment, is waited out, and no new or old file is left beside it.
     #[test]
@@ -5008,6 +5096,16 @@ mod tests {
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
         }));
         assert_eq!(asks, 1, "only busy is asked again");
+    }
+
+    /// What the daemon answers a status ask it never took up in time: busy
+    /// for longer than doctor waits, not silent, so `daifuku stop` is no fix.
+    #[test]
+    fn a_status_ask_the_daemon_withdrew_as_busy_is_stuck_not_silent() {
+        let line = to_line(&Response::error(daifuku_core::protocol::WAS_BUSY)).unwrap();
+        assert!(matches!(status_reply(Ok(Some(line))), StatusReply::Stuck));
+        let other = to_line(&Response::error("something else")).unwrap();
+        assert!(matches!(status_reply(Ok(Some(other))), StatusReply::Silent));
     }
 
     /// What `send` returns while another command holds the control pipe.
