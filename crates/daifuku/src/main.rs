@@ -1472,8 +1472,19 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
             print!("{}", events_text(&events));
             ExitCode::SUCCESS
         }
-        Ok(Response::Error { message }) => fail(ErrorCode::Daemon, &message),
+        Ok(Response::Error { message }) => fail(reply_error_code(&message), &message),
         Err(message) => fail(ErrorCode::Ipc, &message),
+    }
+}
+
+/// The error code for the daemon's error `message`: one it did not take up in
+/// time was busy, which a script asks again, as `status` says.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reply_error_code(message: &str) -> ErrorCode {
+    if message == daifuku_core::protocol::WAS_BUSY {
+        ErrorCode::Ipc
+    } else {
+        ErrorCode::Daemon
     }
 }
 
@@ -2107,7 +2118,7 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
                 last,
                 started_at,
             }) => (events, last, started_at),
-            Ok(Response::Error { message }) => return fail(ErrorCode::Daemon, &message),
+            Ok(Response::Error { message }) => return fail(reply_error_code(&message), &message),
             Ok(_) => return fail(ErrorCode::Ipc, "the daemon did not answer with its events"),
             Err(e) => return fail(e.code, &e.message),
         };
@@ -2512,6 +2523,18 @@ fn since(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_too_busy_to_take_the_command_is_an_ipc_error() {
+        assert_eq!(
+            reply_error_code(daifuku_core::protocol::WAS_BUSY),
+            ErrorCode::Ipc
+        );
+        assert_eq!(
+            reply_error_code("there is no fleet called x"),
+            ErrorCode::Daemon
+        );
+    }
 
     #[test]
     fn status_shows_an_account_s_use_pace_and_warning() {
