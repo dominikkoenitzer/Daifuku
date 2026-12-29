@@ -620,10 +620,24 @@ impl<W: Ord + Copy> Agents<W> {
         true
     }
 
-    /// Forgets one session, as when its agent's process ended in a terminal
-    /// that stays open. Says whether it was known.
+    /// Forgets one session that may still report again, as one whose place
+    /// another took. Says whether it was known.
     pub fn forget_session(&mut self, session_id: &str) -> bool {
         self.sessions.remove(session_id).is_some()
+    }
+
+    /// Forgets one session whose agent's process had ended by hook time
+    /// `at`, as an end it sent would, so a late event of it does not bring
+    /// it back. Says whether it was known.
+    pub fn end_session(&mut self, session_id: &str, at: u64) -> bool {
+        if self.sessions.remove(session_id).is_none() {
+            return false;
+        }
+        if self.ended.len() == ENDED {
+            self.ended.pop_front();
+        }
+        self.ended.push_back((session_id.to_owned(), at));
+        true
     }
 
     /// The state a window shows: the most urgent of its sessions, or `None`
@@ -1199,6 +1213,21 @@ mod tests {
         assert!(a.forget_session("s"));
         assert!(!a.knows("s"));
         assert!(!a.forget_session("s"));
+    }
+
+    #[test]
+    fn a_session_whose_process_ended_turns_its_late_events_away() {
+        let mut a = Agents::new();
+        a.apply(1, &at(ev("s", "PreToolUse"), 10));
+        // Its process was gone by 30; the hook it started at 20 comes after.
+        assert!(a.end_session("s", 30));
+        assert!(!a.apply(1, &at(ev("s", "PostToolUse"), 20)));
+        assert!(!a.apply(1, &at(ev("s", "PostToolUse"), 30)));
+        assert!(a.is_empty());
+        assert!(!a.end_session("s", 40));
+        // Resumed in a new process, it is back.
+        a.apply(1, &at(ev("s", "SessionStart"), 50));
+        assert_eq!(a.window_state(1), Some(AgentState::Done));
     }
 
     #[test]

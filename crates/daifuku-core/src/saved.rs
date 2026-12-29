@@ -339,4 +339,29 @@ mod tests {
         };
         assert!(!agents.apply(7, &late));
     }
+
+    #[test]
+    fn the_sessions_that_ended_come_back_with_the_save() {
+        let event = |session: &str, name: &str, at: u64| HookEvent {
+            session_id: session.into(),
+            hook_event_name: name.into(),
+            daifuku_at: Some(at),
+            ..HookEvent::default()
+        };
+        let mut agents = Agents::new();
+        agents.apply(7, &event("said", "PreToolUse", 10));
+        agents.apply(7, &event("said", "SessionEnd", 30));
+        agents.apply(7, &event("gone", "PreToolUse", 10));
+        agents.end_session("gone", 30);
+        let s = Saved {
+            agents,
+            ..saved(1_000, HOUR)
+        };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let mut agents = back.agents;
+        // A late hook after an install restarted the daemon is still late.
+        assert!(!agents.apply(7, &event("said", "PostToolUse", 20)));
+        assert!(!agents.apply(7, &event("gone", "PostToolUse", 20)));
+        assert!(agents.is_empty());
+    }
 }

@@ -2267,7 +2267,7 @@ impl Daemon {
         for pid in ended {
             if let Some(AgentProcess { sessions, .. }) = self.agent_processes.remove(&pid) {
                 for session in &sessions {
-                    forgot |= self.agents.forget_session(session);
+                    forgot |= self.agents.end_session(session, clock::ticks());
                 }
                 tracing::info!(pid, sessions = sessions.len(), "an agent's process ended");
             }
@@ -2760,8 +2760,9 @@ impl Daemon {
                 None if there() => {}
                 // It ended while no daemon ran, and its sessions with it.
                 None => {
+                    // Alive at the save: a resume since, whose hook may start this daemon, comes later.
                     for session in known {
-                        self.agents.forget_session(&session);
+                        self.agents.end_session(&session, saved.at);
                     }
                 }
             }
@@ -6446,6 +6447,71 @@ mod tests {
             "no agent left in the window"
         );
         assert!(d.agent_processes.is_empty());
+    }
+
+    #[test]
+    fn a_late_hook_of_an_agent_whose_process_ended_does_not_bring_it_back() {
+        use daifuku_core::state::HookEvent;
+        let mut d = daemon();
+        let event = |name: &str, at: u64| HookEvent {
+            session_id: "gone".into(),
+            hook_event_name: name.into(),
+            daifuku_at: Some(at),
+            ..HookEvent::default()
+        };
+        let mut ends = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit"])
+            .spawn()
+            .unwrap();
+        d.agents.apply(5, &event("PreToolUse", clock::ticks()));
+        d.watch_agent(ends.id(), "gone");
+        // Its last hook starts before it ends and comes in after the sweep.
+        let last = clock::ticks();
+        ends.wait().unwrap();
+        d.reap_agents();
+        assert!(!d.agents.apply(5, &event("PostToolUse", last)));
+        assert_eq!(d.agents.window_state(5), None);
+    }
+
+    #[test]
+    fn a_session_resumed_while_no_daemon_ran_is_taken_at_its_first_hook() {
+        use daifuku_core::state::HookEvent;
+        let event = |name: &str, at: u64| HookEvent {
+            session_id: "s".into(),
+            hook_event_name: name.into(),
+            daifuku_at: Some(at),
+            ..HookEvent::default()
+        };
+        let mut ends = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit"])
+            .spawn()
+            .unwrap();
+        let pid = ends.id();
+        let mark = process::started(pid)
+            .map(|at| process_mark(pid, at, clock::boot_id()))
+            .unwrap();
+        let mut before = daemon();
+        before.agents.apply(7, &event("PreToolUse", clock::ticks()));
+        let saved = Saved {
+            boot_id: clock::boot_id(),
+            at: clock::ticks(),
+            processes: vec![SavedProcess {
+                pid,
+                mark,
+                sessions: vec!["s".into()],
+                displaced: Vec::new(),
+                sure: true,
+            }],
+            ..before.to_saved(0)
+        };
+        ends.wait().unwrap();
+        // Resumed in a new process, whose first hook starts the daemon.
+        let resumed = clock::ticks();
+        let mut after = daemon();
+        after.take_back(saved, clock::ticks(), |w| w == 7);
+        assert_eq!(after.agents.window_state(7), None, "its process ended");
+        assert!(after.agents.apply(7, &event("SessionStart", resumed)));
+        assert_eq!(after.agents.window_state(7), Some(AgentState::Done));
     }
 
     #[test]
