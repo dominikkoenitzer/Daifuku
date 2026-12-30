@@ -421,9 +421,7 @@ fn main() -> ExitCode {
             ..
         } => config_validate(file, format.json),
         Command::Config {
-            path: true,
-            format,
-            ..
+            path: true, format, ..
         } => config_path(format.json),
         Command::Config {
             path: false,
@@ -431,9 +429,7 @@ fn main() -> ExitCode {
             ..
         } => setup_result(edit_config().map(|file| {
             println!("opened       {}", file.display());
-            println!(
-                "\nEvery key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save."
-            );
+            println!("\n{AFTER_CONFIG}");
         })),
         Command::Config {
             path: false,
@@ -515,7 +511,14 @@ fn main() -> ExitCode {
             priority,
             cell,
             format,
-        } => match spawn_request(dir, label, resume, fleet, monitor.as_deref(), area.as_deref()) {
+        } => match spawn_request(
+            dir,
+            label,
+            resume,
+            fleet,
+            monitor.as_deref(),
+            area.as_deref(),
+        ) {
             Ok(spawn) => control(
                 &Request::Spawn(daifuku_core::peer::Spawn {
                     priority,
@@ -2537,9 +2540,18 @@ fn since(seconds: u64) -> String {
     }
 }
 
+/// What `daifuku config` says once the file is open.
+const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and the settings from before stay; `daifuku config validate` names the line.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_opening_the_config_it_says_what_a_mistake_does() {
+        assert!(AFTER_CONFIG.contains("A file with a mistake is not used"));
+        assert!(AFTER_CONFIG.contains("`daifuku config validate`"));
+    }
 
     #[test]
     fn a_stop_hook_asks_for_a_task_while_the_config_does_not_read() {
