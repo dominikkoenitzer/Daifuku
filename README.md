@@ -19,9 +19,13 @@ and uninstalling takes Daifuku's out again.
    protected your PC": click More info, then Run anyway.
 2. Open a new terminal and type `daifuku demo`. Six scripted agents show how
    it looks, without a real one. Ctrl+Alt+F4 closes them again.
-3. Press Ctrl+Alt+Enter for six terminals running Claude Code. Each may ask
-   whether you trust the folder. Ctrl+Alt+F4 closes these too, all at once
-   and without asking, even while an agent works.
+3. Run `daifuku config` and give the fleet your project's folder as
+   `"directory": "C:\\src\\app"`, with every backslash twice. Save the file.
+   Without a folder, Claude Code asks in every terminal, every time, whether
+   you trust it.
+4. Press Ctrl+Alt+Enter for six terminals running Claude Code. Ctrl+Alt+F4
+   closes these too, all at once and without asking, even while an agent
+   works.
 
 After you sign in to Windows again, type `daifuku open` once; the keys work
 from then on.
