@@ -206,7 +206,7 @@ first task does not count. `stopped` is anything but working now; `done`,
 reached, `"exited"` when the agent ended and its terminal stayed open, or
 `"closed"` when the terminal closed. `label` and `session_id` are left out
 when the terminal has none, and always with `exited` and `closed`. Past `--timeout`, an hour by default, it fails with
-`timeout`; a name no terminal has fails at once with `daemon`.
+`timeout`; a name no terminal has, or a label two terminals share, fails at once with `daemon`.
 
 ### `restore`
 

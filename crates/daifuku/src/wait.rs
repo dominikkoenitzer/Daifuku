@@ -148,6 +148,25 @@ pub fn step(status: &Status, target: &str, until: Until, seen: &mut Seen) -> Ste
     }
 }
 
+/// The windows of every terminal in `status` whose label is `target`, in any
+/// case, each once. A peer counts by the label `terminals` shows for it, as
+/// `close --terminal` counts it, not by the one it was spawned with.
+fn called(status: &Status, target: &str) -> Vec<u64> {
+    let labelled = (status.agents.iter().map(|a| (a.window, &a.label)))
+        .chain(status.terminals.iter().map(|t| (t.window, &t.label)));
+    let mut windows: Vec<u64> = labelled
+        .filter(|(_, label)| {
+            label
+                .as_ref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(target))
+        })
+        .map(|(w, _)| w)
+        .collect();
+    windows.sort_unstable();
+    windows.dedup();
+    windows
+}
+
 /// Why the daemon gave no status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unanswered {
@@ -190,6 +209,20 @@ pub fn follow(
     let mut seen = Seen::default();
     loop {
         match ask(timeout.saturating_sub(waited()).max(LEAST_ANSWER)) {
+            Ok(status) if seen.window.is_none() && called(&status, target).len() > 1 => {
+                let many = called(&status, target);
+                return Err(failed(
+                    ErrorCode::Daemon,
+                    format!(
+                        "{} terminals are called `{target}`: name one by its window, {}",
+                        many.len(),
+                        many.iter()
+                            .map(|w| format!("{w:#010x}"))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    ),
+                ));
+            }
             Ok(status) => match step(&status, target, until, &mut seen) {
                 Step::Waiting => {}
                 Step::Unknown => {
@@ -314,6 +347,52 @@ mod tests {
         // Busy to the end is still held to the time given.
         let (end, asked) = follow_all((0..8).map(|_| unanswered(true)).collect());
         assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Timeout, 8));
+    }
+
+    #[test]
+    fn a_label_two_terminals_share_names_neither_of_them() {
+        let both = || {
+            let mut s = status();
+            s.agents.push(agent(13, AgentState::Done, Some("site qa")));
+            Ok(s)
+        };
+        let (end, asked) = follow_all((0..8).map(|_| both()).collect());
+        let end = end.unwrap_err();
+        assert_eq!((end.code, asked), (ErrorCode::Daemon, 1));
+        assert_eq!(
+            end.message,
+            "2 terminals are called `site qa`: name one by its window, 0x0000000a or 0x0000000d"
+        );
+        // One terminal listed both with its agent and by its name is one.
+        let mut once = status();
+        once.terminals = vec![TerminalStatus {
+            window: 10,
+            label: Some("site qa".into()),
+            agent: true,
+            problem: None,
+        }];
+        assert_eq!(first(&once, "site qa", Until::Done).1.window, Some(10));
+        let (end, _) = follow_all((0..8).map(|_| Ok(once.clone())).collect());
+        assert_eq!(end.unwrap_err().code, ErrorCode::Timeout);
+        // A peer whose label shows on the window its session moved to is one.
+        let mut moved = status();
+        moved.peers[0].label = Some("site qa".into());
+        moved.terminals = vec![TerminalStatus {
+            window: 20,
+            label: None,
+            agent: false,
+            problem: None,
+        }];
+        let (end, _) = follow_all((0..8).map(|_| Ok(moved.clone())).collect());
+        assert_eq!(end.unwrap_err().code, ErrorCode::Timeout);
+        // Once found, another terminal taking the label leaves the wait on its own.
+        let mut done = both().unwrap();
+        done.agents[0].state = AgentState::Done;
+        let (end, _) = follow_all(vec![Ok(status()), both(), Ok(done)]);
+        assert!(
+            matches!(end, Ok(Step::Reached(10, AgentState::Done, ..))),
+            "{end:?}"
+        );
     }
 
     #[test]
