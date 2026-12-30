@@ -1417,7 +1417,7 @@ fn refuse_another_account(fix: &str) -> anyhow::Result<()> {
 /// when it was to start the daemon and could not.
 fn run(step: &Step) -> anyhow::Result<bool> {
     match step {
-        Step::StopDaemon => stop_daemon(),
+        Step::StopDaemon => stop_daemon()?,
         Step::Binaries { exe, daemon, to } => {
             let daemon = daemon
                 .as_ref()
@@ -2487,24 +2487,44 @@ fn was_busy(reply: &str) -> bool {
     matches!(from_line::<Response>(reply), Ok(Response::Error { message }) if message == WAS_BUSY)
 }
 
-/// Asks a running daemon to stop and waits a moment for it to exit.
-fn stop_daemon() {
+/// What install and uninstall say when the daemon stayed busy and did not stop.
+const STILL_BUSY: &str = "the daemon is busy with another command, such as opening a fleet, and did not stop; nothing was changed, try again in a moment";
+
+/// Whether a daemon that was not `asked` to stop is still there, as its hook
+/// pipe that `answers` tells: then nothing may be replaced or removed under it.
+fn still_running(asked: bool, answers: impl FnOnce() -> bool) -> bool {
+    !asked && answers()
+}
+
+/// Asks a running daemon to stop and waits a moment for it to exit; an
+/// error when it stayed busy and still runs.
+fn stop_daemon() -> anyhow::Result<()> {
     let Ok(line) = to_line(&Request::Stop) else {
-        return;
+        return Ok(());
     };
     // A daemon busy with another command is still asked, as doctor does.
-    if !ask_to_stop(BUSY_TRIES, || {
+    let asked = ask_to_stop(BUSY_TRIES, || {
         send(Pipe::Control, &line, Duration::from_secs(2))
+    });
+    if still_running(asked, || {
+        match send(Pipe::Hook, "{}\n", Duration::from_millis(200)) {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::TimedOut,
+        }
     }) {
-        return;
+        bail!(STILL_BUSY);
+    }
+    if !asked {
+        return Ok(());
     }
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
         if send(Pipe::Hook, "{}\n", Duration::from_millis(50)).is_err() {
-            return;
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    Ok(())
 }
 
 /// Deletes the installed binaries and then their folder, and returns the
@@ -5138,6 +5158,29 @@ mod tests {
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
         }));
         assert_eq!(asks, 1, "only busy is asked again");
+    }
+
+    /// A stop that never got through to a daemon that still runs stops the
+    /// install or uninstall before it replaces or removes anything.
+    #[test]
+    fn a_daemon_that_stayed_busy_and_still_runs_stops_the_install() {
+        // Busy on every ask: the pipe stays taken by a fleet that is opening.
+        let asked = ask_to_stop(3, || {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "busy"))
+        });
+        assert!(still_running(asked, || true));
+        // Not running, or asked: the install goes on.
+        assert!(!still_running(asked, || false));
+        let mut checked = false;
+        assert!(!still_running(true, || {
+            checked = true;
+            true
+        }));
+        assert!(
+            !checked,
+            "a daemon that was asked is waited for, not refused"
+        );
+        assert!(STILL_BUSY.contains("nothing was changed"), "{STILL_BUSY}");
     }
 
     /// What the daemon answers a status ask it never took up in time: busy,
