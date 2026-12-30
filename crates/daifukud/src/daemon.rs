@@ -1110,11 +1110,25 @@ impl Daemon {
         // A backlog two fleets share is settled once a listing: its two
         // reads come microseconds apart and may catch the same rewrite.
         let mut read: Vec<Vec<String>> = Vec::new();
-        let mut queues = Vec::new();
+        // Every backlog settles before any is judged: a later one may let go
+        // of claims, which frees the cap for all.
+        let mut backlogs = Vec::new();
         for fleet in fleets {
             let Some(path) = fleet.backlog.clone() else {
                 continue;
             };
+            let backlog = queue::read(&path, self.elevated);
+            if let Ok(backlog) = &backlog {
+                let key = daifuku_core::config::folder_key(&path);
+                if !read.contains(&key) {
+                    settled |= self.queue.settle(&path, backlog);
+                    read.push(key);
+                }
+            }
+            backlogs.push((fleet, path, backlog));
+        }
+        let mut queues = Vec::new();
+        for (fleet, path, backlog) in backlogs {
             let mut q = FleetQueue {
                 fleet: fleet.name.clone(),
                 backlog: path.display().to_string(),
@@ -1124,14 +1138,9 @@ impl Daemon {
                 stopped: self.stop_reason(&fleet, None),
                 repeated: Vec::new(),
             };
-            match queue::read(&path, self.elevated) {
+            match backlog {
                 Ok(backlog) => {
                     q.repeated = daifuku_core::backlog::repeated_ids(&backlog.tasks);
-                    let key = daifuku_core::config::folder_key(&path);
-                    if !read.contains(&key) {
-                        settled |= self.queue.settle(&path, &backlog);
-                        read.push(key);
-                    }
                     q.next = self.queue.next(&path, &backlog).map(|t| t.id.clone());
                     for task in &backlog.tasks {
                         let claim = self.queue.claims_in(&path).find(|c| c.id == task.id);
@@ -1154,7 +1163,6 @@ impl Daemon {
                 }
                 Err(error) => q.error = Some(error),
             }
-            // After the read, which may have let go of claims.
             if q.stopped.is_none() && self.queue.full() {
                 q.stopped = Some(format!(
                     "{} tasks are out already, the most at once",
@@ -5511,6 +5519,50 @@ mod tests {
         assert_eq!(
             (q.next.as_deref(), q.stopped.as_deref()),
             (Some("A2"), None)
+        );
+    }
+
+    #[test]
+    fn a_later_backlog_that_frees_the_cap_frees_it_for_an_earlier_fleet_too() {
+        let mut c = Crew::new();
+        let first = c.d.config.fleets[0].backlog.clone().unwrap();
+        let other = first.with_file_name("OTHER.md");
+        std::fs::write(&other, "### B1. Else | status: open\n").unwrap();
+        let mut docs = c.d.config.fleets[0].clone();
+        docs.name = "docs".into();
+        docs.backlog = Some(other.clone());
+        c.d.config.fleets.push(docs);
+        for i in 1..queue::MAX_CLAIMS {
+            assert!(c.d.queue.claim(queue::Claim {
+                backlog: PathBuf::from(r"C:\other\BACKLOG.md"),
+                id: format!("T{i}"),
+                window: 0,
+                session: format!("s{i}"),
+                since: now_stamp(),
+                fleet: None,
+                was: None,
+                over: false,
+            }));
+        }
+        assert!(c.d.queue.claim(queue::Claim {
+            backlog: other.clone(),
+            id: "B1".into(),
+            window: 0,
+            session: "s0".into(),
+            since: now_stamp(),
+            fleet: Some("docs".into()),
+            was: None,
+            over: false,
+        }));
+        std::fs::write(&other, "### B1. Else | status: done\n").unwrap();
+        let q = c.d.queues();
+        assert_eq!(
+            (q[0].next.as_deref(), q[0].stopped.as_deref()),
+            (Some("A1"), None)
+        );
+        assert_eq!(
+            (q[1].next.as_deref(), q[1].stopped.as_deref()),
+            (None, None)
         );
     }
 
