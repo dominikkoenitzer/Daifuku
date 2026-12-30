@@ -1404,7 +1404,14 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
     use daifuku_core::protocol::{Response, to_line};
 
     let fail = |code: ErrorCode, message: &str| control_failed(json, code, message);
-    match read_reply(reply) {
+    let reply = read_reply(reply);
+    // The report prints as ever; a script still learns that part of it was not done.
+    let done = if reply.as_ref().is_ok_and(|r| left_undone(r, request)) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    match reply {
         Ok(Response::Ok { .. }) if json => {
             output::print_json(&output::Done { ok: true });
             ExitCode::SUCCESS
@@ -1455,18 +1462,18 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
                 "{}",
                 output::ascii_json(&to_line(&restored).unwrap_or_default())
             );
-            ExitCode::SUCCESS
+            done
         }
         Ok(Response::Restored { peers }) => {
             print_restored(&peers, request);
-            ExitCode::SUCCESS
+            done
         }
         Ok(stopped @ Response::Stopped { .. }) if json => {
             print!(
                 "{}",
                 output::ascii_json(&to_line(&stopped).unwrap_or_default())
             );
-            ExitCode::SUCCESS
+            done
         }
         Ok(Response::Stopped {
             dry_run,
@@ -1476,7 +1483,7 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
             for line in stopped_lines(dry_run, &terminals, &leftovers) {
                 println!("{line}");
             }
-            ExitCode::SUCCESS
+            done
         }
         Ok(tasks @ Response::Tasks { .. }) if json => {
             print!(
@@ -1513,6 +1520,26 @@ fn reply_error_code(message: &str) -> ErrorCode {
         ErrorCode::Ipc
     } else {
         ErrorCode::Daemon
+    }
+}
+
+/// Whether `reply` to `request` left work undone: a terminal `stop-agents`
+/// did not close, or a peer `restore` did not open.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn left_undone(reply: &daifuku_core::protocol::Response, request: &Request) -> bool {
+    use daifuku_core::protocol::Response;
+    match (reply, request) {
+        (Response::Stopped { terminals, .. }, Request::StopAgents { dry_run: false }) => {
+            terminals.iter().any(|t| !t.closed)
+        }
+        (
+            Response::Restored { peers },
+            Request::Restore {
+                dry_run: false,
+                forget: false,
+            },
+        ) => peers.iter().any(|p| p.error.is_some()),
+        _ => false,
     }
 }
 
@@ -2965,6 +2992,62 @@ mod tests {
         );
         assert_eq!(command_line(&Request::Stop, false), "daifuku stop");
         assert_eq!(command_line(&Request::Next, true), "daifuku next --json");
+    }
+
+    #[test]
+    fn a_terminal_left_open_or_a_peer_not_opened_is_work_left_undone() {
+        use daifuku_core::protocol::{Response, RestoredPeer, StoppedTerminal};
+        let terminal = |window: u64, closed: bool| StoppedTerminal {
+            window,
+            label: None,
+            fleet: None,
+            cell: None,
+            session_id: None,
+            directory: None,
+            kept: false,
+            closed,
+        };
+        let stopped = |dry_run: bool, closed: &[bool]| Response::Stopped {
+            dry_run,
+            terminals: (0..).zip(closed).map(|(w, &c)| terminal(w, c)).collect(),
+            leftovers: Vec::new(),
+        };
+        let stop = |dry_run: bool| Request::StopAgents { dry_run };
+        assert!(left_undone(
+            &stopped(false, &[true, false, true]),
+            &stop(false)
+        ));
+        assert!(left_undone(&stopped(false, &[false, false]), &stop(false)));
+        assert!(!left_undone(&stopped(false, &[true, true]), &stop(false)));
+        assert!(!left_undone(&stopped(false, &[]), &stop(false)));
+        // A dry run closes nothing, so every terminal reads as not closed.
+        assert!(!left_undone(&stopped(true, &[false, false]), &stop(true)));
+
+        let peer = |error: Option<&str>| RestoredPeer {
+            label: None,
+            directory: r"C:\work".into(),
+            session_id: "made-up-1".into(),
+            window: error.is_none().then_some(7),
+            error: error.map(str::to_owned),
+        };
+        let restored = |errors: &[Option<&str>]| Response::Restored {
+            peers: errors.iter().map(|&e| peer(e)).collect(),
+        };
+        let restore = |dry_run: bool, forget: bool| Request::Restore { dry_run, forget };
+        let failed = restored(&[None, Some("there is no folder C:\\gone"), None]);
+        assert!(left_undone(&failed, &restore(false, false)));
+        assert!(!left_undone(
+            &restored(&[None, None]),
+            &restore(false, false)
+        ));
+        assert!(!left_undone(&restored(&[]), &restore(false, false)));
+        // A dry run or forget opens nothing, also for a peer that could not open now.
+        assert!(!left_undone(&failed, &restore(true, false)));
+        assert!(!left_undone(&failed, &restore(false, true)));
+        assert!(!left_undone(
+            &Response::Ok { message: None },
+            &Request::Snap
+        ));
     }
 
     #[test]

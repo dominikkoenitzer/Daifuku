@@ -62,6 +62,8 @@ in an administrator terminal. `status` is the exception: turned away there,
 it prints the local status instead, with exit code 0. `open` fails with code
 `daemon` when it started fewer terminals than the fleet has, and `close`
 when one is still open after the wait; the message counts them.
+`stop-agents` exits with 1 when a terminal is still open after it, and
+`restore` when a peer did not open; both print their report all the same.
 `daifuku doctor --json` works from any terminal and says whether the daemon
 runs. While the daemon is busy with another command it can take almost four
 minutes to print its report; it says so on standard error as the wait begins.
