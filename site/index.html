@@ -428,9 +428,9 @@ footer p { margin: 0.3rem 0; }
 <h2 id="new-h" class="vh">Details</h2>
 <div class="grid2">
 <div class="card">
-<div class="num">Version 0.4.8</div>
+<div class="num">Version 0.4.9</div>
 <h3>What's new</h3>
-<ul><li>A mistake in the config at the start no longer puts open terminals out of their cells for good: they are back once the file loads.</li><li>Without Windows Terminal, install and <code>daifuku open</code> say how to get it.</li><li>With several subagents at work, a question from one of them is no longer missed, and an agent that was handed a task shows working at once.</li><li>Uninstall takes only your own part while another user of the PC still has Daifuku.</li><li>What an agent reports while an update runs is no longer lost.</li><li>Agent hooks report only to a daemon that runs elevated or as you.</li><li>Daifuku now refuses a list where the config needs an object.</li><li><code>daifuku uninstall</code> over SSH removes nothing and says where to run it.</li></ul>
+<ul><li>Install and uninstall change nothing while Daifuku is busy opening a fleet, and say to try again.</li><li><code>daifuku doctor</code> no longer calls a daemon stuck that is still opening a large fleet.</li><li>An agent whose terminal was closed no longer comes back in the fleet when its last report arrives late.</li><li>While the config has a mistake, an agent that finishes still gets its next task from the backlog.</li><li>An account name written twice in the config is refused.</li><li>When a step of the install fails, the message names the file and the reason.</li></ul>
 </div>
 <div class="card">
 <div class="num">Requirements</div>
