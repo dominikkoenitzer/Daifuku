@@ -174,8 +174,9 @@ once Claude Code reports its prompt idle, about a minute later.
 | `daifuku uninstall [--purge]` | remove it again |
 | `daifuku uninstall --dry-run [--purge]` | list what uninstall would remove |
 
-The commands that talk to the daemon, `open` to `stop`, work from your own
-terminals. With `"elevated": true` the daemon answers only elevated
+The commands that talk to the daemon, `open` to `stop` but for `status-line`,
+`group` and `heavy`, work from your own terminals. With `"elevated": true`
+the daemon answers only elevated
 processes, so they need an administrator terminal: from an ordinary one they
 stop with an error that names the command to run, except `status`, which
 says what it can tell without the daemon: installed or not, the daemon

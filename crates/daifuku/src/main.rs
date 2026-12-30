@@ -3608,10 +3608,9 @@ mod tests {
         assert!(missing.is_empty(), "{missing:#?}");
     }
 
-    /// An elevated daemon's control pipe turns every command on it away from a
-    /// terminal that is not elevated, so the skill names each, `status` aside.
-    #[test]
-    fn the_skill_names_every_command_an_elevated_daemon_turns_away() {
+    /// The commands that go to the daemon on its control pipe, which an
+    /// elevated daemon turns away from a terminal that is not elevated.
+    fn daemon_commands() -> std::collections::BTreeSet<String> {
         let requests = [
             Request::Open { fleet: None },
             Request::Snap,
@@ -3639,28 +3638,59 @@ mod tests {
             Request::Reload,
             Request::Stop,
         ];
-        let lines: Vec<String> = requests.iter().map(|r| command_line(r, false)).collect();
         // `wait` asks the daemon for its status on the same pipe.
-        let names: std::collections::BTreeSet<&str> = lines
+        requests
             .iter()
-            .filter_map(|l| l.split(' ').nth(1))
-            .chain(["wait"])
-            .filter(|&n| n != "status")
-            .collect();
+            .filter_map(|r| command_line(r, false).split(' ').nth(1).map(str::to_owned))
+            .chain(["wait".to_owned()])
+            .collect()
+    }
+
+    /// An elevated daemon turns every command on its control pipe away from a
+    /// terminal that is not elevated, so the skill names each, `status` aside.
+    #[test]
+    fn the_skill_names_every_command_an_elevated_daemon_turns_away() {
         let skill = include_str!("../../../site/skill/daifuku/SKILL.md");
         let listed = skill
             .split("the daemon commands (")
             .nth(1)
             .and_then(|rest| rest.split(')').next())
             .expect("SKILL.md lists the daemon commands");
-        let missing: Vec<&str> = names
+        let missing: Vec<String> = daemon_commands()
             .into_iter()
-            .filter(|n| !listed.contains(&format!("`{n}`")))
+            .filter(|n| n != "status" && !listed.contains(&format!("`{n}`")))
             .collect();
         assert!(
             missing.is_empty(),
             "SKILL.md rule 4 should name {missing:?}"
         );
+    }
+
+    /// The README's commands from `open` to `stop`, but those it names as not
+    /// so, are the ones that need an administrator terminal for an elevated
+    /// daemon: the daemon's own.
+    #[test]
+    fn the_readme_says_which_commands_an_elevated_daemon_turns_away() {
+        let readme = include_str!("../../../README.md");
+        let rows: Vec<&str> = readme
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `daifuku "))
+            .filter_map(|l| l.split([' ', '`']).next())
+            .collect();
+        let from = rows.iter().position(|&n| n == "open").unwrap();
+        let to = rows.iter().position(|&n| n == "stop").unwrap();
+        let one_line = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = one_line
+            .split("The commands that talk to the daemon, `open` to `stop`")
+            .nth(1)
+            .and_then(|rest| rest.split(", work from").next())
+            .expect("README.md says which commands talk to the daemon");
+        let range: std::collections::BTreeSet<String> = rows[from..=to]
+            .iter()
+            .filter(|n| !said.contains(&format!("`{n}`")))
+            .map(|&n| n.to_owned())
+            .collect();
+        assert_eq!(range, daemon_commands());
     }
 
     #[test]
