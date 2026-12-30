@@ -1,15 +1,30 @@
 # Daifuku
 
-Daifuku opens a fleet of AI agent terminals on Windows in a grid with one
-key, and colours each window's border by what its agent is doing.
+Daifuku opens six Claude Code terminals in a grid on Windows with one key.
+The colour of each window's border shows whether its agent is working,
+waiting for you, done or stopped by an error. It works with Codex too.
 
 ![Six agents in a grid, their borders changing colour as they work, wait, fail and finish](docs/demo.gif)
 
-## Download
+Daifuku itself never goes online. It runs with your own rights unless you
+change that; only installing and uninstalling ask for administrator rights.
+Installing adds hooks to the settings of Claude Code, and of Codex if you have
+it, so the agents can report what they do. Your own hooks stay as they are,
+and uninstalling takes Daifuku's out again.
 
-[Download Daifuku](https://portfolio-izanagi.vercel.app/projects/daifuku), then double-click it.
+## Start
 
-Windows may say "Windows protected your PC": click More info, then Run anyway.
+1. [Download Daifuku](https://portfolio-izanagi.vercel.app/projects/daifuku)
+   and double-click it. It is not signed, so Windows may say "Windows
+   protected your PC": click More info, then Run anyway.
+2. Open a new terminal and type `daifuku demo`. Six scripted agents show how
+   it looks, without a real one. Ctrl+Alt+F4 closes them again.
+3. Press Ctrl+Alt+Enter for six terminals running Claude Code. Each may ask
+   whether you trust the folder. Ctrl+Alt+F4 closes these too, all at once
+   and without asking, even while an agent works.
+
+After you sign in to Windows again, type `daifuku open` once; the keys work
+from then on.
 
 You need Windows 10 or 11 with Windows Terminal, signed in with an account
 that is an administrator itself; Windows 11's Administrator protection is not
