@@ -155,7 +155,7 @@ once Claude Code reports its prompt idle, about a minute later.
 | `daifuku status-line [--quiet]` | report an account's limits from Claude Code's status line |
 | `daifuku demo` | six scripted agents |
 | `daifuku spawn [--dir] [--label] [--resume] [--cell]` | one agent terminal on its own, in a folder, or in a cell of a fleet |
-| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals again that were open when Windows restarted or you signed out |
+| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals again that were open when Windows restarted, you signed out or Windows Terminal ended, and those closed with their fleet or by `stop-agents` |
 | `daifuku label <window> [label]` | give an agent's terminal a label |
 | `daifuku wait <window or label> [--until done]` | wait until an agent stops working, or reaches one state |
 | `daifuku task [release <id>]` | each backlog's open tasks and who has which, or take one back |
@@ -213,8 +213,9 @@ daifuku status --json
 
 `wait` returns when the agent's next turn ends, with the state it ended in.
 After Windows restarts, you signed out or Windows Terminal itself ended,
-`daifuku restore` opens the spawned terminals that were open again, each
-resuming its session in its own folder.
+`daifuku restore` opens the spawned terminals that were open again, and
+those closed with their fleet or by `stop-agents`, each resuming its session
+in its own folder.
 
 A lead with a crew: with a fleet `crew` of three stacked on the right half,
 `--cell` puts each spawned terminal in the next free cell of its grid, where

@@ -222,7 +222,7 @@ when the terminal has none, and always with `exited` and `closed`. Past `--timeo
 
 | Field | Type | |
 |---|---|---|
-| `peers` | array of objects | Every peer from before Windows restarted that has a session to resume. Empty when there is none. |
+| `peers` | array of objects | Every terminal kept for `restore` that has a session to resume: the spawned ones open when Windows last stopped, you signed out or Windows Terminal itself ended, and those closed with their fleet or by `stop-agents`. Empty when there is none. |
 | `peers[].label` | string | Its label; left out when it has none. |
 | `peers[].directory` | string | The folder it works in. |
 | `peers[].session_id` | string | The session it resumes, the last one seen in its terminal. |

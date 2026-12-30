@@ -163,7 +163,9 @@ enum Command {
         format: Format,
     },
     /// Open the peers `daifuku spawn` opened that were still open when
-    /// Windows last stopped, each resuming its last session in its folder.
+    /// Windows last stopped, you signed out or Windows Terminal itself ended,
+    /// and the terminals closed with their fleet or by `daifuku stop-agents`,
+    /// each resuming its last session in its folder.
     Restore {
         /// Only list them.
         #[arg(long)]
@@ -3539,6 +3541,71 @@ mod tests {
                 "the stop-agents row should name --{flag}"
             );
         }
+    }
+
+    /// `restore` opens, and `--forget` drops, the dormant peers and the closed
+    /// ones alike, so every text on it names where each comes from.
+    #[test]
+    fn every_text_on_restore_names_all_it_opens() {
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = |file: &str, text: &str, start: &str| {
+            let found = text.lines().find(|l| l.starts_with(start));
+            (
+                file.to_owned(),
+                one_line(found.unwrap_or_else(|| panic!("{file}: {start}"))),
+            )
+        };
+        let paragraph = |file: &str, text: &str, part: &str| {
+            let found = text.split("\n\n").find(|p| p.contains(part));
+            (
+                file.to_owned(),
+                one_line(found.unwrap_or_else(|| panic!("{file}: {part}"))),
+            )
+        };
+        let readme = include_str!("../../../README.md");
+        let help = Cli::command()
+            .find_subcommand("restore")
+            .and_then(clap::Command::get_about)
+            .map(ToString::to_string)
+            .unwrap();
+        let texts = [
+            ("the restore help".to_owned(), one_line(&help)),
+            line("README.md", readme, "| `daifuku restore"),
+            paragraph("README.md", readme, "`daifuku restore` opens"),
+            line(
+                "docs/json-output.md",
+                include_str!("../../../docs/json-output.md")
+                    .split("### `restore`")
+                    .nth(1)
+                    .unwrap(),
+                "| `peers` |",
+            ),
+            line(
+                "references/commands.md",
+                include_str!("../../../site/skill/daifuku/references/commands.md"),
+                "| `daifuku restore",
+            ),
+            line(
+                "docs/security.md",
+                include_str!("../../../docs/security.md"),
+                "| The peers `daifuku spawn` opened",
+            ),
+        ];
+        let mut missing = Vec::new();
+        for (file, text) in texts {
+            for source in [
+                "Windows",
+                "signed out",
+                "Windows Terminal",
+                "fleet",
+                "stop-agents",
+            ] {
+                if !text.contains(source) {
+                    missing.push(format!("{file} should name {source}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 
     #[test]
