@@ -41,7 +41,7 @@ use daifuku_core::agents::{self, Agent, CLAUDE, CODEX};
 use daifuku_core::config;
 use daifuku_core::config::Config;
 use daifuku_core::path_list;
-use daifuku_core::protocol::{Request, Response, Status, from_line, to_line};
+use daifuku_core::protocol::{Request, Response, Status, WAS_BUSY, from_line, to_line};
 use daifuku_core::task::{LEGACY_TASK_NAME, task_name, task_users, xml};
 use daifuku_win::apps::{self, Value};
 use daifuku_win::pipe::{Pipe, send};
@@ -2454,10 +2454,17 @@ fn ask_to_stop(tries: usize, mut ask: impl FnMut() -> std::io::Result<Option<Str
     for _ in 0..tries {
         match ask() {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            // Taken up too late, the daemon did nothing and is busy as well.
+            Ok(Some(reply)) if was_busy(&reply) => {}
             other => return other.is_ok(),
         }
     }
     false
+}
+
+/// Whether `reply` is the daemon's answer to a command it did not take up in time.
+fn was_busy(reply: &str) -> bool {
+    matches!(from_line::<Response>(reply), Ok(Response::Error { message }) if message == WAS_BUSY)
 }
 
 /// Asks a running daemon to stop and waits a moment for it to exit.
@@ -5090,6 +5097,21 @@ mod tests {
         });
         assert!(stopped);
         assert_eq!(asks, 3);
+        // Taken up too late, the daemon says nothing was done: asked again too.
+        let mut asks = 0;
+        let stopped = ask_to_stop(3, || {
+            asks += 1;
+            if asks < 3 {
+                Ok(Some(to_line(&Response::error(WAS_BUSY)).unwrap()))
+            } else {
+                Ok(Some(to_line(&Response::said("stopping")).unwrap()))
+            }
+        });
+        assert!(stopped);
+        assert_eq!(asks, 3);
+        assert!(!ask_to_stop(2, || Ok(Some(
+            to_line(&Response::error(WAS_BUSY)).unwrap()
+        ))));
         let mut asks = 0;
         assert!(!ask_to_stop(3, || {
             asks += 1;

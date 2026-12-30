@@ -1140,10 +1140,20 @@ fn hook(ask: bool) {
 const HOOK_ANSWER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a fleet in the config works a backlog. The config is readable by
-/// every user; an unreadable one has none.
+/// every user.
 #[cfg(windows)]
 fn backlog_in_config() -> bool {
-    install::config_on_disk().is_ok_and(|c| c.fleets.iter().any(|f| f.backlog.is_some()))
+    may_work_a_backlog(&install::config_on_disk())
+}
+
+/// Whether the config on disk, as it read, may have a fleet working a backlog. One that does
+/// not read may: the daemon keeps the last good one in use, backlog and all.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn may_work_a_backlog(config: &Result<daifuku_core::config::Config, String>) -> bool {
+    match config {
+        Ok(c) => c.fleets.iter().any(|f| f.backlog.is_some()),
+        Err(_) => true,
+    }
 }
 
 /// What a `Stop` hook prints for the agent to go on with `task` instead of
@@ -2523,6 +2533,18 @@ fn since(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_hook_asks_for_a_task_while_the_config_does_not_read() {
+        let mut config = daifuku_core::config::Config::default();
+        assert!(!may_work_a_backlog(&Ok(config.clone())));
+        config.fleets[0].backlog = Some(std::path::PathBuf::from(r"C:\work\BACKLOG.md"));
+        assert!(may_work_a_backlog(&Ok(config)));
+        // The daemon then keeps its last good config, whose backlog still hands out tasks.
+        assert!(may_work_a_backlog(&Err(
+            "line 9 column 20: a comma or a } is missing".into()
+        )));
+    }
 
     #[test]
     fn a_daemon_too_busy_to_take_the_command_is_an_ipc_error() {
