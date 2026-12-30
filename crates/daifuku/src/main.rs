@@ -3556,6 +3556,8 @@ mod tests {
             )
         };
         let paragraph = |file: &str, text: &str, part: &str| {
+            // A checkout with CRLF line ends has no "\n\n" between paragraphs.
+            let text = text.replace("\r\n", "\n");
             let found = text.split("\n\n").find(|p| p.contains(part));
             (
                 file.to_owned(),
@@ -3594,14 +3596,14 @@ mod tests {
         let mut missing = Vec::new();
         for (file, text) in texts {
             for source in [
-                "Windows",
-                "signed out",
-                "Windows Terminal",
-                "fleet",
-                "stop-agents",
+                &["Windows last stopped", "Windows restart"][..],
+                &["signed out"],
+                &["Windows Terminal"],
+                &["fleet"],
+                &["stop-agents"],
             ] {
-                if !text.contains(source) {
-                    missing.push(format!("{file} should name {source}"));
+                if !source.iter().any(|s| text.contains(s)) {
+                    missing.push(format!("{file} should name {}", source[0]));
                 }
             }
         }
