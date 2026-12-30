@@ -313,10 +313,14 @@ impl Launch {
                 a.push("-ExecutionPolicy".into());
                 a.push("RemoteSigned".into());
             }
-            for s in ["-NoLogo", "-NoExit", "-EncodedCommand"] {
+            for s in ["-NoLogo", "-NoExit"] {
                 a.push(s.into());
             }
-            a.push(encoded(&cmd).into());
+            // An empty argument does not reach PowerShell, so an empty script is left out.
+            if !cmd.is_empty() {
+                a.push("-EncodedCommand".into());
+                a.push(encoded(&cmd).into());
+            }
         }
         a
     }
@@ -692,6 +696,18 @@ mod tests {
         );
         let args = strs(&l.args(Some(Path::new("pwsh.exe")), true));
         assert_eq!(args.last().unwrap(), &encoded(&l.script().unwrap()));
+    }
+
+    #[test]
+    fn an_empty_command_opens_the_shell_without_an_empty_argument() {
+        let l = Launch {
+            command: Some(String::new()),
+            ..Launch::default()
+        };
+        assert_eq!(
+            strs(&l.args(Some(Path::new("pwsh.exe")), true)),
+            ["-w", "new", "new-tab", "pwsh.exe", "-NoLogo", "-NoExit"]
+        );
     }
 
     #[test]
