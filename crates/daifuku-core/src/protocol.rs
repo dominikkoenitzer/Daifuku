@@ -370,6 +370,10 @@ pub struct QueuedTask {
     /// The terminal it was handed to; left out while it is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_to: Option<HandedTo>,
+    /// A folder of its id in `claims` beside the backlog says someone took
+    /// it by hand, so it does not go out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
 }
 
 /// The terminal a task was handed to.

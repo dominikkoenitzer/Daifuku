@@ -1148,6 +1148,7 @@ impl Daemon {
                                 session_id: c.session.clone(),
                                 age_seconds: c.since.seconds_before(now),
                             }),
+                            taken: backlog.taken.contains(&task.id),
                         });
                     }
                 }
@@ -5440,6 +5441,17 @@ mod tests {
             Some("A3"),
             "A1 is not out again"
         );
+    }
+
+    #[test]
+    fn a_task_taken_by_hand_is_listed_as_taken() {
+        let mut c = Crew::new();
+        let backlog = c.d.config.fleets[0].backlog.clone().unwrap();
+        std::fs::create_dir_all(backlog.with_file_name("claims").join("A1")).unwrap();
+        let q = &c.d.queues()[0];
+        let taken: Vec<_> = q.tasks.iter().map(|t| (t.id.as_str(), t.taken)).collect();
+        assert_eq!(taken, [("A1", true), ("A2", false), ("A3", false)]);
+        assert_eq!(q.next.as_deref(), Some("A2"));
     }
 
     #[test]

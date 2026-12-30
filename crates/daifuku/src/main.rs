@@ -2371,6 +2371,9 @@ fn tasks_text(fleets: &[daifuku_core::protocol::FleetQueue]) -> String {
                     let _ = write!(out, " for {}", since(age));
                 }
             }
+            if t.taken {
+                out.push_str(", taken by hand");
+            }
             out.push('\n');
         }
     }
@@ -3174,6 +3177,7 @@ mod tests {
             title: "Title".into(),
             status: "open".into(),
             handed_to,
+            taken: false,
         };
         let fleets = [
             FleetQueue {
@@ -3211,6 +3215,25 @@ mod tests {
             "crew: C:\\work\\BACKLOG.md\n  no task goes out now: 5h 80%, stops at 75%\n  more than one task has the id A2: only the first goes out; give each task its own id\n  A1 Title (open), with crew 1 for 1m 30s\n  next A2 Title (open)\nsolo: C:\\solo\\BACKLOG.md\n  could not read it: The system cannot find the file specified.\n"
         );
         assert!(tasks_text(&[]).starts_with("no fleet has a backlog"));
+    }
+
+    #[test]
+    fn a_task_taken_by_hand_is_marked_so() {
+        let fleets: Vec<daifuku_core::protocol::FleetQueue> =
+            serde_json::from_value(serde_json::json!([{
+                "fleet": "crew",
+                "backlog": r"C:\work\BACKLOG.md",
+                "tasks": [
+                    { "id": "A1", "title": "Title", "status": "open", "taken": true },
+                    { "id": "A2", "title": "Other", "status": "open" }
+                ],
+                "next": "A2"
+            }]))
+            .unwrap();
+        assert_eq!(
+            tasks_text(&fleets),
+            "crew: C:\\work\\BACKLOG.md\n  A1 Title (open), taken by hand\n  next A2 Other (open)\n"
+        );
     }
 
     /// The JSON doc and the skill name the commands people see that take
