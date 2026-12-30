@@ -2091,13 +2091,26 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                 reply
             },
         );
+        let status = match &reply {
+            StatusReply::Status(s) => Some(s.elevated),
+            _ => None,
+        };
+        let refused = matches!(reply, StatusReply::Refused);
+        let asked = match &config {
+            Some(Ok(c)) => Some(c.elevated),
+            _ => None,
+        };
+        let rights = config::rights_as_asked(asked, status, refused, elevated);
+        // From an ordinary terminal only a mismatch is said; the note below follows in any case.
+        if let Some(ok) = rights.filter(|&ok| !ok || status.is_some()) {
+            doctor.check(
+                ok,
+                "daemon rights as the config asks",
+                &rights_fix(!wants_elevated, &task, to_elevate),
+            );
+        }
         match reply {
             StatusReply::Status(s) => {
-                doctor.check(
-                    s.elevated == wants_elevated,
-                    "daemon rights as the config asks",
-                    &rights_fix(s.elevated, &task, to_elevate),
-                );
                 doctor.check(
                     s.version == env!("CARGO_PKG_VERSION"),
                     "daemon up to date",

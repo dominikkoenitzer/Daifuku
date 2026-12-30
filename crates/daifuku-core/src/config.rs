@@ -69,6 +69,28 @@ pub fn left_unopened(late: &str, left: &[&str]) -> String {
 /// locks the file and only the next trusts it.
 pub const TWO_INSTALLS: &str = "run `daifuku install` twice from an administrator terminal: the first locks the config, the second, once you have looked through it, starts the elevated daemon";
 
+/// Whether the daemon runs elevated, as its answer to doctor tells: its
+/// status's `elevated` when it gave one, or whether Windows `refused` the
+/// pipe. `terminal` is whether doctor runs elevated: an elevated daemon
+/// refuses a terminal that is not. `None` when the answer does not tell.
+#[must_use]
+pub fn daemon_elevated(status: Option<bool>, refused: bool, terminal: bool) -> Option<bool> {
+    status.or((refused && !terminal).then_some(true))
+}
+
+/// Whether the daemon runs with the rights the config asks for, `asked`
+/// when the config reads, from its answer as [`daemon_elevated`] takes it.
+/// `None` when that is not known: a daemon keeps the last config that read.
+#[must_use]
+pub fn rights_as_asked(
+    asked: Option<bool>,
+    status: Option<bool>,
+    refused: bool,
+    terminal: bool,
+) -> Option<bool> {
+    Some(asked? == daemon_elevated(status, refused, terminal)?)
+}
+
 /// The whole config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -1714,6 +1736,30 @@ mod tests {
             let (opened, said) = opening(n, None);
             assert_eq!(opened, (0..n).map(|f| (f, false)).collect::<Vec<_>>());
             assert_eq!(said, None);
+        }
+    }
+
+    #[test]
+    fn the_daemon_rights_are_checked_from_either_terminal_and_only_against_a_config_that_reads() {
+        for asked in [None, Some(false), Some(true)] {
+            for daemon in [false, true] {
+                for terminal in [false, true] {
+                    // An elevated daemon refuses a terminal that is not.
+                    let refused = daemon && !terminal;
+                    let status = (!refused).then_some(daemon);
+                    let said = rights_as_asked(asked, status, refused, terminal);
+                    let want = asked.map(|a| a == daemon);
+                    assert_eq!(
+                        said, want,
+                        "asked {asked:?}, daemon {daemon}, terminal {terminal}"
+                    );
+                }
+            }
+        }
+        // No answer, or from an administrator terminal a pipe that is someone else's.
+        for (refused, terminal) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(rights_as_asked(Some(false), None, refused, terminal), None);
+            assert_eq!(daemon_elevated(None, refused, terminal), None);
         }
     }
 
