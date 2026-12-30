@@ -410,7 +410,7 @@ pub fn run(config_override: Option<PathBuf>, state_dir: Option<PathBuf>) -> anyh
         match msg.message {
             WM_HOTKEY => {
                 let id = i32::try_from(msg.wParam.0).unwrap_or(-1);
-                if let Some(action) = d.hotkeys.action(id) {
+                if let Some(action) = d.hotkeys.action(id, msg.lParam.0) {
                     d.hotkey(&action);
                 }
             }

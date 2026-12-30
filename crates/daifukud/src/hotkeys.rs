@@ -96,13 +96,11 @@ impl Hotkeys {
         }
     }
 
-    /// The action for a `WM_HOTKEY` id.
+    /// The action for a `WM_HOTKEY` id and `lParam`: none when the key
+    /// pressed is no longer the one bound to that id.
     #[must_use]
-    pub fn action(&self, id: i32) -> Option<Action> {
-        self.bound
-            .iter()
-            .find(|(i, _, _)| *i == id)
-            .map(|(_, a, _)| a.clone())
+    pub fn action(&self, id: i32, lparam: isize) -> Option<Action> {
+        daifuku_core::hotkey::pressed(&self.bound, id, lparam).cloned()
     }
 
     /// Every bound combination and what it does, for `daifuku status`.
