@@ -50,7 +50,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use daifuku_core::config::Config;
-use daifuku_core::protocol::Request;
+use daifuku_core::protocol::{LoggedEvent, Request};
 use output::{ErrorCode, ErrorDoc, Finding};
 
 // The `--json` flag, the same on every command that takes it. A doc comment
@@ -2156,6 +2156,7 @@ fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitC
         std::time::Duration::from_secs(timeout),
         status,
         daifuku_win::window::exists,
+        daifuku_win::setup::install_running,
         // Twice a second, so a short turn is seen working.
         || std::thread::sleep(std::time::Duration::from_millis(500)),
         || start.elapsed(),
@@ -2211,46 +2212,80 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
             json,
         );
     }
-    let fail = |code: ErrorCode, message: &str| {
-        if json {
-            fail_json(code, message)
-        } else {
-            eprintln!("daifuku: {message}");
-            ExitCode::FAILURE
-        }
-    };
     let asked = events_line(after, json);
-    let mut after = after;
-    let mut daemon = None;
-    loop {
-        let request = Request::Events {
-            after: after.unwrap_or(0),
-        };
-        let (events, last, started_at) = match ask(&request, &asked, None) {
-            Ok(Response::Events {
+    let start = std::time::Instant::now();
+    let failed = |code, message| wait::Unanswered {
+        code,
+        message,
+        busy: false,
+    };
+    let end = follow_events(
+        after,
+        |after| match ask(&Request::Events { after }, &asked, None)? {
+            Response::Events {
                 events,
                 last,
                 started_at,
-            }) => (events, last, started_at),
-            Ok(Response::Error { message }) => return fail(reply_error_code(&message), &message),
-            Ok(_) => return fail(ErrorCode::Ipc, "the daemon did not answer with its events"),
-            Err(e) => return fail(e.code, &e.message),
-        };
-        if daemon.replace(started_at).is_some_and(|d| d != started_at) {
-            after = Some(0);
-            continue;
-        }
-        if after.is_some() {
-            for e in &events {
-                if json {
-                    println!("{}", output::ascii_json(&output::to_json(e)));
-                } else {
-                    println!("{}", e.event.line());
-                }
+            } => Ok((events, last, started_at)),
+            Response::Error { message } => Err(failed(reply_error_code(&message), message)),
+            _ => Err(failed(
+                ErrorCode::Ipc,
+                "the daemon did not answer with its events".to_owned(),
+            )),
+        },
+        |e| {
+            if json {
+                println!("{}", output::ascii_json(&output::to_json(e)));
+            } else {
+                println!("{}", e.event.line());
             }
+        },
+        daifuku_win::setup::install_running,
+        || std::thread::sleep(std::time::Duration::from_secs(2)),
+        || start.elapsed(),
+    );
+    if json {
+        fail_json(end.code, &end.message)
+    } else {
+        eprintln!("daifuku: {}", end.message);
+        ExitCode::FAILURE
+    }
+}
+
+/// Follows the events from `after`, from now without it: asks with `ask` for
+/// the ones after the place reached, hands each new one to `print`, and
+/// pauses with `pause` between two asks. A daemon that does not answer while
+/// an install runs, as `installing` says, is asked again. Returns the failure
+/// that ended it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn follow_events(
+    mut after: Option<u64>,
+    mut ask: impl FnMut(u64) -> Result<(Vec<LoggedEvent>, u64, u64), wait::Unanswered>,
+    mut print: impl FnMut(&LoggedEvent),
+    installing: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+    waited: impl Fn() -> std::time::Duration,
+) -> wait::Unanswered {
+    let mut daemon = None;
+    let mut install = None;
+    loop {
+        match ask(after.unwrap_or(0)) {
+            Ok((events, last, started_at)) => {
+                if daemon.replace(started_at).is_some_and(|d| d != started_at) {
+                    after = Some(0);
+                    continue;
+                }
+                if after.is_some() {
+                    for e in &events {
+                        print(e);
+                    }
+                }
+                after = Some(last);
+            }
+            Err(_) if wait::outlasts_install(installing(), &mut install, waited()) => {}
+            Err(e) => return e,
         }
-        after = Some(last);
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        pause();
     }
 }
 
@@ -3342,6 +3377,77 @@ mod tests {
             };
             assert_eq!(back, request, "{line}");
         }
+    }
+
+    type EventsAnswer = Result<(Vec<LoggedEvent>, u64, u64), wait::Unanswered>;
+
+    /// [`follow_events`] from `after` on `answers`, one every two seconds,
+    /// with `installing` saying from the number of asks so far whether an
+    /// install runs: the numbers printed, each `after` asked for, and the end.
+    fn follow_events_on(
+        after: Option<u64>,
+        answers: Vec<EventsAnswer>,
+        installing: impl Fn(usize) -> bool,
+    ) -> (Vec<u64>, Vec<u64>, ErrorCode) {
+        let left = std::cell::RefCell::new(answers.into_iter());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut printed = Vec::new();
+        let end = follow_events(
+            after,
+            |after| {
+                asked.borrow_mut().push(after);
+                left.borrow_mut().next().unwrap()
+            },
+            |e| printed.push(e.seq),
+            || installing(asked.borrow().len()),
+            || {},
+            || std::time::Duration::from_secs(2 * asked.borrow().len() as u64),
+        );
+        (printed, asked.into_inner(), end.code)
+    }
+
+    fn logged(seqs: std::ops::RangeInclusive<u64>) -> Vec<LoggedEvent> {
+        seqs.map(|seq| LoggedEvent {
+            seq,
+            age_seconds: 0,
+            event: daifuku_core::protocol::FleetEvent::Idle {
+                window: 7,
+                label: None,
+                fleet: "crew".into(),
+                task: format!("T{seq}"),
+            },
+        })
+        .collect()
+    }
+
+    fn not_running() -> EventsAnswer {
+        Err(wait::Unanswered {
+            code: ErrorCode::Ipc,
+            message: "not running".into(),
+            busy: false,
+        })
+    }
+
+    #[test]
+    fn events_follow_outlasts_an_install_but_not_a_stop() {
+        let answers = || {
+            vec![
+                Ok((Vec::new(), 5, 100)),
+                not_running(),
+                not_running(),
+                // The new daemon, three events in by the time it answers.
+                Ok((Vec::new(), 3, 200)),
+                Ok((logged(1..=3), 3, 200)),
+                not_running(),
+            ]
+        };
+        let (printed, asked, end) = follow_events_on(None, answers(), |n| (2..=3).contains(&n));
+        assert_eq!(printed, vec![1, 2, 3], "{asked:?}");
+        assert_eq!(asked, vec![0, 5, 5, 5, 0, 3]);
+        assert_eq!(end, ErrorCode::Ipc, "a stop after the install ends it");
+        // `daifuku stop` holds no install: it ends at once.
+        let (printed, asked, _) = follow_events_on(None, answers(), |_| false);
+        assert_eq!((printed, asked), (Vec::new(), vec![0, 5]));
     }
 
     #[test]

@@ -181,23 +181,41 @@ pub struct Unanswered {
 /// once.
 const LEAST_ANSWER: Duration = Duration::from_secs(1);
 
+/// How long after an install a command that follows the daemon still asks
+/// one that does not answer: the new daemon takes a moment to listen.
+const AFTER_INSTALL: Duration = Duration::from_secs(5);
+
+/// Whether a daemon that did not answer at `now` is asked again: while an
+/// install runs, as `running` says, and for [`AFTER_INSTALL`] after one was
+/// last seen running, which `seen` keeps.
+pub fn outlasts_install(running: bool, seen: &mut Option<Duration>, now: Duration) -> bool {
+    if running {
+        *seen = Some(now);
+        return true;
+    }
+    seen.is_some_and(|at| now.saturating_sub(at) < AFTER_INSTALL)
+}
+
 /// Asks for the status with `ask` until `target` reaches `until`, its
 /// terminal closes or its agent ends, with `pause` between two asks, for as
 /// long as `waited` says less than `timeout`. `ask` is told how long it may
-/// take, and a daemon that is only busy is asked again. `open` says whether a
-/// window still exists: a terminal Daifuku did not open leaves the status
-/// with its agent, and may well stay.
+/// take, and a daemon that is only busy is asked again, as is one that does
+/// not answer while an install runs, which `installing` says. `open` says
+/// whether a window still exists: a terminal Daifuku did not open leaves the
+/// status with its agent, and may well stay.
 ///
 /// # Errors
 ///
 /// When the daemon does not answer for another reason, no terminal is called
 /// `target`, or the time is up.
+#[allow(clippy::too_many_arguments)]
 pub fn follow(
     target: &str,
     until: Until,
     timeout: Duration,
     mut ask: impl FnMut(Duration) -> Result<Status, Unanswered>,
     open: impl Fn(u64) -> bool,
+    installing: impl Fn() -> bool,
     mut pause: impl FnMut(),
     waited: impl Fn() -> Duration,
 ) -> Result<Step, Unanswered> {
@@ -207,6 +225,7 @@ pub fn follow(
         busy: false,
     };
     let mut seen = Seen::default();
+    let mut install = None;
     loop {
         match ask(timeout.saturating_sub(waited()).max(LEAST_ANSWER)) {
             Ok(status) if seen.window.is_none() && called(&status, target).len() > 1 => {
@@ -231,10 +250,13 @@ pub fn follow(
                         format!("no agent terminal is called `{target}`"),
                     ));
                 }
+                // A daemon started since may not know the terminal yet: not a sign its agent ended.
+                Step::Closed(w) if open(w) && install.is_some() => {}
                 Step::Closed(w) if open(w) => return Ok(Step::Exited(w)),
                 there => return Ok(there),
             },
             Err(e) if e.busy => {}
+            Err(_) if outlasts_install(installing(), &mut install, waited()) => {}
             Err(e) => return Err(e),
         }
         if waited() >= timeout {
@@ -295,6 +317,15 @@ mod tests {
 
     /// [`follow`] on `answers`, one each half second, for four seconds.
     fn follow_all(answers: Vec<Result<Status, Unanswered>>) -> (Result<Step, Unanswered>, usize) {
+        follow_installing(answers, |_| false)
+    }
+
+    /// [`follow_all`], with `installing` saying from the number of asks so
+    /// far whether an install runs.
+    fn follow_installing(
+        answers: Vec<Result<Status, Unanswered>>,
+        installing: impl Fn(usize) -> bool,
+    ) -> (Result<Step, Unanswered>, usize) {
         let left = std::cell::RefCell::new(answers.into_iter());
         let asked = std::cell::Cell::new(0);
         let half = |n: usize| Duration::from_millis(500 * u64::try_from(n).unwrap());
@@ -309,10 +340,88 @@ mod tests {
                 left.borrow_mut().next().unwrap()
             },
             |w| w == 10,
+            || installing(asked.get()),
             || {},
             || half(asked.get()),
         );
         (end, asked.get())
+    }
+
+    #[test]
+    fn a_wait_outlasts_an_install_but_not_a_stop() {
+        let done = || {
+            let mut s = status();
+            s.agents[0].state = AgentState::Done;
+            Ok(s)
+        };
+        // The install stops the daemon after the first answer and has started
+        // the new one, not yet listening, when it ends after the fourth ask.
+        let answers = || {
+            vec![
+                Ok(status()),
+                unanswered(false),
+                unanswered(false),
+                unanswered(false),
+                unanswered(false),
+                done(),
+            ]
+        };
+        let (end, asked) = follow_installing(answers(), |n| (2..=4).contains(&n));
+        assert!(
+            matches!(end, Ok(Step::Reached(10, AgentState::Done, ..))),
+            "{end:?}"
+        );
+        assert_eq!(asked, 6);
+        // `daifuku stop` holds no install: it ends the wait at once.
+        let (end, asked) = follow_installing(answers(), |_| false);
+        assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Ipc, 2));
+        // An install that does not end is still held to the time given.
+        let (end, asked) = follow_installing((0..8).map(|_| unanswered(false)).collect(), |_| true);
+        assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Timeout, 8));
+    }
+
+    #[test]
+    fn a_daemon_that_did_not_take_back_the_terminal_after_an_install_is_no_end() {
+        let done = || {
+            let mut s = status();
+            s.agents[0].state = AgentState::Done;
+            Ok(s)
+        };
+        // As after a switch to an elevated daemon, whose saved state is another.
+        let knows_nothing = || Ok(Status::default());
+        let answers = vec![
+            Ok(status()),
+            unanswered(false),
+            knows_nothing(),
+            knows_nothing(),
+            done(),
+        ];
+        let (end, asked) = follow_installing(answers, |n| n == 2);
+        assert!(
+            matches!(end, Ok(Step::Reached(10, AgentState::Done, ..))),
+            "{end:?}"
+        );
+        assert_eq!(asked, 5);
+        // One that never shows again runs to the time given, not to `exited`.
+        let mut answers = vec![Ok(status()), unanswered(false)];
+        answers.extend((0..6).map(|_| knows_nothing()));
+        let (end, asked) = follow_installing(answers, |n| n == 2);
+        assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Timeout, 8));
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_answer_long_after_an_install_is_not_asked_again() {
+        let mut seen = None;
+        let at = |s| Duration::from_secs(s);
+        assert!(!outlasts_install(false, &mut seen, at(1)), "no install");
+        assert!(outlasts_install(true, &mut seen, at(2)));
+        assert!(outlasts_install(true, &mut seen, at(9)));
+        assert!(outlasts_install(
+            false,
+            &mut seen,
+            at(9) + AFTER_INSTALL / 2
+        ));
+        assert!(!outlasts_install(false, &mut seen, at(9) + AFTER_INSTALL));
     }
 
     fn unanswered(busy: bool) -> Result<Status, Unanswered> {
