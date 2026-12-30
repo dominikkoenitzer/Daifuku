@@ -238,57 +238,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Each of `paths` whose times hold more than the start of today.
-    fn finer_than_the_day(paths: &[PathBuf]) -> Vec<String> {
+    /// Fails when a file `make` leaves in a fresh folder holds more than the start of today in its times.
+    ///
+    /// Another program that reads the file, such as a virus scanner, moves its access time, so that one alone
+    /// gets a few tries. A log that never sets it fails every one of them.
+    fn assert_only_the_day(name: &str, make: impl Fn(&Path) -> Vec<PathBuf>) {
         use daifuku_win::day::{Times, start_of_today, times};
-        let day = start_of_today().unwrap();
-        let only_day = Times {
-            created: day,
-            accessed: day,
-            written: day,
-            changed: day,
-        };
-        paths
-            .iter()
-            .filter_map(|path| {
+        let mut read = Vec::new();
+        for _ in 0..5 {
+            let dir = scratch(name);
+            let paths = make(&dir);
+            let day = start_of_today().unwrap();
+            let mut finer = Vec::new();
+            read.clear();
+            for path in &paths {
                 let kept = times(path).unwrap();
-                (kept != only_day).then(|| format!("{}: {kept:?} for {day}", path.display()))
-            })
-            .collect()
+                let only_day = Times {
+                    created: day,
+                    accessed: kept.accessed,
+                    written: day,
+                    changed: day,
+                };
+                let line = format!("{}: {kept:?} for {day}", path.display());
+                if kept != only_day {
+                    finer.push(line);
+                } else if kept.accessed != day {
+                    read.push(line);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(finer, Vec::<String>::new());
+            if read.is_empty() {
+                return;
+            }
+        }
+        panic!("the access time never held only the day: {read:?}");
     }
 
     #[test]
     fn the_logs_and_their_folder_hold_only_the_day_in_their_times() {
-        let dir = scratch("day");
-        // What the last daemon left, with the moment it wrote it.
-        std::fs::write(log_path(&dir, 0), "old\n").unwrap();
-        let mut log = Rolling::open(&dir, 8, 3).unwrap();
-        for line in ["a", "b", "c", "d"] {
-            log.write_all(format!("{line}{line}{line}\n").as_bytes())
-                .unwrap();
-            log.flush().unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        drop(log);
-        let mut paths: Vec<PathBuf> = [0, 1, 2].map(|n| log_path(&dir, n)).into();
-        paths.push(dir.clone());
-        let finer = finer_than_the_day(&paths);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(finer, Vec::<String>::new());
+        assert_only_the_day("day", |dir| {
+            // What the last daemon left, with the moment it wrote it.
+            std::fs::write(log_path(dir, 0), "old\n").unwrap();
+            let mut log = Rolling::open(dir, 8, 3).unwrap();
+            for line in ["a", "b", "c", "d"] {
+                log.write_all(format!("{line}{line}{line}\n").as_bytes())
+                    .unwrap();
+                log.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            drop(log);
+            let mut paths: Vec<PathBuf> = [0, 1, 2].map(|n| log_path(dir, n)).into();
+            paths.push(dir.to_path_buf());
+            paths
+        });
     }
 
     #[test]
     fn the_older_logs_an_earlier_daemon_left_hold_only_the_day_too() {
-        let dir = scratch("dayold");
-        for n in [0, 1, 2] {
-            std::fs::write(log_path(&dir, n), "old\n").unwrap();
-        }
-        let mut log = Rolling::open(&dir, 1 << 20, 3).unwrap();
-        log.write_all(b"new\n").unwrap();
-        drop(log);
-        let finer = finer_than_the_day(&[1, 2].map(|n| log_path(&dir, n)));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(finer, Vec::<String>::new());
+        assert_only_the_day("dayold", |dir| {
+            for n in [0, 1, 2] {
+                std::fs::write(log_path(dir, n), "old\n").unwrap();
+            }
+            let mut log = Rolling::open(dir, 1 << 20, 3).unwrap();
+            log.write_all(b"new\n").unwrap();
+            drop(log);
+            [1, 2].map(|n| log_path(dir, n)).into()
+        });
     }
 
     #[test]
@@ -297,34 +313,35 @@ mod tests {
         const TICKS_PER_DAY: i64 = 24 * 3600 * 10_000_000;
         // File time ticks from 1601 to 1970.
         const UNIX_START: i64 = 116_444_736_000_000_000;
-        let dir = scratch("midnight");
-        let mut log = Rolling::open(&dir, 1 << 20, 3).unwrap();
-        log.write_all(b"before\n").unwrap();
-        // A daemon started the day before: that day's stamp on disk and in `day`.
-        let yesterday = daifuku_win::day::start_of_today().unwrap() - TICKS_PER_DAY;
-        let at = std::time::UNIX_EPOCH
-            + std::time::Duration::from_nanos(u64::try_from(yesterday - UNIX_START).unwrap() * 100);
-        for path in [log_path(&dir, 0), dir.clone()] {
-            OpenOptions::new()
-                // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for the folder.
-                .access_mode(0x100)
-                .custom_flags(0x0200_0000)
-                .open(&path)
-                .unwrap()
-                .set_times(
-                    std::fs::FileTimes::new()
-                        .set_created(at)
-                        .set_accessed(at)
-                        .set_modified(at),
-                )
-                .unwrap();
-        }
-        log.day = Some(yesterday);
-        log.write_all(b"after\n").unwrap();
-        drop(log);
-        let finer = finer_than_the_day(&[log_path(&dir, 0), dir.clone()]);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(finer, Vec::<String>::new());
+        assert_only_the_day("midnight", |dir| {
+            let mut log = Rolling::open(dir, 1 << 20, 3).unwrap();
+            log.write_all(b"before\n").unwrap();
+            // A daemon started the day before: that day's stamp on disk and in `day`.
+            let yesterday = daifuku_win::day::start_of_today().unwrap() - TICKS_PER_DAY;
+            let at = std::time::UNIX_EPOCH
+                + std::time::Duration::from_nanos(
+                    u64::try_from(yesterday - UNIX_START).unwrap() * 100,
+                );
+            for path in [log_path(dir, 0), dir.to_path_buf()] {
+                OpenOptions::new()
+                    // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for the folder.
+                    .access_mode(0x100)
+                    .custom_flags(0x0200_0000)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(
+                        std::fs::FileTimes::new()
+                            .set_created(at)
+                            .set_accessed(at)
+                            .set_modified(at),
+                    )
+                    .unwrap();
+            }
+            log.day = Some(yesterday);
+            log.write_all(b"after\n").unwrap();
+            drop(log);
+            vec![log_path(dir, 0), dir.to_path_buf()]
+        });
     }
 
     #[test]
