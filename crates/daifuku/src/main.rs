@@ -949,7 +949,14 @@ fn dry_run_cmd(plan: anyhow::Result<output::Plan>, json: bool) -> ExitCode {
 fn doctor_cmd(json: bool) -> ExitCode {
     let ok = if json {
         let mut report = output::DoctorReport::new();
-        install::doctor(&mut |f| report.add(f));
+        install::doctor(&mut |f| {
+            if let output::Finding::Note(note) = &f
+                && note.starts_with(install::BUSY_NOTE)
+            {
+                eprintln!("{note}");
+            }
+            report.add(f);
+        });
         output::print_json(&report);
         report.ok
     } else {

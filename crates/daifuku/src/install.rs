@@ -2063,12 +2063,10 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                         .and_then(|l| send(Pipe::Control, &l, Duration::from_secs(2))),
                 );
                 if matches!(reply, StatusReply::Busy) && !std::mem::replace(&mut told, true) {
-                    doctor.note(
-                    &format!(
-                        "daemon busy with another command, such as opening a fleet: waiting for it, and calling it stuck only after {} seconds",
+                    doctor.note(&format!(
+                        "{BUSY_NOTE}: waiting for it, and calling it stuck only after {} seconds",
                         BUSY_LIMIT.as_secs()
-                    ),
-                );
+                    ));
                 }
                 reply
             },
@@ -2203,6 +2201,10 @@ enum StatusReply {
 /// How many times stop asks a busy daemon. Each ask waits up to two seconds
 /// for the pipe, so this is about twenty: opening a fleet takes a few.
 const BUSY_TRIES: usize = 10;
+
+/// How the note about that wait starts. `doctor --json` prints its report at
+/// the end, so it writes this note to standard error while it waits.
+pub const BUSY_NOTE: &str = "daemon busy with another command, such as opening a fleet";
 
 /// How long doctor waits for a busy daemon before it counts it as stuck: as
 /// long as the daemon lets one command run, so the largest fleet, each of
@@ -2488,7 +2490,7 @@ fn was_busy(reply: &str) -> bool {
 }
 
 /// What install and uninstall say when the daemon stayed busy and did not stop.
-const STILL_BUSY: &str = "the daemon is busy with another command, such as opening a fleet, and did not stop; nothing was changed, try again in a moment";
+const STILL_BUSY: &str = "the daemon is busy with another command, such as opening a fleet, and did not stop; nothing was changed, try again in a moment, and if it stays busy, run `daifuku doctor`";
 
 /// Whether a daemon that was not `asked` to stop is still there, as its hook
 /// pipe that `answers` tells: then nothing may be replaced or removed under it.
@@ -5181,6 +5183,7 @@ mod tests {
             "a daemon that was asked is waited for, not refused"
         );
         assert!(STILL_BUSY.contains("nothing was changed"), "{STILL_BUSY}");
+        assert!(STILL_BUSY.contains("`daifuku doctor`"), "{STILL_BUSY}");
     }
 
     /// What the daemon answers a status ask it never took up in time: busy,
