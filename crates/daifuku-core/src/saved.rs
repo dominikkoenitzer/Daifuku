@@ -100,6 +100,14 @@ pub struct Saved {
     /// none.
     #[serde(default)]
     pub processes: Vec<SavedProcess>,
+    /// The labels `daifuku label` gave terminals before a session reported
+    /// from them, by window, missing in a save from a version that kept none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<(u64, String)>,
+    /// The labels of sessions that no peer holds, oldest first, missing in a
+    /// save from a version that kept none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_labels: Vec<(String, String)>,
 }
 
 /// One agent's process.
@@ -210,7 +218,26 @@ mod tests {
             fleets: Vec::new(),
             shown: Vec::new(),
             processes: Vec::new(),
+            labels: Vec::new(),
+            session_labels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn labels_come_back_with_the_save_and_a_save_without_them_reads() {
+        let s = Saved {
+            labels: vec![(9, "tester".into())],
+            session_labels: vec![("s".into(), "site qa".into())],
+            ..saved(1_000, HOUR)
+        };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.labels, s.labels);
+        assert_eq!(back.session_labels, s.session_labels);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("labels");
+        old.as_object_mut().unwrap().remove("session_labels");
+        let back: Saved = serde_json::from_value(old).unwrap();
+        assert!(back.labels.is_empty() && back.session_labels.is_empty());
     }
 
     #[test]
