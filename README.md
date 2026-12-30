@@ -131,6 +131,8 @@ states read in greyscale and to every kind of colour vision:
 - `"border": { "palette": "colorblind" }` switches to the Okabe-Ito colours,
   chosen to stay distinct for deuteranopia, protanopia and tritanopia. Your
   own four colours go in `"colours"`.
+- The warning colour of an account past its `warn` keeps the state's width:
+  `daifuku status` says it in words, `past its warn` under each of its agents.
 - With a high contrast theme on, the borders take the theme's system colours,
   each state keeps its own width, and nothing breathes.
 - With "Show animations in Windows" off, the waiting border stops breathing.
