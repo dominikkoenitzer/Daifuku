@@ -1257,7 +1257,9 @@ fn uninstall_notes(facts: &Facts) -> Vec<String> {
 /// the facts, since a purge has deleted the config by the time it is said.
 fn account_hooks_warning(facts: &Facts) -> Option<String> {
     facts.accounts_unread.as_ref().map(|e| {
-        format!("The config does not read, so hooks in the folders of its accounts stay: {e}")
+        format!(
+            "The config does not read, so hooks in the folders of its accounts stay: {e}; delete any hook that runs daifuku.exe in their settings.json or hooks.json by hand"
+        )
     })
 }
 
@@ -1434,7 +1436,7 @@ fn refuse_another_account(fix: &str) -> anyhow::Result<()> {
 }
 
 /// Runs one step of an install or an uninstall and says what it did; `false`
-/// when it was to start the daemon and could not.
+/// when it was to start the daemon and could not, or to remove hooks and left them.
 fn run(step: &Step) -> anyhow::Result<bool> {
     match step {
         Step::StopDaemon => stop_daemon()?,
@@ -1657,11 +1659,14 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                     Ok(0) => {}
                     Ok(1) => println!("removed      1 hook from {}", file.display()),
                     Ok(n) => println!("removed      {n} hooks from {}", file.display()),
-                    Err(e) => println!(
-                        "hooks        {} not changed: {}",
-                        agent.name,
-                        config::reason_chain(e.as_ref())
-                    ),
+                    Err(e) => {
+                        println!(
+                            "hooks        {} not changed: {}",
+                            agent.name,
+                            config::reason_chain(e.as_ref())
+                        );
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -1755,12 +1760,14 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
     let facts = Facts::gather()?;
     // No hook starts the daemon again from the folder being removed.
     let installing = setup::installing();
-    for step in uninstall_plan(&facts, purge) {
-        run(&step)?;
-    }
+    let left = run_uninstall(&uninstall_plan(&facts, purge), run)?;
     drop(installing);
     if let Some(warning) = account_hooks_warning(&facts) {
         println!("\n{warning}");
+    }
+    let hooks = hooks_left(&left.hooks);
+    if !hooks.is_empty() {
+        println!("\n{}", hooks.join("\n"));
     }
     if facts.installed && facts.other.is_some() {
         return Ok(false);
@@ -1784,6 +1791,41 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
             .spawn();
     }
     Ok(true)
+}
+
+/// What an uninstall's steps left for the user to take out by hand.
+#[derive(Debug, Default)]
+struct Left {
+    /// The settings files whose hooks were not taken out.
+    hooks: Vec<PathBuf>,
+}
+
+/// Runs an uninstall's `steps` with `run` and gathers what they left; an error stops it.
+fn run_uninstall(
+    steps: &[Step],
+    mut run: impl FnMut(&Step) -> anyhow::Result<bool>,
+) -> anyhow::Result<Left> {
+    let mut left = Left::default();
+    for step in steps {
+        let done = run(step)?;
+        if let (false, Step::RemoveHooks { file, .. }) = (done, step) {
+            left.hooks.push(file.clone());
+        }
+    }
+    Ok(left)
+}
+
+/// The lines that end an uninstall for each settings file whose hooks stayed.
+fn hooks_left(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| {
+            format!(
+                "{} was left as it was: delete any hook in it that runs daifuku.exe by hand",
+                f.display()
+            )
+        })
+        .collect()
 }
 
 /// The arguments for a `cmd.exe` without a window that deletes `file` once
@@ -4022,7 +4064,7 @@ mod tests {
         let reason = "expected value at line 1 column 1";
         f.accounts_unread = Some(reason.into());
         let warning = format!(
-            "The config does not read, so hooks in the folders of its accounts stay: {reason}"
+            "The config does not read, so hooks in the folders of its accounts stay: {reason}; delete any hook that runs daifuku.exe in their settings.json or hooks.json by hand"
         );
         for purge in [false, true] {
             // A purge deletes the config before the warning is said.
@@ -4037,6 +4079,53 @@ mod tests {
         assert_eq!(uninstall_notes(&f), std::slice::from_ref(&warning));
         f.elevated = false;
         assert_eq!(uninstall_notes(&f)[1..], [warning]);
+    }
+
+    /// With the program gone, a hook left behind calls nothing until it is taken out.
+    #[test]
+    fn hooks_an_uninstall_could_not_take_out_are_named_with_what_to_do() {
+        let mut f = installed();
+        let claude = f.hooks[0].file.clone();
+        let codex = f.hooks[1].file.clone();
+        let invalid = format!("{} is not valid JSON, left untouched", claude.display());
+        f.hooks[0].uninstall = Err(invalid);
+        let steps = uninstall_plan(&f, false);
+        let mut ran = Vec::new();
+        let left = run_uninstall(&steps, |s| {
+            ran.extend(s.describe().into_iter().map(|d| d.action));
+            Ok(!matches!(s, Step::RemoveHooks { file, .. } if *file == claude))
+        })
+        .unwrap();
+        assert_eq!(left.hooks, std::slice::from_ref(&claude));
+        assert_eq!(
+            hooks_left(&left.hooks),
+            [format!(
+                "{} was left as it was: delete any hook in it that runs daifuku.exe by hand",
+                claude.display()
+            )]
+        );
+        assert!(ran.contains(&"remove_folder"), "{ran:?}");
+        // Both left, both named, in the order they were met.
+        let both = run_uninstall(&steps, |s| Ok(!matches!(s, Step::RemoveHooks { .. }))).unwrap();
+        assert_eq!(both.hooks, [claude, codex]);
+        assert_eq!(hooks_left(&both.hooks).len(), 2);
+        let none = run_uninstall(&steps, |_| Ok(true)).unwrap();
+        assert!(none.hooks.is_empty() && hooks_left(&none.hooks).is_empty());
+    }
+
+    #[test]
+    fn an_uninstall_step_that_fails_still_stops_the_rest() {
+        let steps = uninstall_plan(&installed(), true);
+        let mut ran = 0;
+        let stopped = run_uninstall(&steps, |s| {
+            ran += 1;
+            match s {
+                Step::StopDaemon => Err(anyhow!("{STILL_BUSY}")),
+                _ => Ok(true),
+            }
+        });
+        assert_eq!(stopped.unwrap_err().to_string(), STILL_BUSY);
+        assert_eq!(ran, 1);
     }
 
     #[test]
