@@ -83,7 +83,8 @@ impl Window {
                 }),
             );
         }
-        seen.reset |= old.reset;
+        // A stop told since a reset needs the next reset told too.
+        seen.reset |= old.reset && !seen.stopped;
         let change = if reset {
             (!old.reset).then_some(Change::Reset { used: None })
         } else if seen.stopped {
@@ -641,6 +642,42 @@ mod tests {
                 ]
             ),
             vec![None, Some(Change::Reset { used: None }), None, None]
+        );
+    }
+
+    #[test]
+    fn a_stop_told_after_an_early_reset_is_lifted_by_the_real_one() {
+        let end = 1_000_000;
+        let rules: Vec<StopAt> = serde_json::from_str(r#"[{"share":75}]"#).unwrap();
+        let steps = [
+            (70, end, end - 7200),
+            (80, end, end - 7100),
+            (80, end, end + 1),
+            (80, end + 5, end + 2),
+            (80, end + 5, end + 6),
+        ];
+        assert_eq!(
+            watched(&rules, &steps),
+            [
+                None,
+                Some(Change::Limit {
+                    used: 80,
+                    share: 75
+                }),
+                Some(Change::Reset { used: None }),
+                Some(Change::Limit {
+                    used: 80,
+                    share: 75
+                }),
+                Some(Change::Reset { used: None }),
+            ]
+        );
+        // A new window after that stop is told as well.
+        let mut new = steps[..4].to_vec();
+        new.push((5, end + FIVE_HOURS + 5, end + 120));
+        assert_eq!(
+            watched(&rules, &new)[4],
+            Some(Change::Reset { used: Some(5) })
         );
     }
 
