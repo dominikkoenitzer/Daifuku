@@ -34,6 +34,20 @@
   `close` does. It waited for one of the two.
 - An empty command in PowerShell opens the shell. It got an option without a
   value.
+- When a terminal of one fleet does not show in time, the fleets that open with
+  it start none after it, and the answer names them. The late window could be
+  taken for a terminal of the next fleet.
+- A fleet's key pressed right before a reload no longer does what its place in
+  the config stands for afterwards, such as closing every fleet.
+- `daifuku doctor` says from any terminal when the daemon runs elevated and the
+  config does not ask for it, and names the log folder of the daemon that runs.
+- Opening several large fleets at once no longer ends with "did not answer in
+  time", and doctor no longer calls a daemon stuck that is still opening them.
+- `uninstall` names each settings file it could not take its hooks out of, and
+  says to delete them by hand. The agents went on calling a program that was
+  gone.
+- `uninstall --purge` goes on when a file in one data folder is in use, removes
+  the other, and says which one to delete by hand.
 
 ## 0.4.9, 2026-12-30
 
