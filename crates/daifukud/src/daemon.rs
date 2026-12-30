@@ -1044,11 +1044,11 @@ impl Daemon {
             tracing::info!(fleet = %fleet.name, %reason, "handed out no task");
             return None;
         }
+        let task = self.queue.first_open(&path, &backlog)?.clone();
         if self.queue.full() {
             tracing::warn!("handed out no task: too many are out");
             return None;
         }
-        let task = self.queue.next(&path, &backlog)?.clone();
         // Last, as it takes a moment: the terminal's agent, not a process
         // that only names it.
         if !agent.is_some_and(|pid| self.desk.holds(pid, w)) {

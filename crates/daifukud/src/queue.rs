@@ -339,6 +339,11 @@ impl Queue {
         if self.full() {
             return None;
         }
+        self.first_open(path, backlog)
+    }
+
+    /// The same task, also while [`MAX_CLAIMS`] are out.
+    pub fn first_open<'a>(&self, path: &Path, backlog: &'a Backlog) -> Option<&'a Task> {
         // Claims are kept by id, so only the first task of an id goes out.
         let mut seen = std::collections::HashSet::new();
         backlog
