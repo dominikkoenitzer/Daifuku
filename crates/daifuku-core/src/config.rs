@@ -40,6 +40,30 @@ pub const MAX_FLEET: u32 = 16;
 /// milliseconds.
 pub const SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
+/// Opens each of `fleets` in order with `open`, which says whether a terminal
+/// of that fleet did not show in time. The ones after such a one are opened
+/// held, starting no terminal, as its window may still come and would be
+/// taken for one they start. Returns the index of the late fleet.
+pub fn open_until_late<T>(fleets: &[T], mut open: impl FnMut(&T, bool) -> bool) -> Option<usize> {
+    let mut late = None;
+    for (i, fleet) in fleets.iter().enumerate() {
+        if open(fleet, late.is_some()) && late.is_none() {
+            late = Some(i);
+        }
+    }
+    late
+}
+
+/// What to say when fleet `late` has a terminal that did not show in time,
+/// so the fleets `left` after it did not open.
+#[must_use]
+pub fn left_unopened(late: &str, left: &[&str]) -> String {
+    format!(
+        "a terminal of {late} may still show, so {} did not open",
+        left.join(", ")
+    )
+}
+
 /// How `"elevated": true` takes effect once it stands in a config its user
 /// may write: any program of theirs could have put it there, so one install
 /// locks the file and only the next trusts it.
@@ -1665,6 +1689,41 @@ pub fn folder_key(folder: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fleet of an opening of `n`, with the one at `late` late: each
+    /// one opened, in order, whether held, and which one is named late.
+    fn opening(n: usize, late: Option<usize>) -> (Vec<(usize, bool)>, Option<usize>) {
+        let fleets: Vec<usize> = (0..n).collect();
+        let mut opened = Vec::new();
+        let said = open_until_late(&fleets, |&f, held| {
+            opened.push((f, held));
+            !held && Some(f) == late
+        });
+        (opened, said)
+    }
+
+    #[test]
+    fn nothing_starts_after_a_fleet_whose_terminal_was_late() {
+        for n in 1..=4 {
+            for late in 0..n {
+                let (opened, said) = opening(n, Some(late));
+                let want: Vec<(usize, bool)> = (0..n).map(|f| (f, f > late)).collect();
+                assert_eq!(opened, want, "{n} fleets, {late} late");
+                assert_eq!(said, Some(late));
+            }
+            let (opened, said) = opening(n, None);
+            assert_eq!(opened, (0..n).map(|f| (f, false)).collect::<Vec<_>>());
+            assert_eq!(said, None);
+        }
+    }
+
+    #[test]
+    fn the_late_fleet_and_the_ones_left_are_named() {
+        assert_eq!(
+            left_unopened("crew", &["lead", "site"]),
+            "a terminal of crew may still show, so lead, site did not open"
+        );
+    }
 
     #[test]
     fn a_folder_with_a_letter_outside_ascii_is_one_folder_in_either_case() {

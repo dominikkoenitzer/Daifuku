@@ -162,6 +162,19 @@ impl std::fmt::Display for Late {
 
 impl std::error::Error for Late {}
 
+/// Why a fleet that was opened has no terminal: the first one started did not
+/// show in time, and still may.
+#[derive(Debug)]
+pub struct NoneShown(String);
+
+impl std::fmt::Display for NoneShown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoneShown {}
+
 /// The real desktop.
 pub struct Live;
 
@@ -867,9 +880,10 @@ fn outcome(
         return Ok(format!("brought back {name} ({})", terminals_count(open)));
     }
     if open == 0 {
-        return Err(anyhow!(
+        return Err(NoneShown(format!(
             "Windows Terminal did not show a terminal for {name} in time; {LATE}"
-        ));
+        ))
+        .into());
     }
     if open < cells {
         return Ok(format!(

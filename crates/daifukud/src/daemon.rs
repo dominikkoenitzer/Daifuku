@@ -1496,13 +1496,20 @@ impl Daemon {
         let before = self.open_fleets();
         let order = opening_order(&self.config, fleet);
         let mut placed = Vec::new();
-        self.held(|d| {
-            for (i, other) in order.iter().enumerate() {
-                match d.open_fleet(other, by_key) {
+        let mut i = 0;
+        let late = self.held(|d| {
+            daifuku_core::config::open_until_late(&order, |other, held| {
+                i += 1;
+                // Held, one that is not open stays closed: it would start terminals.
+                if held && !listed(&d.open_fleets(), &other.name) {
+                    return false;
+                }
+                let (response, late) = d.open_fleet(other, by_key, held);
+                match response {
                     Response::Error { message } => failed.push(message),
                     Response::Ok { message } => {
                         // The last is planned with the rest open.
-                        if i + 1 == order.len() {
+                        if i == order.len() {
                             placed.push(name.clone());
                         }
                         if let Some(message) = message {
@@ -1511,8 +1518,23 @@ impl Daemon {
                     }
                     _ => {}
                 }
-            }
+                late
+            })
         });
+        if let Some(late) = late {
+            let open = self.open_fleets();
+            let left: Vec<&str> = order[late + 1..]
+                .iter()
+                .map(|f| f.name.as_str())
+                .filter(|n| !listed(&open, n))
+                .collect();
+            if !left.is_empty() {
+                failed.push(daifuku_core::config::left_unopened(
+                    &order[late].name,
+                    &left,
+                ));
+            }
+        }
         // Once for them all, leaving out the last only when it opened.
         self.snap_sharing(&before, &placed);
         if failed.is_empty() {
@@ -1528,9 +1550,21 @@ impl Daemon {
     /// back into the list whatever happens, so a failure part way loses
     /// neither the terminals that were open nor the ones just started. With
     /// `front`, its first terminal then comes to the front. The fleets it
-    /// shares a grid with are left for the caller to snap.
-    fn open_fleet(&mut self, fleet: &daifuku_core::config::Fleet, front: bool) -> Response {
-        let Resumed { notes, kept } = if fleet.resume {
+    /// shares a grid with are left for the caller to snap. `held`, it starts
+    /// no terminal. Also says whether a terminal it started did not show in
+    /// time.
+    fn open_fleet(
+        &mut self,
+        fleet: &daifuku_core::config::Fleet,
+        front: bool,
+        held: bool,
+    ) -> (Response, bool) {
+        let Resumed { notes, kept } = if held {
+            Resumed {
+                notes: Vec::new(),
+                kept: every_cell(fleet),
+            }
+        } else if fleet.resume {
             self.resume_cells(fleet)
         } else {
             self.drop_unresumed();
@@ -1563,11 +1597,18 @@ impl Daemon {
         let opened = record.windows().next().is_some();
         // Fewer than asked for is no success, whatever did open.
         let short = record.slots.iter().any(Option::is_none);
+        // A cell left empty that was not kept waited for a terminal in vain.
+        let late = match &result {
+            Ok(_) => {
+                (0..record.slots.len()).any(|i| record.slots[i].is_none() && !kept.contains(&i))
+            }
+            Err(e) => e.is::<fleet::NoneShown>(),
+        };
         if opened {
             self.fleets.push(record);
         }
         self.refresh_borders();
-        match result {
+        let response = match result {
             // Nothing came of it but the cells that stay empty.
             Ok(_) if !opened && !notes.is_empty() => Response::error(notes.join("; ")),
             Ok(message) => {
@@ -1583,7 +1624,8 @@ impl Daemon {
                 let said: Vec<String> = std::iter::once(format!("{e:#}")).chain(notes).collect();
                 Response::error(said.join("; "))
             }
-        }
+        };
+        (response, late)
     }
 
     /// The names of the fleets that are open.
@@ -1666,7 +1708,7 @@ impl Daemon {
         else {
             return Response::error("cannot find daifuku.exe next to the daemon");
         };
-        self.open_fleet(&fleet, false)
+        self.open_fleet(&fleet, false, false).0
     }
 
     fn demo_fleet(&self) -> Option<daifuku_core::config::Fleet> {
@@ -8910,7 +8952,7 @@ mod tests {
         refused: Noted<String>,
         /// The sessions opened, in order.
         opened: Noted<String>,
-        /// The sessions whose terminal does not show in time.
+        /// The sessions, and the fleets, whose terminal does not show in time.
         late: Noted<String>,
         /// The shells Windows Terminal runs, with their marks.
         shells: Noted<(u32, String)>,
@@ -8972,6 +9014,10 @@ mod tests {
                 if slot.is_none() && !kept.contains(&i) {
                     *slot = Some(self.window());
                 }
+            }
+            // Its last terminal does not show in time.
+            if listed(&self.late.borrow(), &fleet.name) {
+                record.slots.last_mut().unwrap().take();
             }
             Ok(format!("opened {}", fleet.name))
         }
@@ -9922,6 +9968,48 @@ mod tests {
         assert_eq!(d.open_fleets(), ["work"]);
         assert_eq!(taken(&notes.snapped), ["work"]);
         assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn nothing_opens_after_a_fleet_whose_terminal_was_late() {
+        let (mut d, notes) = with_snaps(
+            r#"{"fleets":[
+                {"name":"crew","count":2,"hotkey":null},
+                {"name":"site","count":2,"hotkey":null},
+                {"name":"lead","count":1,"hotkey":null,"with":["crew","site"]}
+            ]}"#,
+        );
+        notes.late.borrow_mut().push("crew".into());
+        let said = d.open(Some("lead"), true);
+        let Response::Error { message } = said else {
+            panic!("{said:?}");
+        };
+        assert!(
+            message.ends_with("a terminal of crew may still show, so site, lead did not open"),
+            "{message}"
+        );
+        assert_eq!(d.open_fleets(), ["crew"]);
+        // Open already, `site` and `lead` come back after a late one, starting nothing.
+        notes.late.borrow_mut().clear();
+        open_named(&mut d, "lead");
+        notes.late.borrow_mut().push("crew".into());
+        let others = |d: &Daemon| -> Vec<Vec<u64>> {
+            d.fleets
+                .iter()
+                .filter(|f| f.name != "crew")
+                .map(|f| f.windows().collect())
+                .collect()
+        };
+        let before = others(&d);
+        let said = d.open(Some("lead"), true);
+        let Response::Error { message } = said else {
+            panic!("{said:?}");
+        };
+        assert!(!message.contains("did not open"), "{message}");
+        assert_eq!(others(&d), before);
+        let mut open = d.open_fleets();
+        open.sort();
+        assert_eq!(open, ["crew", "lead", "site"]);
     }
 
     #[test]
