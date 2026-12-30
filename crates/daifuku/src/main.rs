@@ -651,6 +651,16 @@ const fn last_word(ready: bool) -> &'static str {
     }
 }
 
+/// The line that ends the offer to install; Windows asks only with `elevate`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const fn go_on(elevate: bool) -> &'static str {
+    if elevate {
+        "Windows asks for permission next. Press Enter to install, or close this window to stop."
+    } else {
+        "Press Enter to install, or close this window to stop."
+    }
+}
+
 /// The offer to install, when Explorer started this with no command.
 /// `None` when this is not that case and the help should print instead.
 #[cfg(windows)]
@@ -682,9 +692,7 @@ fn from_explorer() -> Option<ExitCode> {
         "This installs Daifuku: it copies it to Program Files, starts it and adds its hooks to Claude Code and Codex."
     );
     println!("It needs a Windows account that is an administrator itself.");
-    println!(
-        "Windows asks for permission next. Press Enter to install, or close this window to stop."
-    );
+    println!("{}", go_on(ask));
     let mut line = String::new();
     if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
         return Some(ExitCode::FAILURE);
@@ -2541,7 +2549,7 @@ fn since(seconds: u64) -> String {
 }
 
 /// What `daifuku config` says once the file is open.
-const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and `daifuku config validate` says what is wrong. While Daifuku runs, the settings from before stay; started with such a file, it uses the defaults until the file is right.";
+const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and `daifuku config validate` says what is wrong. While Daifuku runs, the settings from before stay; started with such a file, it uses the defaults until the file is right. A change to `elevated` takes `daifuku install`, twice to turn it on.";
 
 #[cfg(test)]
 mod tests {
@@ -2551,6 +2559,11 @@ mod tests {
     fn after_opening_the_config_it_says_what_a_mistake_does() {
         assert!(AFTER_CONFIG.contains("A file with a mistake is not used"));
         assert!(AFTER_CONFIG.contains("`daifuku config validate`"));
+    }
+
+    #[test]
+    fn after_opening_the_config_it_says_what_elevated_takes() {
+        assert!(AFTER_CONFIG.contains("A change to `elevated` takes `daifuku install`, twice"));
     }
 
     #[test]
@@ -3273,6 +3286,18 @@ mod tests {
         // Input from a file or a pipe: nobody to press Enter.
         assert_eq!(bare(true, false, false), Bare::Help);
         assert_eq!(bare(false, false, true), Bare::Help);
+    }
+
+    #[test]
+    fn the_offer_promises_a_windows_prompt_only_when_one_follows() {
+        assert_eq!(
+            go_on(true),
+            "Windows asks for permission next. Press Enter to install, or close this window to stop."
+        );
+        assert_eq!(
+            go_on(false),
+            "Press Enter to install, or close this window to stop."
+        );
     }
 
     #[test]
