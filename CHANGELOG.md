@@ -1,11 +1,63 @@
 # Changelog
 
-## Unreleased
+## 0.4.10, 2026-12-31
 
 - The last line of `install` says to give a Claude Code fleet a folder first.
   Without one, every terminal asks whether you trust your profile folder.
+- A new config has the fleet's `directory` in it, empty, and install's last line
+  shows how to write a path there.
+- A path in the config with single backslashes is always refused, with how to
+  write it. `C:\repos\trading` or `C:\temp` passed the check, with a tab or line
+  break in it, and the fleet opened in your profile folder.
+  The same goes for a path in a fleet's `command`, such as `C:\tools\new.bat`.
+  `install` and `daifuku config validate` name the line, and an update stops
+  before it changes anything, so the version you have and its fleets run on
+  until the path is mended.
 - `daifuku config` says that a file with a mistake is not used, and which
   command says what is wrong.
+- `daifuku task` marks a task as taken by hand when `claims` has a folder with
+  its id, and `--json` has it as `taken`. It looked free.
+- With 256 tasks handed out, the most at once, `daifuku task` names no next one
+  and says why. It named one that did not go out.
+- The schema for the config has the same limits for numbers as the program, so
+  an editor shows a wrong one while you type.
+- When a window ends a little later than first reported and its stop is told
+  again in between, `daifuku events` tells the later reset too. It was missing,
+  so the stop seemed to hold on.
+- `daifuku group` and `daifuku heavy` find a script by its bare name, so
+  `daifuku heavy -- npm test` runs `npm.cmd`.
+- `stop-agents` ends with exit code 1 when a terminal it closes is still open,
+  and `restore` when a terminal did not open, unless its session runs already.
+  Both ended with 0, so a script went on.
+- A terminal opens when the path of its shell or of `daifuku.exe` holds a
+  semicolon. Windows Terminal cut the command there.
+- `daifuku wait` with a label that two terminals share stops and says so, as
+  `close` does. It waited for one of the two.
+- An empty command in PowerShell opens the shell. It got an option without a
+  value.
+- When a terminal of one fleet does not show in time, the fleets that open with
+  it start none after it, and the answer names them. The late window could be
+  taken for a terminal of the next fleet.
+- A fleet's key pressed right before a reload no longer does what its place in
+  the config stands for afterwards, such as closing every fleet.
+- `daifuku doctor` says from any terminal when the daemon runs elevated and the
+  config does not ask for it, and names the log folder of the daemon that runs.
+- Opening several large fleets at once no longer ends with "did not answer in
+  time", and doctor no longer calls a daemon stuck that is still opening them.
+- `uninstall` names each settings file it could not take its hooks out of, and
+  says to delete them by hand. The agents went on calling a program that was
+  gone.
+- `uninstall --purge` goes on when a file in one data folder is in use, removes
+  the other, and says which one to delete by hand.
+- After an install, terminals keep the labels `daifuku label` gave them, and one
+  whose account is past its `warn` keeps the warning colour. Both were gone once
+  the new daemon had started.
+- `daifuku wait` and `daifuku events --follow` go on through an install. They
+  ended with "not running" while it replaced the daemon.
+- `daifuku events --follow --after` with a number past the latest starts with
+  the new daemon's first event. After an install it stayed silent.
+- `daifuku status` shows each agent's label, its account when that is one in
+  the config, and when the account is past its warning. Only `--json` had them.
 
 ## 0.4.9, 2026-12-30
 

@@ -100,6 +100,18 @@ pub struct Saved {
     /// none.
     #[serde(default)]
     pub processes: Vec<SavedProcess>,
+    /// The labels `daifuku label` gave terminals before a session reported
+    /// from them, by window, missing in a save from a version that kept none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<(u64, String)>,
+    /// The labels of sessions that no peer holds, oldest first, missing in a
+    /// save from a version that kept none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_labels: Vec<(String, String)>,
+    /// Each terminal's account, by its Claude Code folder as its status line
+    /// last reported it, missing in a save from a version that kept none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_folders: Vec<(u64, String)>,
 }
 
 /// One agent's process.
@@ -210,7 +222,41 @@ mod tests {
             fleets: Vec::new(),
             shown: Vec::new(),
             processes: Vec::new(),
+            labels: Vec::new(),
+            session_labels: Vec::new(),
+            account_folders: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_terminals_accounts_come_back_with_the_save() {
+        let s = Saved {
+            account_folders: vec![(9, r"C:\Users\me\.claude".into())],
+            ..saved(1_000, HOUR)
+        };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.account_folders, s.account_folders);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("account_folders");
+        let back: Saved = serde_json::from_value(old).unwrap();
+        assert!(back.account_folders.is_empty());
+    }
+
+    #[test]
+    fn labels_come_back_with_the_save_and_a_save_without_them_reads() {
+        let s = Saved {
+            labels: vec![(9, "tester".into())],
+            session_labels: vec![("s".into(), "site qa".into())],
+            ..saved(1_000, HOUR)
+        };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.labels, s.labels);
+        assert_eq!(back.session_labels, s.session_labels);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("labels");
+        old.as_object_mut().unwrap().remove("session_labels");
+        let back: Saved = serde_json::from_value(old).unwrap();
+        assert!(back.labels.is_empty() && back.session_labels.is_empty());
     }
 
     #[test]

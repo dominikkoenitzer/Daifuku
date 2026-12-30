@@ -1061,6 +1061,7 @@ fn unsigned_accounts(facts: &Facts) -> Vec<String> {
 /// The plan `install --dry-run` prints.
 pub fn install_dry_run(options: &Options) -> anyhow::Result<Plan> {
     let facts = Facts::gather()?;
+    refuse_a_single_backslash(&facts)?;
     let mut plan = Plan::new("install", facts.elevated);
     for step in install_plan(&facts, options) {
         plan.steps.extend(step.describe());
@@ -1257,7 +1258,9 @@ fn uninstall_notes(facts: &Facts) -> Vec<String> {
 /// the facts, since a purge has deleted the config by the time it is said.
 fn account_hooks_warning(facts: &Facts) -> Option<String> {
     facts.accounts_unread.as_ref().map(|e| {
-        format!("The config does not read, so hooks in the folders of its accounts stay: {e}")
+        format!(
+            "The config does not read, so hooks in the folders of its accounts stay: {e}; delete any hook that runs daifuku.exe in their settings.json or hooks.json by hand"
+        )
     })
 }
 
@@ -1273,6 +1276,7 @@ pub fn install(options: &Options) -> anyhow::Result<bool> {
         "sign in to Windows with an administrator account, or have this one made an administrator, and install again",
     )?;
     let facts = Facts::gather()?;
+    refuse_a_single_backslash(&facts)?;
     if let Some(note) = loosened_note(&facts) {
         println!("Warning: {note}.\n");
     }
@@ -1305,7 +1309,8 @@ pub fn install(options: &Options) -> anyhow::Result<bool> {
     }
     // From the config on disk, which an update keeps, so the key named is
     // the one the daemon registers.
-    let kept = read_config(&facts.data.join("daifuku.json"));
+    let file = facts.data.join("daifuku.json");
+    let kept = read_config(&file).map_err(|e| format!("{}: {e}", file.display()));
     if let Some(note) = kept.as_ref().ok().and_then(admin_without_elevation) {
         println!("\nNote: {note}.");
     }
@@ -1313,6 +1318,33 @@ pub fn install(options: &Options) -> anyhow::Result<bool> {
         println!("\n{line}");
     }
     Ok(true)
+}
+
+/// Stops an install before its first step when a path in the config has single
+/// backslashes. Versions up to 0.4.9 took such a config, so their daemon runs
+/// its fleets, and the new one would start on its defaults without them.
+fn refuse_a_single_backslash(facts: &Facts) -> anyhow::Result<()> {
+    if !facts.config_kept {
+        return Ok(());
+    }
+    let file = facts.data.join("daifuku.json");
+    let text = std::fs::read(&file).and_then(|b| config::decode(&b));
+    match text.ok().and_then(|t| single_backslash_note(&file, &t)) {
+        Some(note) => bail!("{note}"),
+        None => Ok(()),
+    }
+}
+
+/// What to mend in the config `text` of `file` before an update; `None` for
+/// one without a single backslash in a path.
+fn single_backslash_note(file: &Path, text: &str) -> Option<String> {
+    match Config::from_json(text) {
+        Err(e @ config::ConfigError::SingleBackslash { .. }) => Some(format!(
+            "not installed, nothing was changed: {}, {e}",
+            file.display()
+        )),
+        _ => None,
+    }
 }
 
 /// The line that ends an install, from the config kept, `--no-start` and
@@ -1361,7 +1393,7 @@ fn first_fleet_line(
 }
 
 /// What to do before a first fleet that [`asks_for_trust`].
-const SET_A_FOLDER: &str = "Give your fleet a folder first: run `daifuku config` and set `directory` in `fleets`. Without one its terminals start in your profile folder, and Claude Code asks in each of them whether you trust it.";
+const SET_A_FOLDER: &str = "Give your fleet a folder first: run `daifuku config` and set `\"directory\": \"C:\\\\src\\\\app\",` in the fleet, with your own folder and every backslash twice. Without one its terminals start in your profile folder, and Claude Code asks in each of them whether you trust it.";
 
 /// Whether the first fleet runs Claude Code in the profile folder, the one
 /// folder whose trust Claude Code does not remember.
@@ -1434,7 +1466,7 @@ fn refuse_another_account(fix: &str) -> anyhow::Result<()> {
 }
 
 /// Runs one step of an install or an uninstall and says what it did; `false`
-/// when it was to start the daemon and could not.
+/// when it was to start the daemon and could not, or to remove hooks and left them.
 fn run(step: &Step) -> anyhow::Result<bool> {
     match step {
         Step::StopDaemon => stop_daemon()?,
@@ -1657,11 +1689,14 @@ fn run(step: &Step) -> anyhow::Result<bool> {
                     Ok(0) => {}
                     Ok(1) => println!("removed      1 hook from {}", file.display()),
                     Ok(n) => println!("removed      {n} hooks from {}", file.display()),
-                    Err(e) => println!(
-                        "hooks        {} not changed: {}",
-                        agent.name,
-                        config::reason_chain(e.as_ref())
-                    ),
+                    Err(e) => {
+                        println!(
+                            "hooks        {} not changed: {}",
+                            agent.name,
+                            config::reason_chain(e.as_ref())
+                        );
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -1755,19 +1790,20 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
     let facts = Facts::gather()?;
     // No hook starts the daemon again from the folder being removed.
     let installing = setup::installing();
-    for step in uninstall_plan(&facts, purge) {
-        run(&step)?;
-    }
+    let left = run_uninstall(&uninstall_plan(&facts, purge), run)?;
     drop(installing);
     if let Some(warning) = account_hooks_warning(&facts) {
         println!("\n{warning}");
     }
-    if facts.installed && facts.other.is_some() {
-        return Ok(false);
+    let hooks = hooks_left(&left.hooks);
+    if !hooks.is_empty() {
+        println!("\n{}", hooks.join("\n"));
     }
+    let shared = facts.installed && facts.other.is_some();
     // This program, moved aside because it runs, goes once it has exited.
     let moved = std::env::temp_dir().join(aside_name("daifuku.exe"));
-    if moved.is_file()
+    if !shared
+        && moved.is_file()
         && let Some(system) = paths::system_dir()
         && let Some(args) = delete_after_exit(&moved, &system)
     {
@@ -1783,7 +1819,53 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
             .stderr(std::process::Stdio::null())
             .spawn();
     }
-    Ok(true)
+    if !left.data.is_empty() {
+        bail!("{}", left.data.join("; "));
+    }
+    Ok(!shared)
+}
+
+/// What an uninstall's steps left for the user to take out by hand.
+#[derive(Debug, Default)]
+struct Left {
+    /// The settings files whose hooks were not taken out.
+    hooks: Vec<PathBuf>,
+    /// Why each data folder that did not go stayed, with what to do.
+    data: Vec<String>,
+}
+
+/// Runs an uninstall's `steps` with `run`; an error stops it, but for a data folder.
+fn run_uninstall(
+    steps: &[Step],
+    mut run: impl FnMut(&Step) -> anyhow::Result<bool>,
+) -> anyhow::Result<Left> {
+    let mut left = Left::default();
+    for step in steps {
+        let done = match (run(step), step) {
+            (Err(e), Step::RemoveData { .. }) => {
+                left.data.push(format!("{e:#}; delete it by hand"));
+                continue;
+            }
+            (done, _) => done?,
+        };
+        if let (false, Step::RemoveHooks { file, .. }) = (done, step) {
+            left.hooks.push(file.clone());
+        }
+    }
+    Ok(left)
+}
+
+/// The lines that end an uninstall for each settings file whose hooks stayed.
+fn hooks_left(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| {
+            format!(
+                "{} was left as it was: delete any hook in it that runs daifuku.exe by hand",
+                f.display()
+            )
+        })
+        .collect()
 }
 
 /// The arguments for a `cmd.exe` without a window that deletes `file` once
@@ -2070,11 +2152,18 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     doctor.check(running, "daemon running", &start_fix);
 
     let elevated = process::current_is_elevated();
+    // As long as the daemon may stay busy on the config it runs.
+    let busy_limit = match &config {
+        Some(Ok(c)) => config::busy_limit(c),
+        _ => BUSY_LIMIT,
+    };
+    // The daemon's own logs, once its answer tells whether it runs elevated.
+    let mut logs_elevated = wants_elevated;
     if running {
         let mut told = false;
         let start = Instant::now();
         let reply = patient_status(
-            BUSY_LIMIT,
+            busy_limit,
             || start.elapsed(),
             || {
                 let reply = status_reply(
@@ -2085,19 +2174,33 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                 if matches!(reply, StatusReply::Busy) && !std::mem::replace(&mut told, true) {
                     doctor.note(&format!(
                         "{BUSY_NOTE}: waiting for it, and calling it stuck only after {} seconds",
-                        BUSY_LIMIT.as_secs()
+                        busy_limit.as_secs()
                     ));
                 }
                 reply
             },
         );
+        let status = match &reply {
+            StatusReply::Status(s) => Some(s.elevated),
+            _ => None,
+        };
+        let refused = matches!(reply, StatusReply::Refused);
+        let asked = match &config {
+            Some(Ok(c)) => Some(c.elevated),
+            _ => None,
+        };
+        let rights = config::rights_as_asked(asked, status, refused, elevated);
+        logs_elevated = config::logs_elevated(wants_elevated, status, refused, elevated);
+        // From an ordinary terminal only a mismatch is said; the note below follows in any case.
+        if let Some(ok) = rights.filter(|&ok| !ok || status.is_some()) {
+            doctor.check(
+                ok,
+                "daemon rights as the config asks",
+                &rights_fix(!wants_elevated, &task, to_elevate),
+            );
+        }
         match reply {
             StatusReply::Status(s) => {
-                doctor.check(
-                    s.elevated == wants_elevated,
-                    "daemon rights as the config asks",
-                    &rights_fix(s.elevated, &task, to_elevate),
-                );
                 doctor.check(
                     s.version == env!("CARGO_PKG_VERSION"),
                     "daemon up to date",
@@ -2126,7 +2229,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
             StatusReply::Busy | StatusReply::Stuck => doctor.check(
                 false,
                 "daemon answers",
-                &stuck_fix(process::session(), wants_elevated, &task),
+                &stuck_fix(process::session(), wants_elevated, &task, busy_limit),
             ),
             // An elevated daemon answers only an administrator terminal.
             StatusReply::Refused if !elevated => doctor.note(
@@ -2147,7 +2250,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
             ),
         }
     }
-    if let Some(logs) = paths::log_dir(wants_elevated) {
+    if let Some(logs) = paths::log_dir(logs_elevated) {
         (doctor.report)(Finding::Logs(logs.display().to_string()));
     }
     doctor.ok
@@ -2228,7 +2331,9 @@ pub const BUSY_NOTE: &str = "daemon busy with another command, such as opening a
 
 /// How long doctor waits for a busy daemon before it counts it as stuck: as
 /// long as the daemon lets one command run, so the largest fleet, each of
-/// whose terminals may take its whole show timeout, has opened by then.
+/// whose terminals may take its whole show timeout, has opened by then. The
+/// least it waits, and all it waits when the config does not read; a config
+/// whose fleets open more gets [`config::busy_limit`].
 const BUSY_LIMIT: Duration = config::SHOW_TIMEOUT
     .saturating_mul(config::MAX_FLEET)
     .saturating_add(Duration::from_secs(30));
@@ -2243,9 +2348,9 @@ fn start_again(wants_elevated: bool, task: &str) -> String {
     }
 }
 
-/// What to do about a daemon stuck in one command, in Remote Desktop session
-/// `session`. An ordinary daemon is started again on demand, an elevated one
-/// through its logon task `task`.
+/// What to do about a daemon stuck in one command for over `limit`, in Remote
+/// Desktop session `session`. An ordinary daemon is started again on demand,
+/// an elevated one through its logon task `task`.
 ///
 /// It ends only the daemon of this session. The pipes are per session, so
 /// each session holds at most one daemon, the signed-in user's, while another
@@ -2254,10 +2359,10 @@ fn start_again(wants_elevated: bool, task: &str) -> String {
 /// PowerShell does not expand and which would also reach the same user's
 /// daemon in another session, nor by process id: the stuck daemon does not
 /// answer to say its own.
-fn stuck_fix(session: u32, wants_elevated: bool, task: &str) -> String {
+fn stuck_fix(session: u32, wants_elevated: bool, task: &str, limit: Duration) -> String {
     format!(
         "it has been busy with one command for over {} seconds, longer than opening the largest fleet takes: restart it with `taskkill /F /FI \"SESSION eq {session}\" /IM daifukud.exe`, then {}",
-        BUSY_LIMIT.as_secs(),
+        limit.as_secs(),
         start_again(wants_elevated, task),
     )
 }
@@ -2949,20 +3054,27 @@ fn edit_agent_file(
     edit: impl FnOnce(&mut serde_json::Value) -> anyhow::Result<usize>,
 ) -> anyhow::Result<usize> {
     let profile = paths::profile_dir().context("no profile folder")?;
-    let run = || {
-        if !stays_inside(path, &profile) {
-            bail!(
-                "{} leads outside your profile, left untouched",
-                path.display()
-            );
-        }
-        edit_json(path, edit)
-    };
+    let run = || edit_inside(path, &profile, edit);
     // With the user's own rights, so a link swapped in while the file is
     // edited cannot lead the write anywhere the user may not write. Without
     // a desktop shell to borrow them from, as on a build server, the file is
     // left alone: the checks above alone do not close that gap.
     process::as_shell_user(run).unwrap_or_else(|e| Err(shell_refused(e, path)))
+}
+
+/// [`edit_json`] only while `path`, with every link followed, is inside `profile`.
+fn edit_inside(
+    path: &Path,
+    profile: &Path,
+    edit: impl FnOnce(&mut serde_json::Value) -> anyhow::Result<usize>,
+) -> anyhow::Result<usize> {
+    if !stays_inside(path, profile) {
+        bail!(
+            "{} leads outside your profile, left untouched",
+            path.display()
+        );
+    }
+    edit_json(path, edit)
 }
 
 /// Why an agent's settings file was not edited when the user's own rights
@@ -3068,14 +3180,21 @@ fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The config a fresh install starts with: the defaults, spelled out, with
-/// the schema linked so an editor completes and checks every key.
+/// the schema linked so an editor completes and checks every key. The folder
+/// has no default, so its key is there to be filled in.
 fn starter_config() -> String {
     let mut c = Config {
         schema: Some(format!("{}/schema.json", config::SITE)),
         ..Config::default()
     };
     c.fleets = vec![config::Fleet::default()];
-    let mut s = serde_json::to_string_pretty(&c).unwrap_or_else(|_| "{}".to_owned());
+    let mut s = serde_json::to_string_pretty(&c)
+        .unwrap_or_else(|_| "{}".to_owned())
+        .replacen(
+            "      \"command\":",
+            "      \"directory\": null,\n      \"command\":",
+            1,
+        );
     s.push('\n');
     s
 }
@@ -3180,6 +3299,20 @@ mod tests {
 
     fn names(steps: &[Step]) -> Vec<&'static str> {
         actions(steps).into_iter().map(|(a, _)| a).collect()
+    }
+
+    #[test]
+    fn an_update_names_the_line_with_a_single_backslash_and_stops() {
+        let file = Path::new(r"C:\ProgramData\Daifuku\daifuku.json");
+        let bad = "{\"fleets\":[\n{\"name\":\"bots\",\"directory\":\"C:\\repos\\trading\"}]}";
+        assert_eq!(
+            single_backslash_note(file, bad).unwrap(),
+            r#"not installed, nothing was changed: C:\ProgramData\Daifuku\daifuku.json, fleet `bots`: `directory` has a single backslash on line 2, but a backslash must be written twice, as in "C:\\work""#
+        );
+        // A config that was no good before stops no install, as ever.
+        for text in ["{", r#"{"fleets":[{"name":"a","directory":"C:\\repos"}]}"#] {
+            assert_eq!(single_backslash_note(file, text), None, "{text}");
+        }
     }
 
     #[test]
@@ -3992,7 +4125,7 @@ mod tests {
         let reason = "expected value at line 1 column 1";
         f.accounts_unread = Some(reason.into());
         let warning = format!(
-            "The config does not read, so hooks in the folders of its accounts stay: {reason}"
+            "The config does not read, so hooks in the folders of its accounts stay: {reason}; delete any hook that runs daifuku.exe in their settings.json or hooks.json by hand"
         );
         for purge in [false, true] {
             // A purge deletes the config before the warning is said.
@@ -4007,6 +4140,92 @@ mod tests {
         assert_eq!(uninstall_notes(&f), std::slice::from_ref(&warning));
         f.elevated = false;
         assert_eq!(uninstall_notes(&f)[1..], [warning]);
+    }
+
+    /// With the program gone, a hook left behind calls nothing until it is taken out.
+    #[test]
+    fn hooks_an_uninstall_could_not_take_out_are_named_with_what_to_do() {
+        let mut f = installed();
+        let claude = f.hooks[0].file.clone();
+        let codex = f.hooks[1].file.clone();
+        let invalid = format!("{} is not valid JSON, left untouched", claude.display());
+        f.hooks[0].uninstall = Err(invalid);
+        let steps = uninstall_plan(&f, false);
+        let mut ran = Vec::new();
+        let left = run_uninstall(&steps, |s| {
+            ran.extend(s.describe().into_iter().map(|d| d.action));
+            Ok(!matches!(s, Step::RemoveHooks { file, .. } if *file == claude))
+        })
+        .unwrap();
+        assert_eq!(left.hooks, std::slice::from_ref(&claude));
+        assert_eq!(
+            hooks_left(&left.hooks),
+            [format!(
+                "{} was left as it was: delete any hook in it that runs daifuku.exe by hand",
+                claude.display()
+            )]
+        );
+        assert!(ran.contains(&"remove_folder"), "{ran:?}");
+        // Both left, both named, in the order they were met.
+        let both = run_uninstall(&steps, |s| Ok(!matches!(s, Step::RemoveHooks { .. }))).unwrap();
+        assert_eq!(both.hooks, [claude, codex]);
+        assert_eq!(hooks_left(&both.hooks).len(), 2);
+        let none = run_uninstall(&steps, |_| Ok(true)).unwrap();
+        assert!(none.hooks.is_empty() && hooks_left(&none.hooks).is_empty());
+    }
+
+    /// The program is gone by then, so there is no uninstall to run again.
+    #[test]
+    fn a_data_folder_that_does_not_go_is_named_and_the_rest_still_runs() {
+        let mut f = installed();
+        let user_data = PathBuf::from(r"C:\Users\u\AppData\Local\Daifuku");
+        f.user_data = Some(user_data.clone());
+        f.hooks[1].uninstall = Err("no desktop shell".into());
+        let steps = uninstall_plan(&f, true);
+        let held = |dir: &Path| anyhow!("could not remove {}: it is in use", dir.display());
+        let mut removed = Vec::new();
+        let left = run_uninstall(&steps, |s| match s {
+            Step::RemoveData { dir, .. } if *dir == f.data => Err(held(dir)),
+            Step::RemoveData { dir, .. } => {
+                removed.push(dir.clone());
+                Ok(true)
+            }
+            Step::RemoveHooks { file, .. } => Ok(*file != f.hooks[1].file),
+            _ => Ok(true),
+        })
+        .unwrap();
+        assert_eq!(removed, std::slice::from_ref(&user_data));
+        assert_eq!(
+            left.data,
+            [format!(
+                "could not remove {}: it is in use; delete it by hand",
+                f.data.display()
+            )]
+        );
+        assert_eq!(left.hooks, std::slice::from_ref(&f.hooks[1].file));
+        // Neither goes: both named, in order.
+        let both = run_uninstall(&steps, |s| match s {
+            Step::RemoveData { dir, .. } => Err(held(dir)),
+            _ => Ok(true),
+        })
+        .unwrap();
+        assert_eq!(both.data.len(), 2);
+        assert!(both.data[1].contains(&user_data.display().to_string()));
+    }
+
+    #[test]
+    fn an_uninstall_step_that_fails_still_stops_the_rest() {
+        let steps = uninstall_plan(&installed(), true);
+        let mut ran = 0;
+        let stopped = run_uninstall(&steps, |s| {
+            ran += 1;
+            match s {
+                Step::StopDaemon => Err(anyhow!("{STILL_BUSY}")),
+                _ => Ok(true),
+            }
+        });
+        assert_eq!(stopped.unwrap_err().to_string(), STILL_BUSY);
+        assert_eq!(ran, 1);
     }
 
     #[test]
@@ -4805,7 +5024,20 @@ mod tests {
             c.schema.as_deref(),
             Some("https://portfolio-izanagi.vercel.app/get/daifuku/schema.json")
         );
-        assert_eq!(c.fleets.len(), 1);
+        assert_eq!(c.fleets, [config::Fleet::default()]);
+        // Where install's last line sends the user, next to the command.
+        let null = "\"directory\": null,";
+        assert_eq!(text.matches(null).count(), 1, "{text}");
+        let filled = text.replace(null, r#""directory": "C:\\src\\app","#);
+        let c = Config::from_json(&filled).unwrap();
+        assert_eq!(c.fleets[0].directory, Some(PathBuf::from(r"C:\src\app")));
+        // An update keeps a config without the key: the line names it whole,
+        // and it fits in place of the null one and as a new one.
+        let whole = r#""directory": "C:\\src\\app","#;
+        assert!(SET_A_FOLDER.contains(whole), "{SET_A_FOLDER}");
+        assert!(filled.contains(whole));
+        let kept = format!(r#"{{"fleets":[{{{whole} "name":"agents"}}]}}"#);
+        assert_eq!(Config::from_json(&kept).unwrap().fleets, c.fleets);
     }
 
     #[test]
@@ -5267,7 +5499,7 @@ mod tests {
     #[test]
     fn a_stuck_daemon_is_ended_only_in_this_session() {
         let task = r"\Daifuku\Daemon-S-1-5-21-1-2-3-1001";
-        let fix = stuck_fix(2, true, task);
+        let fix = stuck_fix(2, true, task, BUSY_LIMIT);
         assert!(
             fix.contains(r#"`taskkill /F /FI "SESSION eq 2" /IM daifukud.exe`"#),
             "{fix}"
@@ -5279,7 +5511,7 @@ mod tests {
             fix.ends_with(r"`schtasks /Run /TN \Daifuku\Daemon-S-1-5-21-1-2-3-1001`"),
             "{fix}"
         );
-        let ordinary = stuck_fix(2, false, task);
+        let ordinary = stuck_fix(2, false, task, BUSY_LIMIT);
         assert!(ordinary.ends_with("`daifuku reload`"), "{ordinary}");
         assert!(!ordinary.contains("schtasks"), "{ordinary}");
     }
@@ -5374,7 +5606,7 @@ mod tests {
         );
         assert!(matches!(reply, StatusReply::Stuck), "{reply:?}");
         assert!(now.get() > held, "stuck after {:?}", now.get());
-        let fix = stuck_fix(2, false, "task");
+        let fix = stuck_fix(2, false, "task", BUSY_LIMIT);
         assert!(
             fix.contains(&format!("for over {} seconds", BUSY_LIMIT.as_secs())),
             "{fix}"
@@ -5465,6 +5697,51 @@ mod tests {
         assert!(made.status.success(), "{made:?}");
         assert!(inside, "a file yet to be made under the root");
         assert!(!through, "a junction that leads out of the root");
+    }
+
+    /// The README promises it: the edit that writes refuses a file a junction leads out to.
+    #[test]
+    fn a_settings_file_through_a_junction_out_of_the_profile_is_not_written() {
+        let base = std::env::temp_dir().join(format!("daifuku-edit-out-{}", std::process::id()));
+        let profile = base.join("profile");
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(profile.join(".codex")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let before = "{ \"theme\": \"dark\" }";
+        std::fs::write(outside.join("settings.json"), before).unwrap();
+        std::fs::write(profile.join(".codex").join("hooks.json"), before).unwrap();
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(profile.join(".claude"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        let add = |s: &mut serde_json::Value| {
+            s["hooks"] = serde_json::json!({});
+            Ok(1)
+        };
+        let through = edit_inside(
+            &profile.join(".claude").join("settings.json"),
+            &profile,
+            add,
+        );
+        let after = std::fs::read_to_string(outside.join("settings.json")).unwrap();
+        let inside = edit_inside(&profile.join(".codex").join("hooks.json"), &profile, add);
+        let written = std::fs::read_to_string(profile.join(".codex").join("hooks.json")).unwrap();
+        let _ = std::fs::remove_dir(profile.join(".claude"));
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let why = through.unwrap_err().to_string();
+        assert!(
+            why.ends_with("leads outside your profile, left untouched"),
+            "{why}"
+        );
+        assert_eq!(after, before, "the file outside is unchanged");
+        assert_eq!(inside.unwrap(), 1);
+        assert!(
+            written.contains("\"hooks\""),
+            "a file inside is still edited"
+        );
     }
 
     #[test]

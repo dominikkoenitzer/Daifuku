@@ -124,6 +124,26 @@ impl Book {
             .map(|(_, f)| f.as_str())
     }
 
+    /// Every terminal and its account's folder, for the daemon's save.
+    pub fn terminals(&self) -> &[(u64, String)] {
+        &self.windows
+    }
+
+    /// Takes back the terminals' accounts a save kept, only of the terminals
+    /// that pass `alive`.
+    pub fn take_back_terminals(&mut self, kept: Vec<(u64, String)>, alive: impl Fn(u64) -> bool) {
+        self.windows.clear();
+        for (w, folder) in kept {
+            let folder = folder.trim();
+            if alive(w) && !folder.is_empty() && folder.chars().count() <= MAX_FOLDER {
+                self.windows.retain(|(x, _)| *x != w);
+                self.windows.push((w, folder.to_owned()));
+            }
+        }
+        let over = self.windows.len().saturating_sub(MAX_WINDOWS);
+        self.windows.drain(..over);
+    }
+
     /// Whether the account in `folder` has reached the `warn` the config
     /// gives it.
     pub fn warning(&self, config: &Config, folder: &Path, now: u64) -> bool {
@@ -572,6 +592,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_terminals_accounts_come_back_only_for_terminals_still_there() {
+        let mut b = Book::default();
+        b.note(&report(r"C:\a", None, None), Some(7), stamp(NOW));
+        b.note(&report(r"C:\b", None, None), Some(8), stamp(NOW));
+        let kept = b.terminals().to_vec();
+        let mut again = Book::default();
+        again.take_back_terminals(kept, |w| w == 7);
+        assert_eq!(again.folder_of(7), Some(r"C:\a"));
+        assert_eq!(again.folder_of(8), None, "its window is gone");
     }
 
     #[test]

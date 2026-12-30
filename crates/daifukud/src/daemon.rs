@@ -410,7 +410,7 @@ pub fn run(config_override: Option<PathBuf>, state_dir: Option<PathBuf>) -> anyh
         match msg.message {
             WM_HOTKEY => {
                 let id = i32::try_from(msg.wParam.0).unwrap_or(-1);
-                if let Some(action) = d.hotkeys.action(id) {
+                if let Some(action) = d.hotkeys.action(id, msg.lParam.0) {
                     d.hotkey(&action);
                 }
             }
@@ -572,6 +572,7 @@ impl Daemon {
             Ok(c) => {
                 self.config = c;
                 self.config_error = None;
+                ipc::allow_for(&self.config);
                 // Missing or empty, as while an editor writes it, the file says
                 // nothing of the fleets.
                 let mut seats = if text.trim().is_empty() {
@@ -1044,7 +1045,11 @@ impl Daemon {
             tracing::info!(fleet = %fleet.name, %reason, "handed out no task");
             return None;
         }
-        let task = self.queue.next(&path, &backlog)?.clone();
+        let task = self.queue.first_open(&path, &backlog)?.clone();
+        if self.queue.full() {
+            tracing::warn!("handed out no task: too many are out");
+            return None;
+        }
         // Last, as it takes a moment: the terminal's agent, not a process
         // that only names it.
         if !agent.is_some_and(|pid| self.desk.holds(pid, w)) {
@@ -1110,11 +1115,25 @@ impl Daemon {
         // A backlog two fleets share is settled once a listing: its two
         // reads come microseconds apart and may catch the same rewrite.
         let mut read: Vec<Vec<String>> = Vec::new();
-        let mut queues = Vec::new();
+        // Every backlog settles before any is judged: a later one may let go
+        // of claims, which frees the cap for all.
+        let mut backlogs = Vec::new();
         for fleet in fleets {
             let Some(path) = fleet.backlog.clone() else {
                 continue;
             };
+            let backlog = queue::read(&path, self.elevated);
+            if let Ok(backlog) = &backlog {
+                let key = daifuku_core::config::folder_key(&path);
+                if !read.contains(&key) {
+                    settled |= self.queue.settle(&path, backlog);
+                    read.push(key);
+                }
+            }
+            backlogs.push((fleet, path, backlog));
+        }
+        let mut queues = Vec::new();
+        for (fleet, path, backlog) in backlogs {
             let mut q = FleetQueue {
                 fleet: fleet.name.clone(),
                 backlog: path.display().to_string(),
@@ -1124,14 +1143,9 @@ impl Daemon {
                 stopped: self.stop_reason(&fleet, None),
                 repeated: Vec::new(),
             };
-            match queue::read(&path, self.elevated) {
+            match backlog {
                 Ok(backlog) => {
                     q.repeated = daifuku_core::backlog::repeated_ids(&backlog.tasks);
-                    let key = daifuku_core::config::folder_key(&path);
-                    if !read.contains(&key) {
-                        settled |= self.queue.settle(&path, &backlog);
-                        read.push(key);
-                    }
                     q.next = self.queue.next(&path, &backlog).map(|t| t.id.clone());
                     for task in &backlog.tasks {
                         let claim = self.queue.claims_in(&path).find(|c| c.id == task.id);
@@ -1148,10 +1162,17 @@ impl Daemon {
                                 session_id: c.session.clone(),
                                 age_seconds: c.since.seconds_before(now),
                             }),
+                            taken: backlog.taken.contains(&task.id),
                         });
                     }
                 }
                 Err(error) => q.error = Some(error),
+            }
+            if q.stopped.is_none() && self.queue.full() {
+                q.stopped = Some(format!(
+                    "{} tasks are out already, the most at once",
+                    queue::MAX_CLAIMS
+                ));
             }
             queues.push(q);
         }
@@ -1476,13 +1497,20 @@ impl Daemon {
         let before = self.open_fleets();
         let order = opening_order(&self.config, fleet);
         let mut placed = Vec::new();
-        self.held(|d| {
-            for (i, other) in order.iter().enumerate() {
-                match d.open_fleet(other, by_key) {
+        let mut i = 0;
+        let late = self.held(|d| {
+            daifuku_core::config::open_until_late(&order, |other, held| {
+                i += 1;
+                // Held, one that is not open stays closed: it would start terminals.
+                if held && !listed(&d.open_fleets(), &other.name) {
+                    return false;
+                }
+                let (response, late) = d.open_fleet(other, by_key, held);
+                match response {
                     Response::Error { message } => failed.push(message),
                     Response::Ok { message } => {
                         // The last is planned with the rest open.
-                        if i + 1 == order.len() {
+                        if i == order.len() {
                             placed.push(name.clone());
                         }
                         if let Some(message) = message {
@@ -1491,8 +1519,23 @@ impl Daemon {
                     }
                     _ => {}
                 }
-            }
+                late
+            })
         });
+        if let Some(late) = late {
+            let open = self.open_fleets();
+            let left: Vec<&str> = order[late + 1..]
+                .iter()
+                .map(|f| f.name.as_str())
+                .filter(|n| !listed(&open, n))
+                .collect();
+            if !left.is_empty() {
+                failed.push(daifuku_core::config::left_unopened(
+                    &order[late].name,
+                    &left,
+                ));
+            }
+        }
         // Once for them all, leaving out the last only when it opened.
         self.snap_sharing(&before, &placed);
         if failed.is_empty() {
@@ -1508,9 +1551,21 @@ impl Daemon {
     /// back into the list whatever happens, so a failure part way loses
     /// neither the terminals that were open nor the ones just started. With
     /// `front`, its first terminal then comes to the front. The fleets it
-    /// shares a grid with are left for the caller to snap.
-    fn open_fleet(&mut self, fleet: &daifuku_core::config::Fleet, front: bool) -> Response {
-        let Resumed { notes, kept } = if fleet.resume {
+    /// shares a grid with are left for the caller to snap. `held`, it starts
+    /// no terminal. Also says whether a terminal it started did not show in
+    /// time.
+    fn open_fleet(
+        &mut self,
+        fleet: &daifuku_core::config::Fleet,
+        front: bool,
+        held: bool,
+    ) -> (Response, bool) {
+        let Resumed { notes, kept } = if held {
+            Resumed {
+                notes: Vec::new(),
+                kept: every_cell(fleet),
+            }
+        } else if fleet.resume {
             self.resume_cells(fleet)
         } else {
             self.drop_unresumed();
@@ -1543,11 +1598,18 @@ impl Daemon {
         let opened = record.windows().next().is_some();
         // Fewer than asked for is no success, whatever did open.
         let short = record.slots.iter().any(Option::is_none);
+        // A cell left empty that was not kept waited for a terminal in vain.
+        let late = match &result {
+            Ok(_) => {
+                (0..record.slots.len()).any(|i| record.slots[i].is_none() && !kept.contains(&i))
+            }
+            Err(e) => e.is::<fleet::NoneShown>(),
+        };
         if opened {
             self.fleets.push(record);
         }
         self.refresh_borders();
-        match result {
+        let response = match result {
             // Nothing came of it but the cells that stay empty.
             Ok(_) if !opened && !notes.is_empty() => Response::error(notes.join("; ")),
             Ok(message) => {
@@ -1563,7 +1625,8 @@ impl Daemon {
                 let said: Vec<String> = std::iter::once(format!("{e:#}")).chain(notes).collect();
                 Response::error(said.join("; "))
             }
-        }
+        };
+        (response, late)
     }
 
     /// The names of the fleets that are open.
@@ -1646,7 +1709,7 @@ impl Daemon {
         else {
             return Response::error("cannot find daifuku.exe next to the daemon");
         };
-        self.open_fleet(&fleet, false)
+        self.open_fleet(&fleet, false, false).0
     }
 
     fn demo_fleet(&self) -> Option<daifuku_core::config::Fleet> {
@@ -2605,9 +2668,13 @@ impl Daemon {
             .iter()
             .map(|s| (&s.session, s.window, s.state))
             .collect();
-        let Ok(key) =
-            serde_json::to_string(&(&saved.agents, &saved.fleets, shown, &saved.processes))
-        else {
+        let Ok(key) = serde_json::to_string(&(
+            &saved.agents,
+            &saved.fleets,
+            shown,
+            &saved.processes,
+            (&saved.labels, &saved.session_labels, &saved.account_folders),
+        )) else {
             return;
         };
         let (last, at) = &self.last_saved;
@@ -2659,6 +2726,12 @@ impl Daemon {
             })
             .collect();
         processes.sort_by_key(|p| p.pid);
+        let mut labels: Vec<(u64, String)> =
+            self.labels.iter().map(|(&w, l)| (w, l.clone())).collect();
+        labels.sort();
+        // By window, so a status line that reports again saves nothing new.
+        let mut account_folders = self.usage.terminals().to_vec();
+        account_folders.sort();
         Saved {
             boot_id: 0,
             at: 0,
@@ -2675,6 +2748,9 @@ impl Daemon {
                 .collect(),
             shown,
             processes,
+            labels,
+            session_labels: self.session_labels.iter().cloned().collect(),
+            account_folders,
         }
     }
 
@@ -2721,7 +2797,8 @@ impl Daemon {
 
     /// Puts `saved` in place at interrupt time `ticks`, keeping only the
     /// agents whose window passes `alive` and whose process still runs, where
-    /// it is known, and only the fleet terminals that are still terminals.
+    /// it is known, only the fleet terminals that are still terminals, and
+    /// only the labels and accounts of terminals that pass `alive`.
     fn take_back(&mut self, saved: Saved, ticks: u64, alive: impl Fn(u64) -> bool) {
         self.agents = saved.agents;
         let gone: Vec<u64> = self
@@ -2779,6 +2856,15 @@ impl Daemon {
             })
             .collect();
         self.drop_closed_fleets();
+        self.labels = saved
+            .labels
+            .into_iter()
+            .filter(|&(w, _)| alive(w))
+            .collect();
+        let skip = saved.session_labels.len().saturating_sub(MAX_SESSIONS);
+        self.session_labels = saved.session_labels.into_iter().skip(skip).collect();
+        self.usage
+            .take_back_terminals(saved.account_folders, &alive);
         let now = std::time::Instant::now();
         self.shown_since = saved
             .shown
@@ -3902,7 +3988,8 @@ impl Daemon {
             .peers
             .iter()
             .any(|p| p.spawn.resume.as_deref() == Some(id));
-        (open || self.agents.knows(id)).then(|| format!("session {id} runs already"))
+        (open || self.agents.knows(id))
+            .then(|| format!("session {id} {}", daifuku_core::protocol::RUNS_ALREADY))
     }
 
     /// Opens one peer as `spawn` asks, from the fleet it names or the first
@@ -5439,6 +5526,114 @@ mod tests {
             c.d.queues()[0].next.as_deref(),
             Some("A3"),
             "A1 is not out again"
+        );
+    }
+
+    #[test]
+    fn a_task_taken_by_hand_is_listed_as_taken() {
+        let mut c = Crew::new();
+        let backlog = c.d.config.fleets[0].backlog.clone().unwrap();
+        std::fs::create_dir_all(backlog.with_file_name("claims").join("A1")).unwrap();
+        let q = &c.d.queues()[0];
+        let taken: Vec<_> = q.tasks.iter().map(|t| (t.id.as_str(), t.taken)).collect();
+        assert_eq!(taken, [("A1", true), ("A2", false), ("A3", false)]);
+        assert_eq!(q.next.as_deref(), Some("A2"));
+    }
+
+    #[test]
+    fn with_every_claim_out_the_list_names_no_next_task_and_says_why() {
+        let mut c = Crew::new();
+        for i in 0..queue::MAX_CLAIMS {
+            assert!(c.d.queue.claim(queue::Claim {
+                backlog: PathBuf::from(r"C:\other\BACKLOG.md"),
+                id: format!("T{i}"),
+                window: 0,
+                session: format!("s{i}"),
+                since: now_stamp(),
+                fleet: None,
+                was: None,
+                over: false,
+            }));
+        }
+        let q = &c.d.queues()[0];
+        assert_eq!(q.next, None);
+        assert_eq!(
+            q.stopped.as_deref(),
+            Some("256 tasks are out already, the most at once")
+        );
+        assert!(!c.outer("Stop", ""), "and none goes out");
+    }
+
+    #[test]
+    fn a_listing_that_lets_a_claim_go_below_the_cap_names_the_next_task_and_no_stop() {
+        let mut c = Crew::new();
+        for i in 1..queue::MAX_CLAIMS {
+            assert!(c.d.queue.claim(queue::Claim {
+                backlog: PathBuf::from(r"C:\other\BACKLOG.md"),
+                id: format!("T{i}"),
+                window: 0,
+                session: format!("s{i}"),
+                since: now_stamp(),
+                fleet: None,
+                was: None,
+                over: false,
+            }));
+        }
+        assert!(
+            c.outer("Stop", ""),
+            "A1 goes out, the last one under the cap"
+        );
+        let backlog = c.d.config.fleets[0].backlog.clone().unwrap();
+        let text = std::fs::read_to_string(&backlog).unwrap();
+        std::fs::write(&backlog, text.replacen("status: open", "status: done", 1)).unwrap();
+        let q = &c.d.queues()[0];
+        assert_eq!(
+            (q.next.as_deref(), q.stopped.as_deref()),
+            (Some("A2"), None)
+        );
+    }
+
+    #[test]
+    fn a_later_backlog_that_frees_the_cap_frees_it_for_an_earlier_fleet_too() {
+        let mut c = Crew::new();
+        let first = c.d.config.fleets[0].backlog.clone().unwrap();
+        let other = first.with_file_name("OTHER.md");
+        std::fs::write(&other, "### B1. Else | status: open\n").unwrap();
+        let mut docs = c.d.config.fleets[0].clone();
+        docs.name = "docs".into();
+        docs.backlog = Some(other.clone());
+        c.d.config.fleets.push(docs);
+        for i in 1..queue::MAX_CLAIMS {
+            assert!(c.d.queue.claim(queue::Claim {
+                backlog: PathBuf::from(r"C:\other\BACKLOG.md"),
+                id: format!("T{i}"),
+                window: 0,
+                session: format!("s{i}"),
+                since: now_stamp(),
+                fleet: None,
+                was: None,
+                over: false,
+            }));
+        }
+        assert!(c.d.queue.claim(queue::Claim {
+            backlog: other.clone(),
+            id: "B1".into(),
+            window: 0,
+            session: "s0".into(),
+            since: now_stamp(),
+            fleet: Some("docs".into()),
+            was: None,
+            over: false,
+        }));
+        std::fs::write(&other, "### B1. Else | status: done\n").unwrap();
+        let q = c.d.queues();
+        assert_eq!(
+            (q[0].next.as_deref(), q[0].stopped.as_deref()),
+            (Some("A1"), None)
+        );
+        assert_eq!(
+            (q[1].next.as_deref(), q[1].stopped.as_deref()),
+            (None, None)
         );
     }
 
@@ -8432,6 +8627,75 @@ mod tests {
     }
 
     #[test]
+    fn labels_come_back_after_a_restart() {
+        use daifuku_core::state::HookEvent;
+        let mut before = daemon();
+        before.agents.apply(
+            7,
+            &HookEvent {
+                session_id: "s".into(),
+                hook_event_name: "PreToolUse".into(),
+                daifuku_at: Some(clock::ticks()),
+                ..HookEvent::default()
+            },
+        );
+        before.set_session_label("s", Some("tester".into()));
+        before.labels.insert(8, "site".into());
+        before.labels.insert(9, "closed".into());
+        let text = serde_json::to_string(&before.to_saved(clock::ticks())).unwrap();
+        let saved: Saved = serde_json::from_str(&text).unwrap();
+        let mut after = daemon();
+        after.take_back(saved, clock::ticks(), |w| w == 7 || w == 8);
+        assert_eq!(after.label_of(7).as_deref(), Some("tester"));
+        assert_eq!(after.label_of(8).as_deref(), Some("site"));
+        assert_eq!(after.label_of(9), None, "its window is gone");
+    }
+
+    #[test]
+    fn a_terminal_on_the_profile_s_own_account_still_warns_after_a_restart() {
+        use daifuku_core::state::HookEvent;
+        use daifuku_core::usage::{Limits, Window};
+        let config = r#"{"accounts":{"own":{"claude":"C:\\Users\\me\\.claude","warn":80}}}"#;
+        let mut before = daemon();
+        before.config = Config::from_json(config).unwrap();
+        before.agents.apply(
+            7,
+            &HookEvent {
+                session_id: "s".into(),
+                hook_event_name: "Stop".into(),
+                daifuku_at: Some(clock::ticks()),
+                ..HookEvent::default()
+            },
+        );
+        let report = UsageReport {
+            usage: Limits {
+                five_hour: Some(Window {
+                    used: 90,
+                    resets_at: wall_seconds() + 3600,
+                }),
+                seven_day: None,
+            },
+            folder: r"C:\Users\me\.claude".into(),
+            window: None,
+        };
+        before.usage.note(&report, Some(7), now_stamp());
+        assert!(before.update_warnings());
+        assert_eq!(before.warned, vec![7]);
+        let text = serde_json::to_string(&before.to_saved(clock::ticks())).unwrap();
+        let saved: Saved = serde_json::from_str(&text).unwrap();
+        let mut after = daemon();
+        after.config = Config::from_json(config).unwrap();
+        after.usage.note(&report, None, now_stamp());
+        after.take_back(saved, clock::ticks(), |w| w == 7);
+        after.update_warnings();
+        assert_eq!(
+            after.warned,
+            vec![7],
+            "the warning stays until the window resets"
+        );
+    }
+
+    #[test]
     fn the_sweep_takes_a_task_off_a_terminal_that_is_gone() {
         let mut d = daemon();
         let claim = |id: &str, window, session: &str| queue::Claim {
@@ -8781,7 +9045,7 @@ mod tests {
         refused: Noted<String>,
         /// The sessions opened, in order.
         opened: Noted<String>,
-        /// The sessions whose terminal does not show in time.
+        /// The sessions, and the fleets, whose terminal does not show in time.
         late: Noted<String>,
         /// The shells Windows Terminal runs, with their marks.
         shells: Noted<(u32, String)>,
@@ -8843,6 +9107,10 @@ mod tests {
                 if slot.is_none() && !kept.contains(&i) {
                     *slot = Some(self.window());
                 }
+            }
+            // Its last terminal does not show in time.
+            if listed(&self.late.borrow(), &fleet.name) {
+                record.slots.last_mut().unwrap().take();
             }
             Ok(format!("opened {}", fleet.name))
         }
@@ -9793,6 +10061,48 @@ mod tests {
         assert_eq!(d.open_fleets(), ["work"]);
         assert_eq!(taken(&notes.snapped), ["work"]);
         assert_unfocused(&notes);
+    }
+
+    #[test]
+    fn nothing_opens_after_a_fleet_whose_terminal_was_late() {
+        let (mut d, notes) = with_snaps(
+            r#"{"fleets":[
+                {"name":"crew","count":2,"hotkey":null},
+                {"name":"site","count":2,"hotkey":null},
+                {"name":"lead","count":1,"hotkey":null,"with":["crew","site"]}
+            ]}"#,
+        );
+        notes.late.borrow_mut().push("crew".into());
+        let said = d.open(Some("lead"), true);
+        let Response::Error { message } = said else {
+            panic!("{said:?}");
+        };
+        assert!(
+            message.ends_with("a terminal of crew may still show, so site, lead did not open"),
+            "{message}"
+        );
+        assert_eq!(d.open_fleets(), ["crew"]);
+        // Open already, `site` and `lead` come back after a late one, starting nothing.
+        notes.late.borrow_mut().clear();
+        open_named(&mut d, "lead");
+        notes.late.borrow_mut().push("crew".into());
+        let others = |d: &Daemon| -> Vec<Vec<u64>> {
+            d.fleets
+                .iter()
+                .filter(|f| f.name != "crew")
+                .map(|f| f.windows().collect())
+                .collect()
+        };
+        let before = others(&d);
+        let said = d.open(Some("lead"), true);
+        let Response::Error { message } = said else {
+            panic!("{said:?}");
+        };
+        assert!(!message.contains("did not open"), "{message}");
+        assert_eq!(others(&d), before);
+        let mut open = d.open_fleets();
+        open.sort();
+        assert_eq!(open, ["crew", "lead", "site"]);
     }
 
     #[test]

@@ -226,6 +226,9 @@ pub enum Response {
     },
 }
 
+/// How a peer's error from `restore` ends when its session runs already, which restore never opens twice.
+pub const RUNS_ALREADY: &str = "runs already";
+
 /// What the daemon answers a command it did not take up in time: it never
 /// runs, so asking again is safe.
 pub const WAS_BUSY: &str =
@@ -349,7 +352,8 @@ pub struct FleetQueue {
     /// The id of the task its next idle agent gets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
-    /// Why its agents get no task now, as its account's `stop_at` says.
+    /// Why its agents get no task now, as its account's `stop_at` says, or
+    /// because the most tasks at once are out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
     /// Task ids the backlog gives to more than one task; only the first of
@@ -370,6 +374,10 @@ pub struct QueuedTask {
     /// The terminal it was handed to; left out while it is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_to: Option<HandedTo>,
+    /// A folder of its id in `claims` beside the backlog says someone took
+    /// it by hand, so it does not go out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
 }
 
 /// The terminal a task was handed to.

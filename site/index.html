@@ -428,9 +428,9 @@ footer p { margin: 0.3rem 0; }
 <h2 id="new-h" class="vh">Details</h2>
 <div class="grid2">
 <div class="card">
-<div class="num">Version 0.4.9</div>
+<div class="num">Version 0.4.10</div>
 <h3>What's new</h3>
-<ul><li>Install and uninstall change nothing while Daifuku is busy opening a fleet, and say to try again.</li><li><code>daifuku doctor</code> no longer calls a daemon stuck that is still opening a large fleet.</li><li>An agent whose terminal was closed no longer comes back in the fleet when its last report arrives late.</li><li>While the config has a mistake, an agent that finishes still gets its next task from the backlog.</li><li>An account name written twice in the config is refused.</li><li>When a step of the install fails, the message names the file and the reason.</li></ul>
+<ul><li>A path in the config with single backslashes is refused, with how to write it. An update stops before it changes anything until the path is mended.</li><li>Install says to give your fleet a folder first, and a new config has the empty <code>directory</code> in it.</li><li>After an update, terminals keep their labels and the warning colour of their account.</li><li><code>daifuku wait</code> and <code>daifuku events --follow</code> go on through an update.</li><li><code>daifuku status</code> shows each agent's label, its account and when that is past its warning.</li><li><code>daifuku heavy -- npm test</code> finds <code>npm.cmd</code> by its bare name.</li><li>Opening several large fleets at once no longer ends with "did not answer in time".</li></ul>
 </div>
 <div class="card">
 <div class="num">Requirements</div>
@@ -467,7 +467,7 @@ footer p { margin: 0.3rem 0; }
 <div class="card">
 <div class="num">01</div>
 <h3>Get started</h3>
-<ol><li>Download daifuku.exe.</li><li>Double-click it, press Enter and allow it.</li><li>Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet. After Windows restarts, run <code>daifuku open</code> once; the keys work from then on.</li></ol>
+<ol><li>Download daifuku.exe.</li><li>Double-click it, press Enter and allow it.</li><li>In a new terminal, run <code>daifuku config</code> and write your project's folder after <code>directory</code>, every backslash twice: <code>"C:\\src\\app"</code>. Save the file.</li><li>Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet. After Windows restarts, run <code>daifuku open</code> once; the keys work from then on.</li></ol>
 </div>
 <div class="card">
 <div class="num">02</div>

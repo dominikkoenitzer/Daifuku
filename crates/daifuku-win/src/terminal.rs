@@ -290,12 +290,12 @@ impl Launch {
         }
         if let (Some(cmd), Some(shell)) = (self.script(), shell) {
             if let Some((exe, priority)) = &self.group {
-                a.push(exe.as_os_str().to_owned());
+                a.push(escape(&exe.to_string_lossy()).into());
                 for s in ["group", "--priority", priority.name(), "--"] {
                     a.push(s.into());
                 }
             }
-            a.push(shell.as_os_str().to_owned());
+            a.push(escape(&shell.to_string_lossy()).into());
             if self.clean {
                 a.push("-NoProfile".into());
             }
@@ -313,10 +313,14 @@ impl Launch {
                 a.push("-ExecutionPolicy".into());
                 a.push("RemoteSigned".into());
             }
-            for s in ["-NoLogo", "-NoExit", "-EncodedCommand"] {
+            for s in ["-NoLogo", "-NoExit"] {
                 a.push(s.into());
             }
-            a.push(encoded(&cmd).into());
+            // An empty argument does not reach PowerShell, so an empty script is left out.
+            if !cmd.is_empty() {
+                a.push("-EncodedCommand".into());
+                a.push(encoded(&cmd).into());
+            }
         }
         a
     }
@@ -695,6 +699,18 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_command_opens_the_shell_without_an_empty_argument() {
+        let l = Launch {
+            command: Some(String::new()),
+            ..Launch::default()
+        };
+        assert_eq!(
+            strs(&l.args(Some(Path::new("pwsh.exe")), true)),
+            ["-w", "new", "new-tab", "pwsh.exe", "-NoLogo", "-NoExit"]
+        );
+    }
+
+    #[test]
     fn variables_alone_still_open_the_shell_with_them_set() {
         let l = Launch {
             environment: vec![("CODEX_HOME".into(), r"D:\codex".into())],
@@ -797,6 +813,27 @@ mod tests {
         };
         let args = strs(&l.args(None, true));
         assert!(args.contains(&r"C:\src\a\;b".to_owned()), "{args:?}");
+    }
+
+    #[test]
+    fn a_semicolon_in_the_program_paths_cannot_split_the_line() {
+        let l = Launch {
+            command: Some("claude".into()),
+            group: Some((
+                r"C:\Users\me\Downloads\v2;x\daifuku.exe".into(),
+                Priority::Idle,
+            )),
+            ..Launch::default()
+        };
+        let args = strs(&l.args(Some(Path::new(r"D:\tools\;y\pwsh.exe")), true));
+        assert!(
+            args.contains(&r"C:\Users\me\Downloads\v2\;x\daifuku.exe".to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&r"D:\tools\\;y\pwsh.exe".to_owned()),
+            "{args:?}"
+        );
     }
 
     #[test]

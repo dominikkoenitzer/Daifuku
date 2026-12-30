@@ -50,7 +50,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use daifuku_core::config::Config;
-use daifuku_core::protocol::Request;
+use daifuku_core::protocol::{LoggedEvent, Request};
 use output::{ErrorCode, ErrorDoc, Finding};
 
 // The `--json` flag, the same on every command that takes it. A doc comment
@@ -163,7 +163,9 @@ enum Command {
         format: Format,
     },
     /// Open the peers `daifuku spawn` opened that were still open when
-    /// Windows last stopped, each resuming its last session in its folder.
+    /// Windows last stopped, you signed out or Windows Terminal itself ended,
+    /// and the terminals closed with their fleet or by `daifuku stop-agents`,
+    /// each resuming its last session in its folder.
     Restore {
         /// Only list them.
         #[arg(long)]
@@ -282,7 +284,9 @@ enum Command {
         /// Print each new event as it comes, until stopped.
         #[arg(long)]
         follow: bool,
-        /// Only the events numbered above this one.
+        /// Only the events numbered above this one. With `--follow`, a new
+        /// daemon below it is followed from its first event, and one already
+        /// past it cannot be told from the old one.
         #[arg(long, value_parser = parse_digits::<u64>)]
         after: Option<u64>,
         #[command(flatten)]
@@ -1404,7 +1408,14 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
     use daifuku_core::protocol::{Response, to_line};
 
     let fail = |code: ErrorCode, message: &str| control_failed(json, code, message);
-    match read_reply(reply) {
+    let reply = read_reply(reply);
+    // The report prints as ever; a script still learns that part of it was not done.
+    let done = if reply.as_ref().is_ok_and(|r| left_undone(r, request)) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    match reply {
         Ok(Response::Ok { .. }) if json => {
             output::print_json(&output::Done { ok: true });
             ExitCode::SUCCESS
@@ -1455,18 +1466,18 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
                 "{}",
                 output::ascii_json(&to_line(&restored).unwrap_or_default())
             );
-            ExitCode::SUCCESS
+            done
         }
         Ok(Response::Restored { peers }) => {
             print_restored(&peers, request);
-            ExitCode::SUCCESS
+            done
         }
         Ok(stopped @ Response::Stopped { .. }) if json => {
             print!(
                 "{}",
                 output::ascii_json(&to_line(&stopped).unwrap_or_default())
             );
-            ExitCode::SUCCESS
+            done
         }
         Ok(Response::Stopped {
             dry_run,
@@ -1476,7 +1487,7 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
             for line in stopped_lines(dry_run, &terminals, &leftovers) {
                 println!("{line}");
             }
-            ExitCode::SUCCESS
+            done
         }
         Ok(tasks @ Response::Tasks { .. }) if json => {
             print!(
@@ -1513,6 +1524,31 @@ fn reply_error_code(message: &str) -> ErrorCode {
         ErrorCode::Ipc
     } else {
         ErrorCode::Daemon
+    }
+}
+
+/// Whether `reply` to `request` left work undone: a terminal `stop-agents`
+/// did not close, or a peer `restore` did not open but for one that runs
+/// already.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn left_undone(reply: &daifuku_core::protocol::Response, request: &Request) -> bool {
+    use daifuku_core::protocol::Response;
+    match (reply, request) {
+        (Response::Stopped { terminals, .. }, Request::StopAgents { dry_run: false }) => {
+            terminals.iter().any(|t| !t.closed)
+        }
+        (
+            Response::Restored { peers },
+            Request::Restore {
+                dry_run: false,
+                forget: false,
+            },
+        ) => peers.iter().any(|p| {
+            p.error
+                .as_deref()
+                .is_some_and(|e| !e.ends_with(daifuku_core::protocol::RUNS_ALREADY))
+        }),
+        _ => false,
     }
 }
 
@@ -1946,12 +1982,28 @@ fn group_cmd(
     };
     // Only now: Ctrl+C while waiting for the turn ends the wait.
     job::outlive_ctrl_c();
-    let mut command = std::process::Command::new(program);
-    command.args(args);
-    if queue {
-        command.env(job::IN_HEAVY, "1");
+    let start = |program: &std::ffi::OsStr| {
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        if queue {
+            command.env(job::IN_HEAVY, "1");
+        }
+        command.spawn()
+    };
+    let mut started = program.clone();
+    let mut spawned = start(program);
+    // Windows adds only `.exe` to a bare name; a terminal also runs a script such as `npm.cmd`.
+    if matches!(&spawned, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && let Some(script) = script_on_path(
+            program,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        )
+    {
+        spawned = start(script.as_os_str());
+        started = script.into_os_string();
     }
-    let code = match command.spawn() {
+    let code = match spawned {
         Ok(mut child) => {
             job::running(child.id());
             child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
@@ -1959,7 +2011,7 @@ fn group_cmd(
         Err(e) => {
             eprintln!(
                 "daifuku: could not start {}: {}",
-                program.to_string_lossy(),
+                started.to_string_lossy(),
                 io_reason(&e)
             );
             std::process::exit(1);
@@ -1975,6 +2027,42 @@ fn group_cmd(
 fn group_cmd(_: daifuku_core::config::Priority, _: bool, _: &[std::ffi::OsString]) -> ExitCode {
     eprintln!("daifuku runs on Windows only");
     ExitCode::FAILURE
+}
+
+/// The script a bare `program` names on `path`, found as a terminal finds
+/// it, with each of `pathext` in turn in each folder.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn script_on_path(
+    program: &std::ffi::OsStr,
+    path: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let mut parts = std::path::Path::new(program).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return None;
+    }
+    let pathext = pathext.map_or_else(
+        || ".COM;.EXE;.BAT;.CMD".to_owned(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let extensions: Vec<&str> = pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|e| e.starts_with('.'))
+        .collect();
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            extensions.iter().find_map(|ext| {
+                let mut name = program.to_owned();
+                name.push(ext);
+                let found = dir.join(name);
+                found.is_file().then_some(found)
+            })
+        })
 }
 
 /// A window handle as `daifuku label` takes it.
@@ -2070,6 +2158,7 @@ fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitC
         std::time::Duration::from_secs(timeout),
         status,
         daifuku_win::window::exists,
+        daifuku_win::setup::install_running,
         // Twice a second, so a short turn is seen working.
         || std::thread::sleep(std::time::Duration::from_millis(500)),
         || start.elapsed(),
@@ -2125,46 +2214,82 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
             json,
         );
     }
-    let fail = |code: ErrorCode, message: &str| {
-        if json {
-            fail_json(code, message)
-        } else {
-            eprintln!("daifuku: {message}");
-            ExitCode::FAILURE
-        }
-    };
     let asked = events_line(after, json);
-    let mut after = after;
-    let mut daemon = None;
-    loop {
-        let request = Request::Events {
-            after: after.unwrap_or(0),
-        };
-        let (events, last, started_at) = match ask(&request, &asked, None) {
-            Ok(Response::Events {
+    let start = std::time::Instant::now();
+    let failed = |code, message| wait::Unanswered {
+        code,
+        message,
+        busy: false,
+    };
+    let end = follow_events(
+        after,
+        |after| match ask(&Request::Events { after }, &asked, None)? {
+            Response::Events {
                 events,
                 last,
                 started_at,
-            }) => (events, last, started_at),
-            Ok(Response::Error { message }) => return fail(reply_error_code(&message), &message),
-            Ok(_) => return fail(ErrorCode::Ipc, "the daemon did not answer with its events"),
-            Err(e) => return fail(e.code, &e.message),
-        };
-        if daemon.replace(started_at).is_some_and(|d| d != started_at) {
-            after = Some(0);
-            continue;
-        }
-        if after.is_some() {
-            for e in &events {
-                if json {
-                    println!("{}", output::ascii_json(&output::to_json(e)));
-                } else {
-                    println!("{}", e.event.line());
-                }
+            } => Ok((events, last, started_at)),
+            Response::Error { message } => Err(failed(reply_error_code(&message), message)),
+            _ => Err(failed(
+                ErrorCode::Ipc,
+                "the daemon did not answer with its events".to_owned(),
+            )),
+        },
+        |e| {
+            if json {
+                println!("{}", output::ascii_json(&output::to_json(e)));
+            } else {
+                println!("{}", e.event.line());
             }
+        },
+        daifuku_win::setup::install_running,
+        || std::thread::sleep(std::time::Duration::from_secs(2)),
+        || start.elapsed(),
+    );
+    if json {
+        fail_json(end.code, &end.message)
+    } else {
+        eprintln!("daifuku: {}", end.message);
+        ExitCode::FAILURE
+    }
+}
+
+/// Follows the events from `after`, from now without it: asks with `ask` for
+/// the ones after the place reached, hands each new one to `print`, and
+/// pauses with `pause` between two asks. A daemon that does not answer while
+/// an install runs, as `installing` says, is asked again. Returns the failure
+/// that ended it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn follow_events(
+    mut after: Option<u64>,
+    mut ask: impl FnMut(u64) -> Result<(Vec<LoggedEvent>, u64, u64), wait::Unanswered>,
+    mut print: impl FnMut(&LoggedEvent),
+    installing: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+    waited: impl Fn() -> std::time::Duration,
+) -> wait::Unanswered {
+    let mut daemon = None;
+    let mut install = None;
+    loop {
+        match ask(after.unwrap_or(0)) {
+            Ok((events, last, started_at)) => {
+                // A latest number below the place asked from is a new daemon's.
+                let restarted = daemon.replace(started_at).is_some_and(|d| d != started_at);
+                if restarted || after.is_some_and(|a| last < a) {
+                    after = Some(0);
+                    continue;
+                }
+                if after.is_some() {
+                    for e in &events {
+                        print(e);
+                    }
+                }
+                after = Some(last);
+            }
+            Err(_) if wait::outlasts_install(installing(), &mut install, waited()) => {}
+            Err(e) => return e,
         }
-        after = Some(last);
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        pause();
     }
 }
 
@@ -2371,6 +2496,9 @@ fn tasks_text(fleets: &[daifuku_core::protocol::FleetQueue]) -> String {
                     let _ = write!(out, " for {}", since(age));
                 }
             }
+            if t.taken {
+                out.push_str(", taken by hand");
+            }
             out.push('\n');
         }
     }
@@ -2488,12 +2616,25 @@ fn heading(a: &daifuku_core::protocol::AgentWindow) -> String {
     )
 }
 
-/// The lines under an agent in `daifuku status`: the folder it works in,
-/// and what it asks while it waits. Both are what a hook said, so each goes
-/// through `one_line` and stays on its line.
+/// The lines under an agent in `daifuku status`: its label, its account and
+/// whether that is past its warn, the folder it works in, and what it asks
+/// while it waits. Each can come from a hook, so each goes through
+/// `one_line` and stays on its line.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn details(a: &daifuku_core::protocol::AgentWindow) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(label) = &a.label {
+        lines.push(format!("label {}", one_line(label)));
+    }
+    // The warning colour has no width of its own, so the words carry it too.
+    match (&a.account, a.warning) {
+        (Some(account), true) => {
+            lines.push(format!("account {}, past its warn", one_line(account)));
+        }
+        (Some(account), false) => lines.push(format!("account {}", one_line(account))),
+        (None, true) => lines.push("its account is past its warn".to_owned()),
+        (None, false) => {}
+    }
     if let Some(cwd) = &a.cwd {
         lines.push(format!("in {}", one_line(cwd)));
     }
@@ -2576,6 +2717,60 @@ mod tests {
         assert!(may_work_a_backlog(&Err(
             "line 9 column 20: a comma or a } is missing".into()
         )));
+    }
+
+    #[test]
+    fn a_bare_program_name_finds_a_script_on_path_as_a_terminal_does() {
+        use std::ffi::OsStr;
+        let root = std::env::temp_dir().join(format!("daifuku-script-{}", std::process::id()));
+        let (first, second, empty) = (root.join("first"), root.join("second"), root.join("empty"));
+        for d in [&first, &second, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(second.join("npm.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(second.join("npm.bat"), "@echo off\r\n").unwrap();
+        std::fs::write(first.join("tool.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(second.join("tool.bat"), "@echo off\r\n").unwrap();
+        let path = std::env::join_paths([&empty, &first, &second]).unwrap();
+        let ext = OsStr::new(".com;.exe;.bat;.cmd");
+        let find = |name: &str| script_on_path(OsStr::new(name), Some(&path), Some(ext));
+        // In one folder, PATHEXT's order; across folders, PATH's.
+        assert_eq!(find("npm"), Some(second.join("npm.bat")));
+        assert_eq!(find("tool"), Some(first.join("tool.cmd")));
+        // Windows' own PATHEXT is in capitals, its file names in any case.
+        let upper = script_on_path(
+            OsStr::new("npm"),
+            Some(&path),
+            Some(OsStr::new(".CMD;.EXE")),
+        );
+        // Elsewhere only a file system that ignores case, as macOS's does, finds it.
+        let in_second = |found: &Option<std::path::PathBuf>, name: &str| {
+            found.as_ref().is_none_or(|f| {
+                f.parent() == Some(second.as_path())
+                    && f.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        };
+        if cfg!(windows) {
+            assert_eq!(upper, Some(second.join("npm.CMD")));
+        }
+        assert!(in_second(&upper, "npm.cmd"), "{upper:?}");
+        assert_eq!(find("missing"), None);
+        // A name with a folder in it is not looked up on PATH.
+        assert_eq!(
+            find(&format!("second{}npm", std::path::MAIN_SEPARATOR)),
+            None
+        );
+        assert_eq!(script_on_path(OsStr::new("npm"), None, Some(ext)), None);
+        // Without PATHEXT, the one Windows sets.
+        let only = std::env::join_paths([&second]).unwrap();
+        let found = script_on_path(OsStr::new("npm"), Some(&only), None);
+        if cfg!(windows) {
+            assert_eq!(found, Some(second.join("npm.BAT")));
+        }
+        assert!(in_second(&found, "npm.bat"), "{found:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2755,6 +2950,88 @@ mod tests {
         a.cwd = None;
         assert!(details(&a).is_empty());
     }
+
+    #[test]
+    fn status_names_each_agent_by_its_label() {
+        use daifuku_core::protocol::AgentWindow;
+        use daifuku_core::state::AgentState;
+        let agent = |window, label: Option<&str>| AgentWindow {
+            window,
+            title: "claude".into(),
+            state: AgentState::Working,
+            for_seconds: 0,
+            label: label.map(str::to_owned),
+            fleet: None,
+            session_id: None,
+            cwd: Some("C:\\src".into()),
+            last_tool: None,
+            last_message: None,
+            transcript_path: None,
+            account: None,
+            warning: false,
+        };
+        // Six alike titles: the label is what `wait` and `close --terminal` take.
+        let site = agent(0x1005e, Some("site"));
+        let lines = [vec![heading(&site)], details(&site)].concat();
+        assert!(lines.iter().any(|l| l.contains("site")), "{lines:?}");
+        assert_eq!(details(&site), ["label site", "in C:\\src"]);
+        // The fleet's name and number stand in for a label, and read the same way.
+        assert_eq!(
+            details(&agent(2, Some("agents 2"))),
+            ["label agents 2", "in C:\\src"]
+        );
+        // A label comes from a hook's session too, so it stays on its line.
+        assert_eq!(
+            details(&agent(3, Some("site\r\nfake line\u{202e}x"))),
+            ["label site  fake line x", "in C:\\src"]
+        );
+        assert_eq!(details(&agent(4, None)), ["in C:\\src"]);
+    }
+
+    #[test]
+    fn status_names_the_account_an_agent_runs_on_and_its_warning() {
+        use daifuku_core::protocol::AgentWindow;
+        use daifuku_core::state::AgentState;
+        let agent = |state, account: Option<&str>, warning| AgentWindow {
+            window: 1,
+            title: "claude".into(),
+            state,
+            for_seconds: 0,
+            label: None,
+            fleet: None,
+            session_id: None,
+            cwd: None,
+            last_tool: None,
+            last_message: None,
+            transcript_path: None,
+            account: account.map(str::to_owned),
+            warning,
+        };
+        // Two fleets on two accounts, one past its warn: the warned border differs only in colour.
+        assert_eq!(
+            details(&agent(AgentState::Working, Some("work"), true)),
+            ["account work, past its warn"]
+        );
+        assert_eq!(
+            details(&agent(AgentState::Working, Some("home"), false)),
+            ["account home"]
+        );
+        // Waiting keeps its own colour, but the account is past its warn all the same.
+        assert_eq!(
+            details(&agent(AgentState::Waiting, Some("work"), true)),
+            ["account work, past its warn"]
+        );
+        assert_eq!(
+            details(&agent(AgentState::Done, None, true)),
+            ["its account is past its warn"]
+        );
+        assert!(details(&agent(AgentState::Done, None, false)).is_empty());
+        // An account name is the config's, but it stays on its line like the rest.
+        assert_eq!(
+            details(&agent(AgentState::Done, Some("a\nb"), false)),
+            ["account a b"]
+        );
+    }
     use clap::CommandFactory;
 
     #[test]
@@ -2871,6 +3148,70 @@ mod tests {
         );
         assert_eq!(command_line(&Request::Stop, false), "daifuku stop");
         assert_eq!(command_line(&Request::Next, true), "daifuku next --json");
+    }
+
+    #[test]
+    fn a_terminal_left_open_or_a_peer_not_opened_is_work_left_undone() {
+        use daifuku_core::protocol::{Response, RestoredPeer, StoppedTerminal};
+        let terminal = |window: u64, closed: bool| StoppedTerminal {
+            window,
+            label: None,
+            fleet: None,
+            cell: None,
+            session_id: None,
+            directory: None,
+            kept: false,
+            closed,
+        };
+        let stopped = |dry_run: bool, closed: &[bool]| Response::Stopped {
+            dry_run,
+            terminals: (0..).zip(closed).map(|(w, &c)| terminal(w, c)).collect(),
+            leftovers: Vec::new(),
+        };
+        let stop = |dry_run: bool| Request::StopAgents { dry_run };
+        assert!(left_undone(
+            &stopped(false, &[true, false, true]),
+            &stop(false)
+        ));
+        assert!(left_undone(&stopped(false, &[false, false]), &stop(false)));
+        assert!(!left_undone(&stopped(false, &[true, true]), &stop(false)));
+        assert!(!left_undone(&stopped(false, &[]), &stop(false)));
+        // A dry run closes nothing, so every terminal reads as not closed.
+        assert!(!left_undone(&stopped(true, &[false, false]), &stop(true)));
+
+        let peer = |error: Option<&str>| RestoredPeer {
+            label: None,
+            directory: r"C:\work".into(),
+            session_id: "made-up-1".into(),
+            window: error.is_none().then_some(7),
+            error: error.map(str::to_owned),
+        };
+        let restored = |errors: &[Option<&str>]| Response::Restored {
+            peers: errors.iter().map(|&e| peer(e)).collect(),
+        };
+        let restore = |dry_run: bool, forget: bool| Request::Restore { dry_run, forget };
+        let failed = restored(&[None, Some("there is no folder C:\\gone"), None]);
+        assert!(left_undone(&failed, &restore(false, false)));
+        assert!(!left_undone(
+            &restored(&[None, None]),
+            &restore(false, false)
+        ));
+        assert!(!left_undone(&restored(&[]), &restore(false, false)));
+        // A session that runs already is never opened again, by design.
+        let running = restored(&[None, Some("session made-up-2 runs already")]);
+        assert!(!left_undone(&running, &restore(false, false)));
+        let both = restored(&[
+            Some("session made-up-2 runs already"),
+            Some("there is no folder"),
+        ]);
+        assert!(left_undone(&both, &restore(false, false)));
+        // A dry run or forget opens nothing, also for a peer that could not open now.
+        assert!(!left_undone(&failed, &restore(true, false)));
+        assert!(!left_undone(&failed, &restore(false, true)));
+        assert!(!left_undone(
+            &Response::Ok { message: None },
+            &Request::Snap
+        ));
     }
 
     #[test]
@@ -3137,6 +3478,105 @@ mod tests {
         }
     }
 
+    type EventsAnswer = Result<(Vec<LoggedEvent>, u64, u64), wait::Unanswered>;
+
+    /// [`follow_events`] from `after` on `answers`, one every two seconds,
+    /// with `installing` saying from the number of asks so far whether an
+    /// install runs: the numbers printed, each `after` asked for, and the end.
+    fn follow_events_on(
+        after: Option<u64>,
+        answers: Vec<EventsAnswer>,
+        installing: impl Fn(usize) -> bool,
+    ) -> (Vec<u64>, Vec<u64>, ErrorCode) {
+        let left = std::cell::RefCell::new(answers.into_iter());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut printed = Vec::new();
+        let end = follow_events(
+            after,
+            |after| {
+                asked.borrow_mut().push(after);
+                // As the daemon does, only the events above `after`.
+                left.borrow_mut().next().unwrap().map(|(events, last, at)| {
+                    (
+                        events.into_iter().filter(|e| e.seq > after).collect(),
+                        last,
+                        at,
+                    )
+                })
+            },
+            |e| printed.push(e.seq),
+            || installing(asked.borrow().len()),
+            || {},
+            || std::time::Duration::from_secs(2 * asked.borrow().len() as u64),
+        );
+        (printed, asked.into_inner(), end.code)
+    }
+
+    fn logged(seqs: std::ops::RangeInclusive<u64>) -> Vec<LoggedEvent> {
+        seqs.map(|seq| LoggedEvent {
+            seq,
+            age_seconds: 0,
+            event: daifuku_core::protocol::FleetEvent::Idle {
+                window: 7,
+                label: None,
+                fleet: "crew".into(),
+                task: format!("T{seq}"),
+            },
+        })
+        .collect()
+    }
+
+    fn not_running() -> EventsAnswer {
+        Err(wait::Unanswered {
+            code: ErrorCode::Ipc,
+            message: "not running".into(),
+            busy: false,
+        })
+    }
+
+    #[test]
+    fn events_follow_outlasts_an_install_but_not_a_stop() {
+        let answers = || {
+            vec![
+                Ok((Vec::new(), 5, 100)),
+                not_running(),
+                not_running(),
+                // The new daemon, three events in by the time it answers.
+                Ok((Vec::new(), 3, 200)),
+                Ok((logged(1..=3), 3, 200)),
+                not_running(),
+            ]
+        };
+        let (printed, asked, end) = follow_events_on(None, answers(), |n| (2..=3).contains(&n));
+        assert_eq!(printed, vec![1, 2, 3], "{asked:?}");
+        assert_eq!(asked, vec![0, 5, 5, 5, 0, 3]);
+        assert_eq!(end, ErrorCode::Ipc, "a stop after the install ends it");
+        // `daifuku stop` holds no install: it ends at once.
+        let (printed, asked, _) = follow_events_on(None, answers(), |_| false);
+        assert_eq!((printed, asked), (Vec::new(), vec![0, 5]));
+    }
+
+    #[test]
+    fn events_follow_after_a_number_a_new_daemon_has_not_reached_prints_all_of_its() {
+        let answers = vec![
+            Ok((Vec::new(), 3, 200)),
+            Ok((logged(1..=3), 3, 200)),
+            Ok((logged(4..=4), 4, 200)),
+            not_running(),
+        ];
+        let (printed, asked, _) = follow_events_on(Some(40), answers, |_| false);
+        assert_eq!(printed, vec![1, 2, 3, 4]);
+        assert_eq!(asked, vec![40, 0, 3, 4]);
+        // One the daemon has reached is a place in its own events.
+        let answers = vec![
+            Ok((logged(41..=42), 42, 200)),
+            Ok((Vec::new(), 42, 200)),
+            not_running(),
+        ];
+        let (printed, asked, _) = follow_events_on(Some(40), answers, |_| false);
+        assert_eq!((printed, asked), (vec![41, 42], vec![40, 42, 42]));
+    }
+
     #[test]
     fn json_for_a_script_is_ascii_and_reads_the_same() {
         let reply = "{\"title\":\"\u{2733} Gr\u{fc}ezi \u{1f600}\",\"a\\\\b\":1}\n";
@@ -3174,6 +3614,7 @@ mod tests {
             title: "Title".into(),
             status: "open".into(),
             handed_to,
+            taken: false,
         };
         let fleets = [
             FleetQueue {
@@ -3211,6 +3652,25 @@ mod tests {
             "crew: C:\\work\\BACKLOG.md\n  no task goes out now: 5h 80%, stops at 75%\n  more than one task has the id A2: only the first goes out; give each task its own id\n  A1 Title (open), with crew 1 for 1m 30s\n  next A2 Title (open)\nsolo: C:\\solo\\BACKLOG.md\n  could not read it: The system cannot find the file specified.\n"
         );
         assert!(tasks_text(&[]).starts_with("no fleet has a backlog"));
+    }
+
+    #[test]
+    fn a_task_taken_by_hand_is_marked_so() {
+        let fleets: Vec<daifuku_core::protocol::FleetQueue> =
+            serde_json::from_value(serde_json::json!([{
+                "fleet": "crew",
+                "backlog": r"C:\work\BACKLOG.md",
+                "tasks": [
+                    { "id": "A1", "title": "Title", "status": "open", "taken": true },
+                    { "id": "A2", "title": "Other", "status": "open" }
+                ],
+                "next": "A2"
+            }]))
+            .unwrap();
+        assert_eq!(
+            tasks_text(&fleets),
+            "crew: C:\\work\\BACKLOG.md\n  A1 Title (open), taken by hand\n  next A2 Other (open)\n"
+        );
     }
 
     /// The JSON doc and the skill name the commands people see that take
@@ -3274,6 +3734,226 @@ mod tests {
         let cli = Cli::command();
         let hook = cli.find_subcommand("hook").unwrap();
         assert!(hook.is_hide_set());
+    }
+
+    /// An agent looks a command up in the skill's command reference, so every
+    /// command people see has a row there.
+    #[test]
+    fn the_skill_has_a_row_for_every_command() {
+        let reference = include_str!("../../../site/skill/daifuku/references/commands.md");
+        let rows = |name: &str| -> Vec<&str> {
+            reference
+                .lines()
+                .filter(|l| {
+                    l.starts_with(&format!("| `daifuku {name}`"))
+                        || l.starts_with(&format!("| `daifuku {name} "))
+                })
+                .collect()
+        };
+        let cli = Cli::command();
+        let missing: Vec<&str> = cli
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(clap::Command::get_name)
+            .filter(|n| rows(n).is_empty())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "references/commands.md has no row for {missing:?}"
+        );
+        let stop = cli.find_subcommand("stop-agents").unwrap();
+        for flag in stop
+            .get_arguments()
+            .filter_map(clap::Arg::get_long)
+            .filter(|&f| f != "json")
+        {
+            assert!(
+                rows("stop-agents")
+                    .iter()
+                    .any(|r| r.contains(&format!("--{flag}"))),
+                "the stop-agents row should name --{flag}"
+            );
+        }
+    }
+
+    /// `restore` opens, and `--forget` drops, the dormant peers and the closed
+    /// ones alike, so every text on it names where each comes from.
+    #[test]
+    fn every_text_on_restore_names_all_it_opens() {
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = |file: &str, text: &str, start: &str| {
+            let found = text.lines().find(|l| l.starts_with(start));
+            (
+                file.to_owned(),
+                one_line(found.unwrap_or_else(|| panic!("{file}: {start}"))),
+            )
+        };
+        let paragraph = |file: &str, text: &str, part: &str| {
+            // A checkout with CRLF line ends has no "\n\n" between paragraphs.
+            let text = text.replace("\r\n", "\n");
+            let found = text.split("\n\n").find(|p| p.contains(part));
+            (
+                file.to_owned(),
+                one_line(found.unwrap_or_else(|| panic!("{file}: {part}"))),
+            )
+        };
+        let readme = include_str!("../../../README.md");
+        let help = Cli::command()
+            .find_subcommand("restore")
+            .and_then(clap::Command::get_about)
+            .map(ToString::to_string)
+            .unwrap();
+        let texts = [
+            ("the restore help".to_owned(), one_line(&help)),
+            line("README.md", readme, "| `daifuku restore"),
+            paragraph("README.md", readme, "`daifuku restore` opens"),
+            line(
+                "docs/json-output.md",
+                include_str!("../../../docs/json-output.md")
+                    .split("### `restore`")
+                    .nth(1)
+                    .unwrap(),
+                "| `peers` |",
+            ),
+            line(
+                "references/commands.md",
+                include_str!("../../../site/skill/daifuku/references/commands.md"),
+                "| `daifuku restore",
+            ),
+            line(
+                "docs/security.md",
+                include_str!("../../../docs/security.md"),
+                "| The peers `daifuku spawn` opened",
+            ),
+        ];
+        let mut missing = Vec::new();
+        for (file, text) in texts {
+            for source in [
+                &["Windows last stopped", "Windows restart"][..],
+                &["signed out"],
+                &["Windows Terminal"],
+                &["fleet"],
+                &["stop-agents"],
+            ] {
+                if !source.iter().any(|s| text.contains(s)) {
+                    missing.push(format!("{file} should name {}", source[0]));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    /// The commands that go to the daemon on its control pipe, which an
+    /// elevated daemon turns away from a terminal that is not elevated.
+    fn daemon_commands() -> std::collections::BTreeSet<String> {
+        let requests = [
+            Request::Open { fleet: None },
+            Request::Snap,
+            Request::Close { fleet: None },
+            Request::CloseAll,
+            Request::CloseTerminal {
+                terminal: "site".into(),
+            },
+            Request::StopAgents { dry_run: false },
+            Request::Next,
+            Request::Demo,
+            Request::Spawn(daifuku_core::peer::Spawn::default()),
+            Request::Label {
+                window: 1,
+                label: None,
+            },
+            Request::Restore {
+                dry_run: false,
+                forget: false,
+            },
+            Request::Status,
+            Request::Tasks,
+            Request::TaskRelease { id: "C6".into() },
+            Request::Events { after: 0 },
+            Request::Reload,
+            Request::Stop,
+        ];
+        // `wait` asks the daemon for its status on the same pipe.
+        requests
+            .iter()
+            .filter_map(|r| command_line(r, false).split(' ').nth(1).map(str::to_owned))
+            .chain(["wait".to_owned()])
+            .collect()
+    }
+
+    /// An elevated daemon turns every command on its control pipe away from a
+    /// terminal that is not elevated, so the skill names each, `status` aside.
+    #[test]
+    fn the_skill_names_every_command_an_elevated_daemon_turns_away() {
+        let skill = include_str!("../../../site/skill/daifuku/SKILL.md");
+        let listed = skill
+            .split("the daemon commands (")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .expect("SKILL.md lists the daemon commands");
+        let missing: Vec<String> = daemon_commands()
+            .into_iter()
+            .filter(|n| n != "status" && !listed.contains(&format!("`{n}`")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "SKILL.md rule 4 should name {missing:?}"
+        );
+    }
+
+    /// The README's commands from `open` to `stop`, but those it names as not
+    /// so, are the ones that need an administrator terminal for an elevated
+    /// daemon: the daemon's own.
+    #[test]
+    fn the_readme_says_which_commands_an_elevated_daemon_turns_away() {
+        let readme = include_str!("../../../README.md");
+        let rows: Vec<&str> = readme
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `daifuku "))
+            .filter_map(|l| l.split([' ', '`']).next())
+            .collect();
+        let from = rows.iter().position(|&n| n == "open").unwrap();
+        let to = rows.iter().position(|&n| n == "stop").unwrap();
+        let one_line = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = one_line
+            .split("The commands that talk to the daemon, `open` to `stop`")
+            .nth(1)
+            .and_then(|rest| rest.split(", work from").next())
+            .expect("README.md says which commands talk to the daemon");
+        let range: std::collections::BTreeSet<String> = rows[from..=to]
+            .iter()
+            .filter(|n| !said.contains(&format!("`{n}`")))
+            .map(|&n| n.to_owned())
+            .collect();
+        assert_eq!(range, daemon_commands());
+    }
+
+    /// The README names the dry runs that work from any terminal, which are
+    /// not those of a command an elevated daemon turns away.
+    #[test]
+    fn the_readme_names_the_dry_runs_that_work_from_any_terminal() {
+        let one_line = include_str!("../../../README.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sentence = one_line
+            .split(". ")
+            .find(|s| s.starts_with("`doctor`") && s.ends_with("work from any terminal"))
+            .expect("README.md says what works from any terminal");
+        let daemon = daemon_commands();
+        let cli = Cli::command();
+        for c in cli.get_subcommands().filter(|c| !c.is_hide_set()) {
+            if !c.get_arguments().any(|a| a.get_long() == Some("dry-run")) {
+                continue;
+            }
+            let name = c.get_name();
+            let named = sentence.contains(&format!("`{name}`"));
+            assert_eq!(
+                named,
+                !daemon.contains(name),
+                "README.md: {sentence}; {name} --dry-run"
+            );
+        }
     }
 
     #[test]

@@ -103,6 +103,23 @@ impl fmt::Display for Hotkey {
     }
 }
 
+/// What the hotkey `id` is bound to in `bound`, for a `WM_HOTKEY` message
+/// whose `lParam`, `lparam`, carries the modifiers in its low word and the
+/// key in its high one. A message queued before the keys were registered
+/// anew can carry an id that now stands for another key, and then does
+/// nothing.
+pub fn pressed<A>(bound: &[(i32, A, Hotkey)], id: i32, lparam: isize) -> Option<&A> {
+    let modifiers = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
+    let key = |k: &Hotkey| {
+        u32::try_from(lparam & 0xFFFF).ok().map(|m| m & modifiers) == Some(k.modifiers & modifiers)
+            && u16::try_from((lparam >> 16) & 0xFFFF).ok() == Some(k.vk)
+    };
+    bound
+        .iter()
+        .find(|(i, _, k)| *i == id && key(k))
+        .map(|(_, a, _)| a)
+}
+
 /// Whether shift on this key is ordinary typing or editing in every program:
 /// a letter, a digit, space or punctuation types a character, and shift with
 /// backspace, tab, return, the arrows, home, end, page up and down, insert
@@ -206,6 +223,44 @@ fn key_name(vk: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `lParam` of a `WM_HOTKEY` message for `key`.
+    fn lparam(key: Hotkey) -> isize {
+        isize::try_from(u32::from(key.vk) << 16 | key.modifiers).unwrap()
+    }
+
+    #[test]
+    fn a_key_queued_before_a_reload_acts_only_on_its_own_binding() {
+        let one: Hotkey = "ctrl + alt + 1".parse().unwrap();
+        let two: Hotkey = "ctrl + alt + 2".parse().unwrap();
+        let close: Hotkey = "ctrl + alt + x".parse().unwrap();
+        // Ids follow the config's order, so a reload can give an id to another key.
+        let before = [
+            (1, "open crew", one),
+            (2, "open site", two),
+            (3, "close", close),
+        ];
+        let after = [(1, "open site", two), (2, "close", close)];
+        let fewer = [(1, "close", close)];
+        let queued = [(1, lparam(one)), (2, lparam(two)), (3, lparam(close))];
+        for (id, l) in queued {
+            let meant = pressed(&before, id, l).copied();
+            assert!(meant.is_some(), "id {id} before the reload");
+            for now in [&after[..], &fewer[..], &before[..]] {
+                let acted = pressed(now, id, l).copied();
+                assert!(
+                    acted.is_none() || acted == meant,
+                    "id {id} acted on {acted:?}, meant {meant:?}"
+                );
+            }
+        }
+        assert_eq!(pressed(&after, 2, lparam(close)), Some(&"close"));
+        // A flag past the four modifiers, such as `MOD_NOREPEAT`, changes nothing.
+        assert_eq!(
+            pressed(&before, 1, lparam(one) | 0x4000),
+            Some(&"open crew")
+        );
+    }
 
     #[test]
     fn letters_and_digits_print_as_themselves() {

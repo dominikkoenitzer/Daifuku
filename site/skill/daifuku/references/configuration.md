@@ -57,7 +57,7 @@ To check a draft without the daemon, run `daifuku config validate <path>`; witho
 | `monitor` | string | `"portrait"` | Which monitor, see below. |
 | `area` | string or object | `"full"` | The part of the monitor the fleet fills, see below. |
 | `shape` | object | automatic | Force a grid: `{ "columns": 3, "rows": 2 }`. A shape too small for `count` grows rows. |
-| `directory` | string | the user's profile folder | Where every terminal starts. `{n}` becomes the terminal's number, so `C:\src\site-{n}` gives each agent its own folder. A folder that does not exist falls back to the profile folder. |
+| `directory` | string | the user's profile folder | Where every terminal starts. `{n}` becomes the terminal's number, so `"C:\\src\\site-{n}"` gives each agent its own folder. A folder that does not exist falls back to the profile folder. |
 | `command` | string or `null` | `"claude"` | What each terminal runs, in a PowerShell that stays open after it (PowerShell 7 when installed in Program Files, else Windows PowerShell). `{n}` becomes the terminal's number, 1 for the first cell. `null` opens a plain shell. |
 | `profile` | string | Windows Terminal's default profile | A Windows Terminal profile, by name. |
 | `admin` | bool | `false` | Open the terminals as administrator. Needs `"elevated": true`. The agent and every command it runs then run as administrator. With `false` and an elevated daemon they open as the user through the Secondary Logon service (seclogon), which must not be disabled; keep `command` under about 250 characters then, less a folder's length plus 20 for each folder of its `account`. A daemon with the user's own rights opens them directly. |
@@ -69,7 +69,7 @@ To check a draft without the daemon, run `daifuku config validate <path>`; witho
 | `account` | string | the account in the profile | The account its agents sign in with, by its name under `accounts`. A name that is not there is an error. |
 | `resume` | bool | `false` | Keep each terminal with the last session its agent reported from inside it. Opening the fleet then first reopens every such terminal it had when Windows last stopped, when you signed out, when Windows Terminal itself ended or when it was closed, in its own cell resuming that session, then starts the other cells afresh. A terminal closed by hand starts afresh. One that does not open, such as one whose folder is missing, keeps its cell empty and is tried again at the next `open`; the answer says why. Never a session that runs already; a cell past `count` waits for `restore`. Turning it off drops what the fleet kept. Needs a `command`. `daifuku restore --forget` drops all kept sessions. |
 
-Give a Claude Code fleet a `directory`: Claude Code does not remember trust for the profile folder, so a fleet started there asks for trust in every terminal, every time.
+Give a Claude Code fleet a `directory`: Claude Code does not remember trust for the profile folder, so a fleet started there asks for trust in every terminal, every time. A fresh config has the key with `null`. Write every backslash twice, as in `"C:\\src\\app"`; a path with single ones is refused.
 
 ### `backlog`
 

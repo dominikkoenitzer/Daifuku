@@ -1,15 +1,34 @@
 # Daifuku
 
-Daifuku opens a fleet of AI agent terminals on Windows in a grid with one
-key, and colours each window's border by what its agent is doing.
+Daifuku opens six Claude Code terminals in a grid on Windows with one key.
+The colour of each window's border shows whether its agent is working,
+waiting for you, done or stopped by an error. It works with Codex too.
 
 ![Six agents in a grid, their borders changing colour as they work, wait, fail and finish](docs/demo.gif)
 
-## Download
+Daifuku itself never goes online. It runs with your own rights unless you
+change that; only installing and uninstalling ask for administrator rights.
+Installing adds hooks to the settings of Claude Code, and of Codex if you have
+it, so the agents can report what they do. Your own hooks stay as they are,
+and uninstalling takes Daifuku's out again.
 
-[Download Daifuku](https://portfolio-izanagi.vercel.app/projects/daifuku), then double-click it.
+## Start
 
-Windows may say "Windows protected your PC": click More info, then Run anyway.
+1. [Download Daifuku](https://portfolio-izanagi.vercel.app/projects/daifuku)
+   and double-click it. It is not signed, so Windows may say "Windows
+   protected your PC": click More info, then Run anyway.
+2. Open a new terminal and type `daifuku demo`. Six scripted agents show how
+   it looks, without a real one. Ctrl+Alt+F4 closes them again.
+3. Run `daifuku config` and give the fleet your project's folder as
+   `"directory": "C:\\src\\app"`, with every backslash twice. Save the file.
+   Without a folder, Claude Code asks in every terminal, every time, whether
+   you trust it.
+4. Press Ctrl+Alt+Enter for six terminals running Claude Code. Ctrl+Alt+F4
+   closes these too, all at once and without asking, even while an agent
+   works.
+
+After you sign in to Windows again, type `daifuku open` once; the keys work
+from then on.
 
 You need Windows 10 or 11 with Windows Terminal, signed in with an account
 that is an administrator itself; Windows 11's Administrator protection is not
@@ -112,6 +131,8 @@ states read in greyscale and to every kind of colour vision:
 - `"border": { "palette": "colorblind" }` switches to the Okabe-Ito colours,
   chosen to stay distinct for deuteranopia, protanopia and tritanopia. Your
   own four colours go in `"colours"`.
+- The warning colour of an account past its `warn` keeps the state's width:
+  `daifuku status` says it in words, `past its warn` under each of its agents.
 - With a high contrast theme on, the borders take the theme's system colours,
   each state keeps its own width, and nothing breathes.
 - With "Show animations in Windows" off, the waiting border stops breathing.
@@ -150,12 +171,12 @@ once Claude Code reports its prompt idle, about a minute later.
 | `daifuku close [fleet]` | close a fleet |
 | `daifuku close --all` | close every open fleet |
 | `daifuku close --terminal <window or label>` | close one terminal and end what its agent left running |
-| `daifuku stop-agents [--dry-run]` | close every agent terminal, keep its session for `restore`, end what the agents left running |
+| `daifuku stop-agents [--dry-run]` | close every fleet terminal and every spawned one, keep its session for `restore`, end what the agents left running |
 | `daifuku status` | fleets, agents, hotkeys and each account's use of its limits |
 | `daifuku status-line [--quiet]` | report an account's limits from Claude Code's status line |
 | `daifuku demo` | six scripted agents |
 | `daifuku spawn [--dir] [--label] [--resume] [--cell]` | one agent terminal on its own, in a folder, or in a cell of a fleet |
-| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals again that were open when Windows restarted or you signed out |
+| `daifuku restore [--dry-run] [--forget]` | open the spawned terminals again that were open when Windows restarted, you signed out or Windows Terminal ended, and those closed with their fleet or by `stop-agents` |
 | `daifuku label <window> [label]` | give an agent's terminal a label |
 | `daifuku wait <window or label> [--until done]` | wait until an agent stops working, or reaches one state |
 | `daifuku task [release <id>]` | each backlog's open tasks and who has which, or take one back |
@@ -174,13 +195,15 @@ once Claude Code reports its prompt idle, about a minute later.
 | `daifuku uninstall [--purge]` | remove it again |
 | `daifuku uninstall --dry-run [--purge]` | list what uninstall would remove |
 
-The commands that talk to the daemon, `open` to `stop`, work from your own
-terminals. With `"elevated": true` the daemon answers only elevated
+The commands that talk to the daemon, `open` to `stop` but for `status-line`,
+`group` and `heavy`, work from your own terminals. With `"elevated": true`
+the daemon answers only elevated
 processes, so they need an administrator terminal: from an ordinary one they
 stop with an error that names the command to run, except `status`, which
 says what it can tell without the daemon: installed or not, the daemon
 process, the logon task and the config. `doctor`, `config validate`, `schema`,
-`config --path` and the dry runs work from any terminal. The hotkeys work
+`config --path` and the dry runs of `install` and `uninstall` work from any
+terminal. The hotkeys work
 from anywhere while the daemon runs. Without `"elevated": true` it does not
 start with Windows: after you sign in, the first `daifuku open`, or the first
 event of an agent, starts it, and the keys work from then on.
@@ -213,8 +236,9 @@ daifuku status --json
 
 `wait` returns when the agent's next turn ends, with the state it ended in.
 After Windows restarts, you signed out or Windows Terminal itself ended,
-`daifuku restore` opens the spawned terminals that were open again, each
-resuming its session in its own folder.
+`daifuku restore` opens the spawned terminals that were open again, and
+those closed with their fleet or by `stop-agents`, each resuming its session
+in its own folder.
 
 A lead with a crew: with a fleet `crew` of three stacked on the right half,
 `--cell` puts each spawned terminal in the next free cell of its grid, where

@@ -40,10 +40,108 @@ pub const MAX_FLEET: u32 = 16;
 /// milliseconds.
 pub const SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
+/// How long the daemon may take over one command: the config's largest
+/// opening, a fleet with the fleets its `with` names, each terminal taking its
+/// whole [`SHOW_TIMEOUT`], and never less than one fleet of [`MAX_FLEET`].
+#[must_use]
+pub fn run_limit(config: &Config) -> std::time::Duration {
+    allow_for(largest_opening(config))
+}
+
+/// How long doctor waits for a busy daemon before it calls it stuck:
+/// [`run_limit`], and the fleets keys pressed meanwhile open after it.
+#[must_use]
+pub fn busy_limit(config: &Config) -> std::time::Duration {
+    let every = config
+        .fleets
+        .iter()
+        .fold(0, |all: u32, f| all.saturating_add(f.count));
+    allow_for(every.max(largest_opening(config)))
+}
+
+/// The most terminals one opening starts: a fleet and the fleets its `with`
+/// names, whose own `with` is not followed.
+fn largest_opening(config: &Config) -> u32 {
+    config
+        .fleets
+        .iter()
+        .map(|fleet| {
+            fleet
+                .with
+                .iter()
+                .filter_map(|name| config.fleet(name))
+                .fold(fleet.count, |all, f| all.saturating_add(f.count))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Time for `terminals`, each taking its whole [`SHOW_TIMEOUT`], never fewer
+/// than [`MAX_FLEET`], and half a minute more.
+fn allow_for(terminals: u32) -> std::time::Duration {
+    SHOW_TIMEOUT
+        .saturating_mul(terminals.max(MAX_FLEET))
+        .saturating_add(std::time::Duration::from_secs(30))
+}
+
+/// Opens each of `fleets` in order with `open`, which says whether a terminal
+/// of that fleet did not show in time. The ones after such a one are opened
+/// held, starting no terminal, as its window may still come and would be
+/// taken for one they start. Returns the index of the late fleet.
+pub fn open_until_late<T>(fleets: &[T], mut open: impl FnMut(&T, bool) -> bool) -> Option<usize> {
+    let mut late = None;
+    for (i, fleet) in fleets.iter().enumerate() {
+        if open(fleet, late.is_some()) && late.is_none() {
+            late = Some(i);
+        }
+    }
+    late
+}
+
+/// What to say when fleet `late` has a terminal that did not show in time,
+/// so the fleets `left` after it did not open.
+#[must_use]
+pub fn left_unopened(late: &str, left: &[&str]) -> String {
+    format!(
+        "a terminal of {late} may still show, so {} did not open",
+        left.join(", ")
+    )
+}
+
 /// How `"elevated": true` takes effect once it stands in a config its user
 /// may write: any program of theirs could have put it there, so one install
 /// locks the file and only the next trusts it.
 pub const TWO_INSTALLS: &str = "run `daifuku install` twice from an administrator terminal: the first locks the config, the second, once you have looked through it, starts the elevated daemon";
+
+/// Whether the daemon runs elevated, as its answer to doctor tells: its
+/// status's `elevated` when it gave one, or whether Windows `refused` the
+/// pipe. `terminal` is whether doctor runs elevated: an elevated daemon
+/// refuses a terminal that is not. `None` when the answer does not tell.
+#[must_use]
+pub fn daemon_elevated(status: Option<bool>, refused: bool, terminal: bool) -> Option<bool> {
+    status.or((refused && !terminal).then_some(true))
+}
+
+/// Whether the daemon runs with the rights the config asks for, `asked`
+/// when the config reads, from its answer as [`daemon_elevated`] takes it.
+/// `None` when that is not known: a daemon keeps the last config that read.
+#[must_use]
+pub fn rights_as_asked(
+    asked: Option<bool>,
+    status: Option<bool>,
+    refused: bool,
+    terminal: bool,
+) -> Option<bool> {
+    Some(asked? == daemon_elevated(status, refused, terminal)?)
+}
+
+/// Whether the logs doctor names are an elevated daemon's: those of the
+/// daemon that runs when its answer tells, as [`daemon_elevated`] takes it,
+/// and otherwise of the one the config asks for, `wants`.
+#[must_use]
+pub fn logs_elevated(wants: bool, status: Option<bool>, refused: bool, terminal: bool) -> bool {
+    daemon_elevated(status, refused, terminal).unwrap_or(wants)
+}
 
 /// The whole config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -111,6 +209,7 @@ pub struct Account {
     /// terminals turn the warning colour until the window resets. Needs
     /// `daifuku status-line` in Claude Code's status line.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 100))]
     pub warn: Option<u8>,
     /// When its fleets get no more tasks from their backlog: the first rule
     /// that holds for a window, in the order written, says how much of it
@@ -128,6 +227,7 @@ pub struct Account {
 pub struct StopAt {
     /// No task is handed out once this share of the window is used, in
     /// percent, 1 to 100.
+    #[schemars(range(min = 1, max = 100))]
     pub share: u8,
     /// The window it is for, `five_hour` or `seven_day`. Left out, both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +242,7 @@ pub struct StopAt {
     pub hours: Option<String>,
     /// It holds only in this many minutes before the window resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 10_080))]
     pub last_minutes: Option<u32>,
 }
 
@@ -282,9 +383,11 @@ pub struct Border {
     pub enabled: bool,
     /// Thickness in physical pixels, 1 to 64; 0, which earlier versions took,
     /// draws as 1. `enabled: false` draws none.
+    #[schemars(range(min = 0, max = 64))]
     pub width: i32,
     /// How far outside the visible frame the border sits, -64 to 64 pixels;
     /// negative overlaps the window's own edge.
+    #[schemars(range(min = -64, max = 64))]
     pub offset: i32,
     /// The colours, as a set. `catppuccin` by default; `colorblind` is the
     /// Okabe-Ito palette, which stays distinct for every common kind of
@@ -476,6 +579,7 @@ pub struct Fleet {
     /// The name `daifuku open <name>` takes. Unique.
     pub name: String,
     /// How many terminals, 1 to 16.
+    #[schemars(range(min = 1, max = MAX_FLEET))]
     pub count: u32,
     /// Which monitor the fleet goes on.
     pub monitor: MonitorPick,
@@ -1062,6 +1166,23 @@ pub enum ConfigError {
         one_line(.0)
     )]
     ResumeWithoutCommand(String),
+    /// A path in which a single backslash was read with the letter after it:
+    /// `\t` in `C:\temp` is a tab.
+    #[error(
+        "{}: `{key}` has a single backslash{}, but a backslash must be written twice, as in \"C:\\\\work\"",
+        one_line(.place),
+        .line.map_or_else(String::new, |n| format!(" on line {n}"))
+    )]
+    SingleBackslash {
+        /// The fleet or account.
+        place: String,
+        /// The key the path is under.
+        key: &'static str,
+        /// What was read, with the tab or the like in it.
+        value: String,
+        /// The line of the file it is in, from 1.
+        line: Option<usize>,
+    },
     /// A hotkey that does not parse.
     #[error("hotkey `{}`: {}", one_line(.text), one_line(.reason))]
     Hotkey {
@@ -1320,6 +1441,47 @@ fn plain_value(got: &str) -> String {
 
 object_only!(Account, StopAt, Border, OwnColours, Hotkeys, Fleet);
 
+/// Whether `path` holds a character no Windows path can, which JSON makes of
+/// a single backslash before b, f, n, r or t.
+fn single_backslash(path: &Path) -> bool {
+    path.to_string_lossy().chars().any(|c| c < ' ')
+}
+
+/// The text of `path`, empty for none.
+fn written(path: Option<&Path>) -> String {
+    path.map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+}
+
+/// The line of `text`, from 1, on which `key` has `value`.
+fn line_of(text: &str, key: &str, value: &str) -> Option<usize> {
+    let quoted = format!("\"{key}\"");
+    text.match_indices(&quoted).find_map(|(at, _)| {
+        let rest = text[at + quoted.len()..].trim_start().strip_prefix(':')?;
+        let read = serde_json::Deserializer::from_str(rest)
+            .into_iter::<String>()
+            .next()?
+            .ok()?;
+        let start = text.len() - rest.trim_start().len();
+        (read == value).then(|| text[..start].matches('\n').count() + 1)
+    })
+}
+
+/// Whether a path in `command` was pasted with single backslashes. A tab or
+/// line break may be meant in a command, but not right after a drive, where
+/// every pasted path that JSON takes has one: `C:\tools`, never `C:\src`.
+/// With three lines or more a line break there is meant too: `D:` changes the drive.
+fn single_backslash_after_drive(command: &str) -> bool {
+    let chars: Vec<char> = std::iter::once(' ').chain(command.chars()).collect();
+    let lines = command.lines().count();
+    chars.windows(4).any(|w| {
+        matches!(w, [before, drive, ':', after]
+            if !before.is_alphanumeric()
+                && drive.is_ascii_alphabetic()
+                && *after < ' '
+                && (lines < 3 || !matches!(after, '\n' | '\r')))
+    })
+}
+
 /// Reads `accounts`, refusing a name written twice, which a map would keep only the last of.
 fn unique_accounts<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -1386,7 +1548,17 @@ impl Config {
                 .map_err(|e| ConfigError::Parse(plain_json_error(&e)))?
                 .0
         };
-        config.validate()?;
+        config.validate().map_err(|e| match e {
+            ConfigError::SingleBackslash {
+                place, key, value, ..
+            } => ConfigError::SingleBackslash {
+                line: line_of(text, key, &value),
+                place,
+                key,
+                value,
+            },
+            other => other,
+        })?;
         Ok(config)
     }
 
@@ -1449,6 +1621,28 @@ impl Config {
                 return Err(ConfigError::Area {
                     name: fleet.name.clone(),
                     reason,
+                });
+            }
+            for (key, path) in [("directory", &fleet.directory), ("backlog", &fleet.backlog)] {
+                if path.as_deref().is_some_and(single_backslash) {
+                    return Err(ConfigError::SingleBackslash {
+                        place: format!("fleet `{}`", fleet.name),
+                        key,
+                        value: written(path.as_deref()),
+                        line: None,
+                    });
+                }
+            }
+            if fleet
+                .command
+                .as_deref()
+                .is_some_and(single_backslash_after_drive)
+            {
+                return Err(ConfigError::SingleBackslash {
+                    place: format!("fleet `{}`", fleet.name),
+                    key: "command",
+                    value: fleet.command.clone().unwrap_or_default(),
+                    line: None,
                 });
             }
             if fleet.backlog.as_deref().is_some_and(|b| !b.is_absolute()) {
@@ -1544,6 +1738,16 @@ impl Config {
                     });
                 }
             }
+            for (key, path) in [("claude", &account.claude), ("codex", &account.codex)] {
+                if path.as_deref().is_some_and(single_backslash) {
+                    return Err(ConfigError::SingleBackslash {
+                        place: format!("account `{name}`"),
+                        key,
+                        value: written(path.as_deref()),
+                        line: None,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1625,6 +1829,107 @@ pub fn folder_key(folder: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fleet of an opening of `n`, with the one at `late` late: each
+    /// one opened, in order, whether held, and which one is named late.
+    fn opening(n: usize, late: Option<usize>) -> (Vec<(usize, bool)>, Option<usize>) {
+        let fleets: Vec<usize> = (0..n).collect();
+        let mut opened = Vec::new();
+        let said = open_until_late(&fleets, |&f, held| {
+            opened.push((f, held));
+            !held && Some(f) == late
+        });
+        (opened, said)
+    }
+
+    #[test]
+    fn nothing_starts_after_a_fleet_whose_terminal_was_late() {
+        for n in 1..=4 {
+            for late in 0..n {
+                let (opened, said) = opening(n, Some(late));
+                let want: Vec<(usize, bool)> = (0..n).map(|f| (f, f > late)).collect();
+                assert_eq!(opened, want, "{n} fleets, {late} late");
+                assert_eq!(said, Some(late));
+            }
+            let (opened, said) = opening(n, None);
+            assert_eq!(opened, (0..n).map(|f| (f, false)).collect::<Vec<_>>());
+            assert_eq!(said, None);
+        }
+    }
+
+    #[test]
+    fn the_daemon_rights_are_checked_from_either_terminal_and_only_against_a_config_that_reads() {
+        for asked in [None, Some(false), Some(true)] {
+            for daemon in [false, true] {
+                for terminal in [false, true] {
+                    // An elevated daemon refuses a terminal that is not.
+                    let refused = daemon && !terminal;
+                    let status = (!refused).then_some(daemon);
+                    let said = rights_as_asked(asked, status, refused, terminal);
+                    let want = asked.map(|a| a == daemon);
+                    assert_eq!(
+                        said, want,
+                        "asked {asked:?}, daemon {daemon}, terminal {terminal}"
+                    );
+                }
+            }
+        }
+        // No answer, or from an administrator terminal a pipe that is someone else's.
+        for (refused, terminal) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(rights_as_asked(Some(false), None, refused, terminal), None);
+            assert_eq!(daemon_elevated(None, refused, terminal), None);
+        }
+    }
+
+    #[test]
+    fn doctor_names_the_logs_of_the_daemon_that_runs() {
+        for wants in [false, true] {
+            for daemon in [false, true] {
+                for terminal in [false, true] {
+                    let refused = daemon && !terminal;
+                    let status = (!refused).then_some(daemon);
+                    assert_eq!(
+                        logs_elevated(wants, status, refused, terminal),
+                        daemon,
+                        "wants {wants}, daemon {daemon}, terminal {terminal}"
+                    );
+                }
+            }
+            // No answer that tells: the daemon the config asks for.
+            assert_eq!(logs_elevated(wants, None, false, false), wants);
+            assert_eq!(logs_elevated(wants, None, true, true), wants);
+        }
+    }
+
+    #[test]
+    fn the_limits_allow_for_the_largest_opening_and_the_keys_behind_it() {
+        let show = |terminals: u32| SHOW_TIMEOUT * terminals;
+        let one = Config::from_json(r#"{"fleets":[{"name":"crew","count":2}]}"#).unwrap();
+        // Never less than one full fleet, as before.
+        assert!(run_limit(&one) > show(MAX_FLEET));
+        assert!(busy_limit(&one) >= run_limit(&one));
+        let three = Config::from_json(
+            r#"{"fleets":[
+                {"name":"crew","count":16,"hotkey":null},
+                {"name":"site","count":16,"hotkey":null},
+                {"name":"lead","count":16,"with":["crew","site"]},
+                {"name":"solo","count":16,"hotkey":"ctrl + alt + 9"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(run_limit(&three) > show(48), "{:?}", run_limit(&three));
+        // A key for `solo` pressed while `lead` opens waits behind it.
+        assert!(busy_limit(&three) > show(64), "{:?}", busy_limit(&three));
+        assert!(busy_limit(&three) >= run_limit(&three));
+    }
+
+    #[test]
+    fn the_late_fleet_and_the_ones_left_are_named() {
+        assert_eq!(
+            left_unopened("crew", &["lead", "site"]),
+            "a terminal of crew may still show, so lead, site did not open"
+        );
+    }
 
     #[test]
     fn a_folder_with_a_letter_outside_ascii_is_one_folder_in_either_case() {
@@ -1928,6 +2233,105 @@ mod tests {
             ] {
                 assert!(!message.contains(tell), "{text}: {message}");
             }
+        }
+    }
+
+    #[test]
+    fn a_path_pasted_with_single_backslashes_is_refused_whatever_comes_after_them() {
+        let read = |path: &str| {
+            Config::from_json(&format!(
+                r#"{{"fleets":[{{"name":"agents","directory":"{path}"}}]}}"#
+            ))
+        };
+        for path in [
+            r"C:\\src\\app",
+            r"C:\\temp\\new",
+            "C:/temp/new",
+            r"C:\\src\\Zürich",
+        ] {
+            assert!(read(path).is_ok(), "{path}");
+        }
+        // The first is no JSON, the others are, with a tab or the like inside.
+        for path in [
+            r"C:\src\app",
+            r"C:\temp",
+            r"C:\repos\trading",
+            r"D:\bot",
+            r"C:\new\front",
+        ] {
+            let message = read(path).unwrap_err().to_string();
+            assert!(
+                message.contains("a backslash must be written twice"),
+                "{message}"
+            );
+        }
+        let backlog = r#"{"fleets":[{"name":"a","backlog":"C:\temp\\TASKS.md"}]}"#;
+        let account = if cfg!(windows) {
+            r#"{"accounts":{"work":{"claude":"C:\\Users\\me\new"}}}"#
+        } else {
+            r#"{"accounts":{"work":{"claude":"/home/me\new"}}}"#
+        };
+        for (text, place) in [
+            (backlog, "fleet `a`: `backlog`"),
+            (account, "account `work`: `claude`"),
+        ] {
+            let message = Config::from_json(text).unwrap_err().to_string();
+            assert!(message.starts_with(place), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_single_backslash_is_refused_with_its_line() {
+        let text = concat!(
+            "{\r\n  \"fleets\": [\r\n",
+            r#"    { "name": "a", "directory": "C:\\work" },"#,
+            "\r\n    {\r\n      \"name\": \"b\",\r\n",
+            r#"      "directory": "C:\temp""#,
+            "\r\n    }\r\n  ]\r\n}"
+        );
+        assert_eq!(
+            Config::from_json(text).unwrap_err().to_string(),
+            r#"fleet `b`: `directory` has a single backslash on line 6, but a backslash must be written twice, as in "C:\\work""#
+        );
+        let command = "{\"fleets\":[\n{\"name\":\"a\",\n\"command\":\n\"C:\\tools\\\\new.bat\"}]}";
+        let message = Config::from_json(command).unwrap_err().to_string();
+        assert!(
+            message.starts_with("fleet `a`: `command` has a single backslash on line 4"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_command_with_a_path_pasted_with_single_backslashes_is_refused() {
+        let read = |command: &str| {
+            Config::from_json(&format!(
+                r#"{{"fleets":[{{"name":"agents","command":"{command}"}}]}}"#
+            ))
+        };
+        for command in [
+            r"C:\tools\new.bat",
+            r"& 'C:\tools\new.bat'",
+            r"claude --add-dir D:\bot",
+            r"claude --add-dir=c:\new\front",
+        ] {
+            let message = read(command).unwrap_err().to_string();
+            assert!(
+                message.starts_with("fleet `agents`: `command`"),
+                "{message}"
+            );
+        }
+        for command in [
+            r"C:\\tools\\new.bat",
+            "C:/tools/new.bat",
+            r"cd web\nclaude",
+            r"D:\ncd bot\nclaude",
+            r"D:\r\ncd bot\r\nclaude",
+            r"claude\t--continue",
+            r"claude 'Do this:\n1. test'",
+            r"$env:\tX",
+            r"claude agent-{n}",
+        ] {
+            assert!(read(command).is_ok(), "{command}");
         }
     }
 
@@ -2806,6 +3210,42 @@ mod tests {
         for key in ["gaps", "border", "hotkeys", "fleets", "accounts"] {
             assert!(schema["properties"][key].is_object(), "{key}");
         }
+    }
+
+    #[test]
+    fn the_schema_bounds_each_number_as_the_loader_does() {
+        let schema: serde_json::Value = serde_json::from_str(&Config::schema()).unwrap();
+        let bounds = |def: &str, key: &str| {
+            let p = &schema["$defs"][def]["properties"][key];
+            (p["minimum"].as_i64(), p["maximum"].as_i64())
+        };
+        assert_eq!(
+            bounds("Fleet", "count"),
+            (Some(1), Some(i64::from(MAX_FLEET)))
+        );
+        assert_eq!(bounds("Account", "warn"), (Some(1), Some(100)));
+        assert_eq!(bounds("StopAt", "share"), (Some(1), Some(100)));
+        assert_eq!(bounds("StopAt", "last_minutes"), (Some(1), Some(10_080)));
+        assert_eq!(bounds("Gaps", "outer"), (Some(0), Some(1000)));
+        assert_eq!(bounds("Gaps", "inner"), (Some(0), Some(1000)));
+        assert_eq!(bounds("Border", "width"), (Some(0), Some(64)));
+        assert_eq!(bounds("Border", "offset"), (Some(-64), Some(64)));
+        let fleet = |key: &str, n: i64| {
+            Config::from_json(&format!(r#"{{"fleets":[{{"name":"a","{key}":{n}}}]}}"#)).is_ok()
+        };
+        assert!(
+            !fleet("count", 0) && fleet("count", 1) && fleet("count", 16) && !fleet("count", 17)
+        );
+        let top = |key: &str, inner: &str| {
+            Config::from_json(&format!(r#"{{"{key}":{{{inner}}}}}"#)).is_ok()
+        };
+        assert!(top("gaps", r#""outer":0,"inner":1000"#) && !top("gaps", r#""outer":-1"#));
+        assert!(!top("gaps", r#""inner":1001"#));
+        assert!(
+            top("border", r#""width":0,"offset":-64"#)
+                && top("border", r#""width":64,"offset":64"#)
+        );
+        assert!(!top("border", r#""width":65"#) && !top("border", r#""offset":-65"#));
     }
 
     // Windows only, as the tests that call it: off Windows it is never used.

@@ -62,9 +62,13 @@ in an administrator terminal. `status` is the exception: turned away there,
 it prints the local status instead, with exit code 0. `open` fails with code
 `daemon` when it started fewer terminals than the fleet has, and `close`
 when one is still open after the wait; the message counts them.
+`stop-agents` exits with 1 when a terminal is still open after it, and
+`restore` when a peer did not open, short of one whose session runs
+already; both print their report all the same.
 `daifuku doctor --json` works from any terminal and says whether the daemon
 runs. While the daemon is busy with another command it can take almost four
-minutes to print its report; it says so on standard error as the wait begins.
+minutes to print its report, more when the config's fleets have over 16
+terminals in all; it says so on standard error as the wait begins.
 
 ### `status`
 
@@ -203,7 +207,7 @@ first task does not count. `stopped` is anything but working now; `done`,
 reached, `"exited"` when the agent ended and its terminal stayed open, or
 `"closed"` when the terminal closed. `label` and `session_id` are left out
 when the terminal has none, and always with `exited` and `closed`. Past `--timeout`, an hour by default, it fails with
-`timeout`; a name no terminal has fails at once with `daemon`.
+`timeout`; a name no terminal has, or a label two terminals share, fails at once with `daemon`.
 
 ### `restore`
 
@@ -219,7 +223,7 @@ when the terminal has none, and always with `exited` and `closed`. Past `--timeo
 
 | Field | Type | |
 |---|---|---|
-| `peers` | array of objects | Every peer from before Windows restarted that has a session to resume. Empty when there is none. |
+| `peers` | array of objects | Every terminal kept for `restore` that has a session to resume: the spawned ones open when Windows last stopped, you signed out or Windows Terminal itself ended, and those closed with their fleet or by `stop-agents`. Empty when there is none. |
 | `peers[].label` | string | Its label; left out when it has none. |
 | `peers[].directory` | string | The folder it works in. |
 | `peers[].session_id` | string | The session it resumes, the last one seen in its terminal. |
@@ -307,8 +311,9 @@ terminal ([configuration](configuration.md)).
 | `fleets[].tasks[].title` | string | The rest of its heading's first part. |
 | `fleets[].tasks[].status` | string | Its `status:` field. |
 | `fleets[].tasks[].handed_to` | object | Who has it; left out when nobody does. `window` and `label` are the terminal and its label, left out once it closed; `session_id` is the session it went to, and `age_seconds` how long ago, left out when that was before Windows last started. |
+| `fleets[].tasks[].taken` | boolean | `true` when a folder of its id in `claims` beside the backlog says someone took it by hand, so it does not go out; left out otherwise. |
 | `fleets[].next` | string | The task that goes out next; left out when there is none. |
-| `fleets[].stopped` | string | Why no task goes out now, as the account's `stop_at` says, such as `5h 80%, stops at 75%`; left out while tasks go out. |
+| `fleets[].stopped` | string | Why no task goes out now, as the account's `stop_at` says, such as `5h 80%, stops at 75%`, or because 256 tasks are out already, the most at once; left out while tasks go out. |
 | `fleets[].repeated` | string array | Task ids the backlog gives to more than one task. Only the first task with each id ever goes out; left out when there are none. |
 
 ### `events`
@@ -355,7 +360,10 @@ tells nothing.
 With `--follow`, each line is one of `events[]` as it comes, starting from
 now, or after `--after` when it is given. It asks the daemon every two
 seconds, and when a new daemon answered since, it prints all of that one's
-events. When the daemon cannot be asked, it prints the error and exits.
+events, as it does when the first daemon to answer has a latest number below
+`--after`; one already past it cannot be told from the old one. When the
+daemon cannot be asked, it prints the error and exits, but it waits out an
+install or uninstall that runs.
 
 ### `status` from a terminal that is not elevated, when the daemon does not answer it
 

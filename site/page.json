@@ -142,14 +142,15 @@
     "code": "{\n  \"fleets\": [\n    { \"name\": \"agents\", \"count\": 6, \"monitor\": \"portrait\", \"directory\": \"C:\\\\src\\\\app\" },\n    {\n      \"name\": \"site\",\n      \"count\": 4,\n      \"monitor\": \"primary\",\n      \"directory\": \"C:\\\\src\\\\site\",\n      \"hotkey\": \"ctrl + alt + w\"\n    }\n  ]\n}"
   },
   "new": {
-    "version": "0.4.9",
+    "version": "0.4.10",
     "items": [
-      "Install and uninstall change nothing while Daifuku is busy opening a fleet, and say to try again.",
-      "<code>daifuku doctor</code> no longer calls a daemon stuck that is still opening a large fleet.",
-      "An agent whose terminal was closed no longer comes back in the fleet when its last report arrives late.",
-      "While the config has a mistake, an agent that finishes still gets its next task from the backlog.",
-      "An account name written twice in the config is refused.",
-      "When a step of the install fails, the message names the file and the reason."
+      "A path in the config with single backslashes is refused, with how to write it. An update stops before it changes anything until the path is mended.",
+      "Install says to give your fleet a folder first, and a new config has the empty <code>directory</code> in it.",
+      "After an update, terminals keep their labels and the warning colour of their account.",
+      "<code>daifuku wait</code> and <code>daifuku events --follow</code> go on through an update.",
+      "<code>daifuku status</code> shows each agent's label, its account and when that is past its warning.",
+      "<code>daifuku heavy -- npm test</code> finds <code>npm.cmd</code> by its bare name.",
+      "Opening several large fleets at once no longer ends with \"did not answer in time\"."
     ]
   },
   "requirements": [
@@ -196,6 +197,7 @@
       "steps": [
         "Download daifuku.exe.",
         "Double-click it, press Enter and allow it.",
+        "In a new terminal, run <code>daifuku config</code> and write your project's folder after <code>directory</code>, every backslash twice: <code>\"C:\\\\src\\\\app\"</code>. Save the file.",
         "Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet. After Windows restarts, run <code>daifuku open</code> once; the keys work from then on."
       ]
     },

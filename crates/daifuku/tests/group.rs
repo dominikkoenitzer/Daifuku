@@ -101,6 +101,31 @@ fn the_exit_code_comes_back() {
 }
 
 #[test]
+fn a_script_on_path_runs_by_its_bare_name_as_in_the_terminal() {
+    let dir = std::env::temp_dir().join(format!("daifuku-group-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("made-up-tool.cmd"),
+        "@echo off\r\necho [%~1] [%~2]\r\nexit /b 5\r\n",
+    )
+    .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = daifuku()
+        .args(["heavy", "--", "made-up-tool", "two words", "test"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(said.trim(), "[two words] [test]", "{out:?}");
+}
+
+#[test]
 fn what_the_program_leaves_running_ends_with_it() {
     let line = "$p = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; [Console]::Out.Write($p.Id)";
     let pid = powershell_in(&["group"], line);

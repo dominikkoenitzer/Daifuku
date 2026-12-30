@@ -334,8 +334,16 @@ impl Queue {
     }
 
     /// The first open task of the backlog at `path` that nobody has: not
-    /// handed out and not taken by hand.
+    /// handed out and not taken by hand. None while [`MAX_CLAIMS`] are out.
     pub fn next<'a>(&self, path: &Path, backlog: &'a Backlog) -> Option<&'a Task> {
+        if self.full() {
+            return None;
+        }
+        self.first_open(path, backlog)
+    }
+
+    /// The same task, also while [`MAX_CLAIMS`] are out.
+    pub fn first_open<'a>(&self, path: &Path, backlog: &'a Backlog) -> Option<&'a Task> {
         // Claims are kept by id, so only the first task of an id goes out.
         let mut seen = std::collections::HashSet::new();
         backlog
@@ -346,9 +354,14 @@ impl Queue {
             .find(|t| !backlog.taken.contains(&t.id) && !self.claims_in(path).any(|c| c.id == t.id))
     }
 
+    /// Whether [`MAX_CLAIMS`] are out already, so no more go out.
+    pub fn full(&self) -> bool {
+        self.claims.len() >= MAX_CLAIMS
+    }
+
     /// Hands a task out. False when [`MAX_CLAIMS`] are out already.
     pub fn claim(&mut self, claim: Claim) -> bool {
-        if self.claims.len() >= MAX_CLAIMS {
+        if self.full() {
             return false;
         }
         self.claims.push(claim);
@@ -929,6 +942,20 @@ mod tests {
             assert!(q.claim(claim(&format!("T{i}"), 1, "s")));
         }
         assert!(!q.claim(claim("X", 1, "s")));
+    }
+
+    #[test]
+    fn with_the_cap_out_no_task_is_next() {
+        let mut q = Queue::default();
+        for i in 0..MAX_CLAIMS {
+            assert!(q.claim(Claim {
+                backlog: PathBuf::from(r"C:\other\BACKLOG.md"),
+                ..claim(&format!("T{i}"), 1, "s")
+            }));
+        }
+        assert!(q.next(Path::new(FILE), &backlog(TEXT)).is_none());
+        assert!(q.release(Path::new(r"C:\other\BACKLOG.md"), "T0") == 1);
+        assert!(q.next(Path::new(FILE), &backlog(TEXT)).is_some());
     }
 
     #[test]

@@ -39,8 +39,10 @@ const EMPTY_CELL_COST: f64 = 0.25;
 pub struct Gaps {
     /// Margin between the outermost terminals and the edge of the area the
     /// fleet fills.
+    #[schemars(range(min = 0, max = 1000))]
     pub outer: i32,
     /// Space between two neighbouring terminals.
+    #[schemars(range(min = 0, max = 1000))]
     pub inner: i32,
 }
 
