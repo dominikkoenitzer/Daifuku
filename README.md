@@ -181,7 +181,8 @@ processes, so they need an administrator terminal: from an ordinary one they
 stop with an error that names the command to run, except `status`, which
 says what it can tell without the daemon: installed or not, the daemon
 process, the logon task and the config. `doctor`, `config validate`, `schema`,
-`config --path` and the dry runs work from any terminal. The hotkeys work
+`config --path` and the dry runs of `install` and `uninstall` work from any
+terminal. The hotkeys work
 from anywhere while the daemon runs. Without `"elevated": true` it does not
 start with Windows: after you sign in, the first `daifuku open`, or the first
 event of an agent, starts it, and the keys work from then on.

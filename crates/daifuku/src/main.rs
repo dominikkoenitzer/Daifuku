@@ -3693,6 +3693,34 @@ mod tests {
         assert_eq!(range, daemon_commands());
     }
 
+    /// The README names the dry runs that work from any terminal, which are
+    /// not those of a command an elevated daemon turns away.
+    #[test]
+    fn the_readme_names_the_dry_runs_that_work_from_any_terminal() {
+        let one_line = include_str!("../../../README.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sentence = one_line
+            .split(". ")
+            .find(|s| s.starts_with("`doctor`") && s.ends_with("work from any terminal"))
+            .expect("README.md says what works from any terminal");
+        let daemon = daemon_commands();
+        let cli = Cli::command();
+        for c in cli.get_subcommands().filter(|c| !c.is_hide_set()) {
+            if !c.get_arguments().any(|a| a.get_long() == Some("dry-run")) {
+                continue;
+            }
+            let name = c.get_name();
+            let named = sentence.contains(&format!("`{name}`"));
+            assert_eq!(
+                named,
+                !daemon.contains(name),
+                "README.md: {sentence}; {name} --dry-run"
+            );
+        }
+    }
+
     #[test]
     fn only_a_console_of_its_own_with_a_keyboard_offers_to_install() {
         assert_eq!(bare(true, true, false), Bare::Offer { elevate: true });
