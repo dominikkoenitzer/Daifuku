@@ -35,6 +35,11 @@ pub const SITE: &str = "https://portfolio-izanagi.vercel.app/get/daifuku";
 /// read, on any monitor sold today.
 pub const MAX_FLEET: u32 = 16;
 
+/// How long Windows Terminal gets to show a window. A cold start of the first
+/// window on a busy machine is the slow case; later ones take a few hundred
+/// milliseconds.
+pub const SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
 /// How `"elevated": true` takes effect once it stands in a config its user
 /// may write: any program of theirs could have put it there, so one install
 /// locks the file and only the next trusts it.
@@ -57,7 +62,10 @@ pub struct Config {
     pub fleets: Vec<Fleet>,
     /// Accounts the agents sign in with, by a name of your own, for fleets
     /// that should not all run on the one in your profile.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "unique_accounts"
+    )]
     pub accounts: BTreeMap<String, Account>,
     /// Play Windows' Asterisk sound when an agent starts waiting for you,
     /// for when you are not looking at the screen.
@@ -1311,6 +1319,36 @@ fn plain_value(got: &str) -> String {
 }
 
 object_only!(Account, StopAt, Border, OwnColours, Hotkeys, Fleet);
+
+/// Reads `accounts`, refusing a name written twice, which a map would keep only the last of.
+fn unique_accounts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Account>, D::Error> {
+    struct Accounts;
+    impl<'de> serde::de::Visitor<'de> for Accounts {
+        type Value = BTreeMap<String, Account>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a map")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut accounts = BTreeMap::new();
+            while let Some((name, account)) = map.next_entry::<String, Account>()? {
+                if accounts.contains_key(&name) {
+                    return Err(serde::de::Error::custom(format!(
+                        "account `{}`: two accounts have this name",
+                        one_line(&name)
+                    )));
+                }
+                accounts.insert(name, account);
+            }
+            Ok(accounts)
+        }
+    }
+    deserializer.deserialize_map(Accounts)
+}
 
 /// A config's top level, an object only: a derived struct reads `[]` as the default config.
 struct TopLevel(Config);
@@ -2686,6 +2724,27 @@ mod tests {
                 name: "crew".into(),
                 account: "work".into()
             })
+        );
+    }
+
+    #[test]
+    fn an_account_name_written_twice_is_refused_not_read_as_the_last() {
+        let (a, b) = if cfg!(windows) {
+            (r"C:\\a", r"C:\\b")
+        } else {
+            ("/a", "/b")
+        };
+        let once = format!(
+            r#"{{"accounts":{{"work":{{"claude":"{a}","warn":80}},"home":{{"claude":"{b}"}}}}}}"#
+        );
+        assert!(Config::from_json(&once).is_ok());
+        let twice = format!(
+            r#"{{"accounts":{{"work":{{"claude":"{a}","warn":80}},"work":{{"claude":"{b}"}}}}}}"#
+        );
+        let got = Config::from_json(&twice);
+        assert!(
+            matches!(&got, Err(e) if e.to_string().contains("account `work`: two accounts have this name at line 1")),
+            "{got:?}"
         );
     }
 

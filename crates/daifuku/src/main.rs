@@ -949,7 +949,14 @@ fn dry_run_cmd(plan: anyhow::Result<output::Plan>, json: bool) -> ExitCode {
 fn doctor_cmd(json: bool) -> ExitCode {
     let ok = if json {
         let mut report = output::DoctorReport::new();
-        install::doctor(&mut |f| report.add(f));
+        install::doctor(&mut |f| {
+            if let output::Finding::Note(note) = &f
+                && note.starts_with(install::BUSY_NOTE)
+            {
+                eprintln!("{note}");
+            }
+            report.add(f);
+        });
         output::print_json(&report);
         report.ok
     } else {
@@ -1140,10 +1147,20 @@ fn hook(ask: bool) {
 const HOOK_ANSWER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a fleet in the config works a backlog. The config is readable by
-/// every user; an unreadable one has none.
+/// every user.
 #[cfg(windows)]
 fn backlog_in_config() -> bool {
-    install::config_on_disk().is_ok_and(|c| c.fleets.iter().any(|f| f.backlog.is_some()))
+    may_work_a_backlog(&install::config_on_disk())
+}
+
+/// Whether the config on disk, as it read, may have a fleet working a backlog. One that does
+/// not read may: the daemon keeps the last good one in use, backlog and all.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn may_work_a_backlog(config: &Result<daifuku_core::config::Config, String>) -> bool {
+    match config {
+        Ok(c) => c.fleets.iter().any(|f| f.backlog.is_some()),
+        Err(_) => true,
+    }
 }
 
 /// What a `Stop` hook prints for the agent to go on with `task` instead of
@@ -1472,8 +1489,19 @@ fn answer(reply: &str, request: &Request, json: bool) -> ExitCode {
             print!("{}", events_text(&events));
             ExitCode::SUCCESS
         }
-        Ok(Response::Error { message }) => fail(ErrorCode::Daemon, &message),
+        Ok(Response::Error { message }) => fail(reply_error_code(&message), &message),
         Err(message) => fail(ErrorCode::Ipc, &message),
+    }
+}
+
+/// The error code for the daemon's error `message`: one it did not take up in
+/// time was busy, which a script asks again, as `status` says.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reply_error_code(message: &str) -> ErrorCode {
+    if message == daifuku_core::protocol::WAS_BUSY {
+        ErrorCode::Ipc
+    } else {
+        ErrorCode::Daemon
     }
 }
 
@@ -2107,7 +2135,7 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
                 last,
                 started_at,
             }) => (events, last, started_at),
-            Ok(Response::Error { message }) => return fail(ErrorCode::Daemon, &message),
+            Ok(Response::Error { message }) => return fail(reply_error_code(&message), &message),
             Ok(_) => return fail(ErrorCode::Ipc, "the daemon did not answer with its events"),
             Err(e) => return fail(e.code, &e.message),
         };
@@ -2512,6 +2540,30 @@ fn since(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_hook_asks_for_a_task_while_the_config_does_not_read() {
+        let mut config = daifuku_core::config::Config::default();
+        assert!(!may_work_a_backlog(&Ok(config.clone())));
+        config.fleets[0].backlog = Some(std::path::PathBuf::from(r"C:\work\BACKLOG.md"));
+        assert!(may_work_a_backlog(&Ok(config)));
+        // The daemon then keeps its last good config, whose backlog still hands out tasks.
+        assert!(may_work_a_backlog(&Err(
+            "line 9 column 20: a comma or a } is missing".into()
+        )));
+    }
+
+    #[test]
+    fn a_daemon_too_busy_to_take_the_command_is_an_ipc_error() {
+        assert_eq!(
+            reply_error_code(daifuku_core::protocol::WAS_BUSY),
+            ErrorCode::Ipc
+        );
+        assert_eq!(
+            reply_error_code("there is no fleet called x"),
+            ErrorCode::Daemon
+        );
+    }
 
     #[test]
     fn status_shows_an_account_s_use_pace_and_warning() {

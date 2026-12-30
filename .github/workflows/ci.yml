@@ -11,21 +11,12 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Tests in their own files, against the old core
+      - name: The log tests as they are
+        run: cargo test --locked -p daifukud logging 2>&1 | grep -E '^test |^error|test result|never held' || true
+      - name: The log tests with an access time nobody sets
         run: |
-          git checkout -q c46338df8bff602e8c59eae0ee228edf64353c3b -- crates/daifuku-core/src
-          for t in error_on_one_line protocol_error_on_one_line list_for_object; do
-            echo "== $t"; cargo test --locked -p daifuku-core --test $t --no-fail-fast 2>&1 | grep -E '^test |^error|test result' || true
-          done
-          git checkout -q HEAD -- crates
-      - name: Byte order mark and docs
-        run: |
-          sed -i "/let text = text.strip_prefix/d" crates/daifuku-core/src/backlog.rs
-          git checkout -q c46338df8bff602e8c59eae0ee228edf64353c3b -- docs site/skill; git diff HEAD --stat
-          cargo test --locked -p daifuku-core --lib byte_order 2>&1 | grep -E '^test |^error|test result' || true
-          cargo test --locked -p daifuku-core --test doc_examples 2>&1 | grep -E '^test |^error|test result' || true
-          cargo test --locked -p daifuku docs_name 2>&1 | grep -E '^test |^error|test result' || true
+          sed -i 's/LastAccessTime: accessed,/LastAccessTime: accessed * 0,/' crates/daifuku-win/src/day.rs
+          git diff --stat
+          cargo test --locked -p daifukud logging 2>&1 | grep -E '^test |^error|test result|never held' || true

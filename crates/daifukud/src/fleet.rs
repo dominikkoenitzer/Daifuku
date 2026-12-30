@@ -14,10 +14,7 @@ use daifuku_win::process::Proc;
 use daifuku_win::terminal::{self, Launch, WINDOW_CLASS};
 use daifuku_win::{monitor, window};
 
-/// How long Windows Terminal gets to show a window. A cold start of the first
-/// window on a busy machine is the slow case; later ones take a few hundred
-/// milliseconds.
-pub const SHOW_TIMEOUT: Duration = Duration::from_secs(12);
+pub use daifuku_core::config::SHOW_TIMEOUT;
 
 /// A fleet that is open.
 #[derive(Debug, Clone)]
