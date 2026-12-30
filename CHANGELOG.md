@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.9, 2026-12-30
+
+- `install` and `uninstall` change nothing while the daemon is busy with
+  another command, such as opening a fleet, and does not stop. They say so and
+  to try again. They went on and replaced or removed the program under it.
+- `daifuku doctor` calls a busy daemon stuck only after 222 seconds, as long
+  as opening the largest fleet may take. It gave up after about 20 seconds and
+  told you to end a daemon that was still opening terminals. With `--json` it
+  says on standard error that it waits.
+- With `--json`, a command that the daemon was too busy to take ends with the
+  error code `ipc`, the one a script may try again. It ended with `daemon`.
+- An agent whose terminal was closed no longer comes back in the fleet when
+  its last report arrives late.
+- An account name written twice in the config is refused. The first of the two
+  was dropped without a word.
+- While the config has a mistake, an agent that finishes still gets its next
+  task from the backlog.
+- When a step of the install fails, the message names the file and the reason
+  in words, without an error number.
+
 ## 0.4.8, 2026-12-27
 
 - Starting with a mistake in the config no longer takes the terminals of a
