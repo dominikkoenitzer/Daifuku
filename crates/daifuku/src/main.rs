@@ -2689,7 +2689,19 @@ mod tests {
             Some(&path),
             Some(OsStr::new(".CMD;.EXE")),
         );
-        assert_eq!(upper, cfg!(windows).then(|| second.join("npm.CMD")));
+        // Elsewhere only a file system that ignores case, as macOS's does, finds it.
+        let in_second = |found: &Option<std::path::PathBuf>, name: &str| {
+            found.as_ref().is_none_or(|f| {
+                f.parent() == Some(second.as_path())
+                    && f.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        };
+        if cfg!(windows) {
+            assert_eq!(upper, Some(second.join("npm.CMD")));
+        }
+        assert!(in_second(&upper, "npm.cmd"), "{upper:?}");
         assert_eq!(find("missing"), None);
         // A name with a folder in it is not looked up on PATH.
         assert_eq!(
@@ -2700,7 +2712,10 @@ mod tests {
         // Without PATHEXT, the one Windows sets.
         let only = std::env::join_paths([&second]).unwrap();
         let found = script_on_path(OsStr::new("npm"), Some(&only), None);
-        assert_eq!(found.is_some(), cfg!(windows), "{found:?}");
+        if cfg!(windows) {
+            assert_eq!(found, Some(second.join("npm.BAT")));
+        }
+        assert!(in_second(&found, "npm.bat"), "{found:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
