@@ -49,6 +49,15 @@
   gone.
 - `uninstall --purge` goes on when a file in one data folder is in use, removes
   the other, and says which one to delete by hand.
+- After an install, terminals keep the labels `daifuku label` gave them, and one
+  whose account is past its `warn` keeps the warning colour. Both were gone once
+  the new daemon had started.
+- `daifuku wait` and `daifuku events --follow` go on through an install. They
+  ended with "not running" while it replaced the daemon.
+- `daifuku events --follow --after` with a number past the latest starts with
+  the new daemon's first event. After an install it stayed silent.
+- `daifuku status` shows each agent's label, its account when that is one in
+  the config, and when the account is past its warning. Only `--json` had them.
 
 ## 0.4.9, 2026-12-30
 
