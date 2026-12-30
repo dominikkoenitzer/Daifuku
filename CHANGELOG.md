@@ -4,6 +4,13 @@
 
 - The last line of `install` says to give a Claude Code fleet a folder first.
   Without one, every terminal asks whether you trust your profile folder.
+- A new config has the fleet's `directory` in it, empty, and install's last line
+  shows how to write a path there.
+- A path in the config with single backslashes is always refused, with how to
+  write it. `C:\repos\trading` or `C:\temp` passed the check, with a tab or line
+  break in it, and the fleet opened in your profile folder.
+  After the update such a config is not used until the path is mended;
+  `daifuku config validate` names the fleet or account.
 - `daifuku config` says that a file with a mistake is not used, and which
   command says what is wrong.
 - `daifuku task` marks a task as taken by hand when `claims` has a folder with

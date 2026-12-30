@@ -1068,6 +1068,18 @@ pub enum ConfigError {
         one_line(.0)
     )]
     ResumeWithoutCommand(String),
+    /// A path in which a single backslash was read with the letter after it:
+    /// `\t` in `C:\temp` is a tab.
+    #[error(
+        "{}: `{key}` holds a tab, a line break or the like, because a backslash must be written twice, as in \"C:\\\\work\"",
+        one_line(.place)
+    )]
+    SingleBackslash {
+        /// The fleet or account.
+        place: String,
+        /// The key the path is under.
+        key: &'static str,
+    },
     /// A hotkey that does not parse.
     #[error("hotkey `{}`: {}", one_line(.text), one_line(.reason))]
     Hotkey {
@@ -1326,6 +1338,12 @@ fn plain_value(got: &str) -> String {
 
 object_only!(Account, StopAt, Border, OwnColours, Hotkeys, Fleet);
 
+/// Whether `path` holds a character no Windows path can, which JSON makes of
+/// a single backslash before b, f, n, r or t.
+fn single_backslash(path: &Path) -> bool {
+    path.to_string_lossy().chars().any(|c| c < ' ')
+}
+
 /// Reads `accounts`, refusing a name written twice, which a map would keep only the last of.
 fn unique_accounts<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -1457,6 +1475,14 @@ impl Config {
                     reason,
                 });
             }
+            for (key, path) in [("directory", &fleet.directory), ("backlog", &fleet.backlog)] {
+                if path.as_deref().is_some_and(single_backslash) {
+                    return Err(ConfigError::SingleBackslash {
+                        place: format!("fleet `{}`", fleet.name),
+                        key,
+                    });
+                }
+            }
             if fleet.backlog.as_deref().is_some_and(|b| !b.is_absolute()) {
                 return Err(ConfigError::Backlog(fleet.name.clone()));
             }
@@ -1547,6 +1573,14 @@ impl Config {
                             "`{}` is not a full path, write it from the drive, such as C:\\Users\\you\\.claude-work",
                             folder.display()
                         ),
+                    });
+                }
+            }
+            for (key, path) in [("claude", &account.claude), ("codex", &account.codex)] {
+                if path.as_deref().is_some_and(single_backslash) {
+                    return Err(ConfigError::SingleBackslash {
+                        place: format!("account `{name}`"),
+                        key,
                     });
                 }
             }
@@ -1934,6 +1968,50 @@ mod tests {
             ] {
                 assert!(!message.contains(tell), "{text}: {message}");
             }
+        }
+    }
+
+    #[test]
+    fn a_path_pasted_with_single_backslashes_is_refused_whatever_comes_after_them() {
+        let read = |path: &str| {
+            Config::from_json(&format!(
+                r#"{{"fleets":[{{"name":"agents","directory":"{path}"}}]}}"#
+            ))
+        };
+        for path in [
+            r"C:\\src\\app",
+            r"C:\\temp\\new",
+            "C:/temp/new",
+            r"C:\\src\\Zürich",
+        ] {
+            assert!(read(path).is_ok(), "{path}");
+        }
+        // The first is no JSON, the others are, with a tab or the like inside.
+        for path in [
+            r"C:\src\app",
+            r"C:\temp",
+            r"C:\repos\trading",
+            r"D:\bot",
+            r"C:\new\front",
+        ] {
+            let message = read(path).unwrap_err().to_string();
+            assert!(
+                message.contains("a backslash must be written twice"),
+                "{message}"
+            );
+        }
+        let backlog = r#"{"fleets":[{"name":"a","backlog":"C:\temp\\TASKS.md"}]}"#;
+        let account = if cfg!(windows) {
+            r#"{"accounts":{"work":{"claude":"C:\\Users\\me\new"}}}"#
+        } else {
+            r#"{"accounts":{"work":{"claude":"/home/me\new"}}}"#
+        };
+        for (text, place) in [
+            (backlog, "fleet `a`: `backlog`"),
+            (account, "account `work`: `claude`"),
+        ] {
+            let message = Config::from_json(text).unwrap_err().to_string();
+            assert!(message.starts_with(place), "{message}");
         }
     }
 

@@ -1361,7 +1361,7 @@ fn first_fleet_line(
 }
 
 /// What to do before a first fleet that [`asks_for_trust`].
-const SET_A_FOLDER: &str = "Give your fleet a folder first: run `daifuku config` and set `directory` in `fleets`. Without one its terminals start in your profile folder, and Claude Code asks in each of them whether you trust it.";
+const SET_A_FOLDER: &str = "Give your fleet a folder first: run `daifuku config` and set `\"directory\": \"C:\\\\src\\\\app\",` in the fleet, with your own folder and every backslash twice. Without one its terminals start in your profile folder, and Claude Code asks in each of them whether you trust it.";
 
 /// Whether the first fleet runs Claude Code in the profile folder, the one
 /// folder whose trust Claude Code does not remember.
@@ -3068,14 +3068,21 @@ fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The config a fresh install starts with: the defaults, spelled out, with
-/// the schema linked so an editor completes and checks every key.
+/// the schema linked so an editor completes and checks every key. The folder
+/// has no default, so its key is there to be filled in.
 fn starter_config() -> String {
     let mut c = Config {
         schema: Some(format!("{}/schema.json", config::SITE)),
         ..Config::default()
     };
     c.fleets = vec![config::Fleet::default()];
-    let mut s = serde_json::to_string_pretty(&c).unwrap_or_else(|_| "{}".to_owned());
+    let mut s = serde_json::to_string_pretty(&c)
+        .unwrap_or_else(|_| "{}".to_owned())
+        .replacen(
+            "      \"command\":",
+            "      \"directory\": null,\n      \"command\":",
+            1,
+        );
     s.push('\n');
     s
 }
@@ -4805,7 +4812,20 @@ mod tests {
             c.schema.as_deref(),
             Some("https://portfolio-izanagi.vercel.app/get/daifuku/schema.json")
         );
-        assert_eq!(c.fleets.len(), 1);
+        assert_eq!(c.fleets, [config::Fleet::default()]);
+        // Where install's last line sends the user, next to the command.
+        let null = "\"directory\": null,";
+        assert_eq!(text.matches(null).count(), 1, "{text}");
+        let filled = text.replace(null, r#""directory": "C:\\src\\app","#);
+        let c = Config::from_json(&filled).unwrap();
+        assert_eq!(c.fleets[0].directory, Some(PathBuf::from(r"C:\src\app")));
+        // An update keeps a config without the key: the line names it whole,
+        // and it fits in place of the null one and as a new one.
+        let whole = r#""directory": "C:\\src\\app","#;
+        assert!(SET_A_FOLDER.contains(whole), "{SET_A_FOLDER}");
+        assert!(filled.contains(whole));
+        let kept = format!(r#"{{"fleets":[{{{whole} "name":"agents"}}]}}"#);
+        assert_eq!(Config::from_json(&kept).unwrap().fleets, c.fleets);
     }
 
     #[test]

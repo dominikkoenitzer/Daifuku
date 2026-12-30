@@ -196,6 +196,7 @@
       "steps": [
         "Download daifuku.exe.",
         "Double-click it, press Enter and allow it.",
+        "In a new terminal, run <code>daifuku config</code> and write your project's folder after <code>directory</code>, every backslash twice: <code>\"C:\\\\src\\\\app\"</code>. Save the file.",
         "Press <kbd>Ctrl+Alt+Enter</kbd> to open your first fleet. After Windows restarts, run <code>daifuku open</code> once; the keys work from then on."
       ]
     },
