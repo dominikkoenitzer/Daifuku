@@ -290,12 +290,12 @@ impl Launch {
         }
         if let (Some(cmd), Some(shell)) = (self.script(), shell) {
             if let Some((exe, priority)) = &self.group {
-                a.push(exe.as_os_str().to_owned());
+                a.push(escape(&exe.to_string_lossy()).into());
                 for s in ["group", "--priority", priority.name(), "--"] {
                     a.push(s.into());
                 }
             }
-            a.push(shell.as_os_str().to_owned());
+            a.push(escape(&shell.to_string_lossy()).into());
             if self.clean {
                 a.push("-NoProfile".into());
             }
@@ -797,6 +797,27 @@ mod tests {
         };
         let args = strs(&l.args(None, true));
         assert!(args.contains(&r"C:\src\a\;b".to_owned()), "{args:?}");
+    }
+
+    #[test]
+    fn a_semicolon_in_the_program_paths_cannot_split_the_line() {
+        let l = Launch {
+            command: Some("claude".into()),
+            group: Some((
+                r"C:\Users\me\Downloads\v2;x\daifuku.exe".into(),
+                Priority::Idle,
+            )),
+            ..Launch::default()
+        };
+        let args = strs(&l.args(Some(Path::new(r"D:\tools\;y\pwsh.exe")), true));
+        assert!(
+            args.contains(&r"C:\Users\me\Downloads\v2\;x\daifuku.exe".to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&r"D:\tools\\;y\pwsh.exe".to_owned()),
+            "{args:?}"
+        );
     }
 
     #[test]
