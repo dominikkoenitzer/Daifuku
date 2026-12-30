@@ -1121,14 +1121,7 @@ impl Daemon {
                 error: None,
                 tasks: Vec::new(),
                 next: None,
-                stopped: self.stop_reason(&fleet, None).or_else(|| {
-                    self.queue.full().then(|| {
-                        format!(
-                            "{} tasks are out already, the most at once",
-                            queue::MAX_CLAIMS
-                        )
-                    })
-                }),
+                stopped: self.stop_reason(&fleet, None),
                 repeated: Vec::new(),
             };
             match queue::read(&path, self.elevated) {
@@ -1160,6 +1153,13 @@ impl Daemon {
                     }
                 }
                 Err(error) => q.error = Some(error),
+            }
+            // After the read, which may have let go of claims.
+            if q.stopped.is_none() && self.queue.full() {
+                q.stopped = Some(format!(
+                    "{} tasks are out already, the most at once",
+                    queue::MAX_CLAIMS
+                ));
             }
             queues.push(q);
         }
@@ -5483,6 +5483,35 @@ mod tests {
             Some("256 tasks are out already, the most at once")
         );
         assert!(!c.outer("Stop", ""), "and none goes out");
+    }
+
+    #[test]
+    fn a_listing_that_lets_a_claim_go_below_the_cap_names_the_next_task_and_no_stop() {
+        let mut c = Crew::new();
+        for i in 1..queue::MAX_CLAIMS {
+            assert!(c.d.queue.claim(queue::Claim {
+                backlog: PathBuf::from(r"C:\other\BACKLOG.md"),
+                id: format!("T{i}"),
+                window: 0,
+                session: format!("s{i}"),
+                since: now_stamp(),
+                fleet: None,
+                was: None,
+                over: false,
+            }));
+        }
+        assert!(
+            c.outer("Stop", ""),
+            "A1 goes out, the last one under the cap"
+        );
+        let backlog = c.d.config.fleets[0].backlog.clone().unwrap();
+        let text = std::fs::read_to_string(&backlog).unwrap();
+        std::fs::write(&backlog, text.replacen("status: open", "status: done", 1)).unwrap();
+        let q = &c.d.queues()[0];
+        assert_eq!(
+            (q.next.as_deref(), q.stopped.as_deref()),
+            (Some("A2"), None)
+        );
     }
 
     #[test]
