@@ -49,6 +49,7 @@ fleets
 agents
   <state>  <time in state>  <window title>  (<window handle>)
              label <its label, else its fleet and number>
+             account <the account it runs on>, past its warn
              in <the folder its session works in>
              asks: <what it asks, while it waits>
 
@@ -56,9 +57,9 @@ usage
   <account or folder>  5h <used>%, <n> over pace, <time> left; week <used>%, <n> under pace, <time> left; <age> ago; warns at <warn>%
 ```
 
-`usage` lists each account a status line reported for, most recent first, and is left out when none has. Pace is how far use is ahead of an even spread over the window. A window that has reset since reads `reset since`. `past its warn at 77%` means the account's terminals show the warning border colour.
+`usage` lists each account a status line reported for, most recent first, and is left out when none has. Pace is how far use is ahead of an even spread over the window. A window that has reset since reads `reset since`. `past its warn at 77%` means the account's terminals show the warning border colour, and their `account` lines end in `, past its warn`.
 
-Agents are listed most urgent first: waiting, failed, working, done, and within each state the one in it longest first. Times read `41s`, `3m 12s`, `2h 5m`. `none open` and `none reporting` mean there is nothing in that list. The `label` line appears only when the agent has a label or a fleet. The `in` and `asks:` lines appear only when the agent's hooks reported them. A hotkey another program holds ends in `: refused, another program holds it`.
+Agents are listed most urgent first: waiting, failed, working, done, and within each state the one in it longest first. Times read `41s`, `3m 12s`, `2h 5m`. `none open` and `none reporting` mean there is nothing in that list. The `label` line appears only when the agent has a label or a fleet, and the `account` line only when its account is known. The `in` and `asks:` lines appear only when the agent's hooks reported them. A hotkey another program holds ends in `: refused, another program holds it`.
 
 ### `daifuku status --json`
 

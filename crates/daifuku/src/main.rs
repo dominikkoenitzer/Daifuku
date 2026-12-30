@@ -2616,14 +2616,24 @@ fn heading(a: &daifuku_core::protocol::AgentWindow) -> String {
     )
 }
 
-/// The lines under an agent in `daifuku status`: its label, the folder it
-/// works in, and what it asks while it waits. Each can come from a hook, so
-/// each goes through `one_line` and stays on its line.
+/// The lines under an agent in `daifuku status`: its label, its account and
+/// whether that is past its warn, the folder it works in, and what it asks
+/// while it waits. Each can come from a hook, so each goes through
+/// `one_line` and stays on its line.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn details(a: &daifuku_core::protocol::AgentWindow) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(label) = &a.label {
         lines.push(format!("label {}", one_line(label)));
+    }
+    // The warning colour has no width of its own, so the words carry it too.
+    match (&a.account, a.warning) {
+        (Some(account), true) => {
+            lines.push(format!("account {}, past its warn", one_line(account)));
+        }
+        (Some(account), false) => lines.push(format!("account {}", one_line(account))),
+        (None, true) => lines.push("its account is past its warn".to_owned()),
+        (None, false) => {}
     }
     if let Some(cwd) = &a.cwd {
         lines.push(format!("in {}", one_line(cwd)));
@@ -2976,6 +2986,51 @@ mod tests {
             ["label site  fake line x", "in C:\\src"]
         );
         assert_eq!(details(&agent(4, None)), ["in C:\\src"]);
+    }
+
+    #[test]
+    fn status_names_the_account_an_agent_runs_on_and_its_warning() {
+        use daifuku_core::protocol::AgentWindow;
+        use daifuku_core::state::AgentState;
+        let agent = |state, account: Option<&str>, warning| AgentWindow {
+            window: 1,
+            title: "claude".into(),
+            state,
+            for_seconds: 0,
+            label: None,
+            fleet: None,
+            session_id: None,
+            cwd: None,
+            last_tool: None,
+            last_message: None,
+            transcript_path: None,
+            account: account.map(str::to_owned),
+            warning,
+        };
+        // Two fleets on two accounts, one past its warn: the warned border differs only in colour.
+        assert_eq!(
+            details(&agent(AgentState::Working, Some("work"), true)),
+            ["account work, past its warn"]
+        );
+        assert_eq!(
+            details(&agent(AgentState::Working, Some("home"), false)),
+            ["account home"]
+        );
+        // Waiting keeps its own colour, but the account is past its warn all the same.
+        assert_eq!(
+            details(&agent(AgentState::Waiting, Some("work"), true)),
+            ["account work, past its warn"]
+        );
+        assert_eq!(
+            details(&agent(AgentState::Done, None, true)),
+            ["its account is past its warn"]
+        );
+        assert!(details(&agent(AgentState::Done, None, false)).is_empty());
+        // An account name is the config's, but it stays on its line like the rest.
+        assert_eq!(
+            details(&agent(AgentState::Done, Some("a\nb"), false)),
+            ["account a b"]
+        );
     }
     use clap::CommandFactory;
 
