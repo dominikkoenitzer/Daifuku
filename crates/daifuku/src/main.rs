@@ -3501,6 +3501,46 @@ mod tests {
         assert!(hook.is_hide_set());
     }
 
+    /// An agent looks a command up in the skill's command reference, so every
+    /// command people see has a row there.
+    #[test]
+    fn the_skill_has_a_row_for_every_command() {
+        let reference = include_str!("../../../site/skill/daifuku/references/commands.md");
+        let rows = |name: &str| -> Vec<&str> {
+            reference
+                .lines()
+                .filter(|l| {
+                    l.starts_with(&format!("| `daifuku {name}`"))
+                        || l.starts_with(&format!("| `daifuku {name} "))
+                })
+                .collect()
+        };
+        let cli = Cli::command();
+        let missing: Vec<&str> = cli
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(clap::Command::get_name)
+            .filter(|n| rows(n).is_empty())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "references/commands.md has no row for {missing:?}"
+        );
+        let stop = cli.find_subcommand("stop-agents").unwrap();
+        for flag in stop
+            .get_arguments()
+            .filter_map(clap::Arg::get_long)
+            .filter(|&f| f != "json")
+        {
+            assert!(
+                rows("stop-agents")
+                    .iter()
+                    .any(|r| r.contains(&format!("--{flag}"))),
+                "the stop-agents row should name --{flag}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_console_of_its_own_with_a_keyboard_offers_to_install() {
         assert_eq!(bare(true, true, false), Bare::Offer { elevate: true });

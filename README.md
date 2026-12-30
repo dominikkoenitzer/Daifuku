@@ -150,7 +150,7 @@ once Claude Code reports its prompt idle, about a minute later.
 | `daifuku close [fleet]` | close a fleet |
 | `daifuku close --all` | close every open fleet |
 | `daifuku close --terminal <window or label>` | close one terminal and end what its agent left running |
-| `daifuku stop-agents [--dry-run]` | close every agent terminal, keep its session for `restore`, end what the agents left running |
+| `daifuku stop-agents [--dry-run]` | close every fleet terminal and every spawned one, keep its session for `restore`, end what the agents left running |
 | `daifuku status` | fleets, agents, hotkeys and each account's use of its limits |
 | `daifuku status-line [--quiet]` | report an account's limits from Claude Code's status line |
 | `daifuku demo` | six scripted agents |
