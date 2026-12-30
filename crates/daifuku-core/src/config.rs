@@ -1442,6 +1442,22 @@ fn single_backslash(path: &Path) -> bool {
     path.to_string_lossy().chars().any(|c| c < ' ')
 }
 
+/// Whether a path in `command` was pasted with single backslashes. A tab or
+/// line break may be meant in a command, but not right after a drive, where
+/// every pasted path that JSON takes has one: `C:\tools`, never `C:\src`.
+/// With three lines or more a line break there is meant too: `D:` changes the drive.
+fn single_backslash_after_drive(command: &str) -> bool {
+    let chars: Vec<char> = std::iter::once(' ').chain(command.chars()).collect();
+    let lines = command.lines().count();
+    chars.windows(4).any(|w| {
+        matches!(w, [before, drive, ':', after]
+            if !before.is_alphanumeric()
+                && drive.is_ascii_alphabetic()
+                && *after < ' '
+                && (lines < 3 || !matches!(after, '\n' | '\r')))
+    })
+}
+
 /// Reads `accounts`, refusing a name written twice, which a map would keep only the last of.
 fn unique_accounts<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -1580,6 +1596,16 @@ impl Config {
                         key,
                     });
                 }
+            }
+            if fleet
+                .command
+                .as_deref()
+                .is_some_and(single_backslash_after_drive)
+            {
+                return Err(ConfigError::SingleBackslash {
+                    place: format!("fleet `{}`", fleet.name),
+                    key: "command",
+                });
             }
             if fleet.backlog.as_deref().is_some_and(|b| !b.is_absolute()) {
                 return Err(ConfigError::Backlog(fleet.name.clone()));
@@ -2211,6 +2237,40 @@ mod tests {
         ] {
             let message = Config::from_json(text).unwrap_err().to_string();
             assert!(message.starts_with(place), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_command_with_a_path_pasted_with_single_backslashes_is_refused() {
+        let read = |command: &str| {
+            Config::from_json(&format!(
+                r#"{{"fleets":[{{"name":"agents","command":"{command}"}}]}}"#
+            ))
+        };
+        for command in [
+            r"C:\tools\new.bat",
+            r"& 'C:\tools\new.bat'",
+            r"claude --add-dir D:\bot",
+            r"claude --add-dir=c:\new\front",
+        ] {
+            let message = read(command).unwrap_err().to_string();
+            assert!(
+                message.starts_with("fleet `agents`: `command`"),
+                "{message}"
+            );
+        }
+        for command in [
+            r"C:\\tools\\new.bat",
+            "C:/tools/new.bat",
+            r"cd web\nclaude",
+            r"D:\ncd bot\nclaude",
+            r"D:\r\ncd bot\r\nclaude",
+            r"claude\t--continue",
+            r"claude 'Do this:\n1. test'",
+            r"$env:\tX",
+            r"claude agent-{n}",
+        ] {
+            assert!(read(command).is_ok(), "{command}");
         }
     }
 

@@ -9,6 +9,7 @@
 - A path in the config with single backslashes is always refused, with how to
   write it. `C:\repos\trading` or `C:\temp` passed the check, with a tab or line
   break in it, and the fleet opened in your profile folder.
+  The same goes for a path in a fleet's `command`, such as `C:\tools\new.bat`.
   After the update such a config is not used until the path is mended;
   `daifuku config validate` names the fleet or account.
 - `daifuku config` says that a file with a mistake is not used, and which
