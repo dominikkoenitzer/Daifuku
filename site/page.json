@@ -135,7 +135,7 @@
     "label": "Config",
     "title": "Every key is optional",
     "body": [
-      "The defaults work without editing. <code>daifuku config</code> opens the file, and the daemon picks up every saved change within two seconds.",
+      "Give your fleet a <code>directory</code>; every other key can stay as it is. <code>daifuku config</code> opens the file, and the daemon picks up every saved change within two seconds.",
       "Set how many terminals a fleet opens, on which monitor, in which folder and with which key. <code>daifuku config validate</code> checks the file the way the daemon reads it."
     ],
     "caption": "C:\\ProgramData\\Daifuku\\daifuku.json",

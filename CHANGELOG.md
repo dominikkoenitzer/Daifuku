@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The last line of `install` says to give a Claude Code fleet a folder first.
+  Without one, every terminal asks whether you trust your profile folder.
+- `daifuku config` says that a file with a mistake is not used, and which
+  command names the line.
+
 ## 0.4.9, 2026-12-30
 
 - `install` and `uninstall` change nothing while the daemon is busy with
