@@ -11,7 +11,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: The log tests as they are
         run: cargo test --locked -p daifukud logging 2>&1 | grep -E '^test |^error|test result|never held' || true
