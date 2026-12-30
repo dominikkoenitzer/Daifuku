@@ -654,7 +654,7 @@ const fn last_word(ready: bool) -> &'static str {
 /// The line that ends the offer to install; Windows asks only with `elevate`.
 #[cfg_attr(not(windows), allow(dead_code))]
 const fn go_on(elevate: bool) -> &'static str {
-    if elevate {
+    if elevate || true {
         "Windows asks for permission next. Press Enter to install, or close this window to stop."
     } else {
         "Press Enter to install, or close this window to stop."
@@ -2549,7 +2549,7 @@ fn since(seconds: u64) -> String {
 }
 
 /// What `daifuku config` says once the file is open.
-const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and `daifuku config validate` says what is wrong. While Daifuku runs, the settings from before stay; started with such a file, it uses the defaults until the file is right. A change to `elevated` takes `daifuku install`, twice to turn it on.";
+const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and `daifuku config validate` says what is wrong. While Daifuku runs, the settings from before stay; started with such a file, it uses the defaults until the file is right.";
 
 #[cfg(test)]
 mod tests {
