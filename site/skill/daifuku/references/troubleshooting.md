@@ -11,7 +11,7 @@ Each line starts with a marker:
 - `--    <note>`: information, not a failure.
 - `logs  <folder>`: where the daemon writes its logs.
 
-Exit code 0 when every check passed, 1 otherwise. `daifuku doctor --json` prints the same report as JSON, all at the end: allow it four minutes, since it waits for a busy daemon and says so on standard error.
+Exit code 0 when every check passed, 1 otherwise. `daifuku doctor --json` prints the same report as JSON, all at the end: allow it four minutes, more when the config's fleets have over 16 terminals in all, since it waits for a busy daemon and says so on standard error.
 
 | Check | Fix it prints when it fails |
 |---|---|
@@ -63,7 +63,7 @@ Start an elevated daemon through its logon task, not by running `daifukud.exe` y
 
 ## The daemon does not answer
 
-Doctor waits for a daemon busy with another command, such as opening a fleet, and calls it stuck only after 222 seconds, as long as the daemon lets one command run. When it stays busy, doctor prints a restart that ends only this session's daemon:
+Doctor waits for a daemon busy with another command, such as opening a fleet, and calls it stuck only after 222 seconds, 12 more for each terminal past 16 in all of the config's fleets, as long as opening them all takes. When it stays busy, doctor prints a restart that ends only this session's daemon:
 
 ```powershell
 taskkill /F /FI "SESSION eq <session>" /IM daifukud.exe

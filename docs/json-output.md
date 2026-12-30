@@ -67,7 +67,8 @@ when one is still open after the wait; the message counts them.
 already; both print their report all the same.
 `daifuku doctor --json` works from any terminal and says whether the daemon
 runs. While the daemon is busy with another command it can take almost four
-minutes to print its report; it says so on standard error as the wait begins.
+minutes to print its report, more when the config's fleets have over 16
+terminals in all; it says so on standard error as the wait begins.
 
 ### `status`
 

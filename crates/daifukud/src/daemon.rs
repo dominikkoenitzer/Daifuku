@@ -572,6 +572,7 @@ impl Daemon {
             Ok(c) => {
                 self.config = c;
                 self.config_error = None;
+                ipc::allow_for(&self.config);
                 // Missing or empty, as while an editor writes it, the file says
                 // nothing of the fleets.
                 let mut seats = if text.trim().is_empty() {

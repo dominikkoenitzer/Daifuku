@@ -40,6 +40,50 @@ pub const MAX_FLEET: u32 = 16;
 /// milliseconds.
 pub const SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
+/// How long the daemon may take over one command: the config's largest
+/// opening, a fleet with the fleets its `with` names, each terminal taking its
+/// whole [`SHOW_TIMEOUT`], and never less than one fleet of [`MAX_FLEET`].
+#[must_use]
+pub fn run_limit(config: &Config) -> std::time::Duration {
+    allow_for(largest_opening(config))
+}
+
+/// How long doctor waits for a busy daemon before it calls it stuck:
+/// [`run_limit`], and the fleets keys pressed meanwhile open after it.
+#[must_use]
+pub fn busy_limit(config: &Config) -> std::time::Duration {
+    let every = config
+        .fleets
+        .iter()
+        .fold(0, |all: u32, f| all.saturating_add(f.count));
+    allow_for(every.max(largest_opening(config)))
+}
+
+/// The most terminals one opening starts: a fleet and the fleets its `with`
+/// names, whose own `with` is not followed.
+fn largest_opening(config: &Config) -> u32 {
+    config
+        .fleets
+        .iter()
+        .map(|fleet| {
+            fleet
+                .with
+                .iter()
+                .filter_map(|name| config.fleet(name))
+                .fold(fleet.count, |all, f| all.saturating_add(f.count))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Time for `terminals`, each taking its whole [`SHOW_TIMEOUT`], never fewer
+/// than [`MAX_FLEET`], and half a minute more.
+fn allow_for(terminals: u32) -> std::time::Duration {
+    SHOW_TIMEOUT
+        .saturating_mul(terminals.max(MAX_FLEET))
+        .saturating_add(std::time::Duration::from_secs(30))
+}
+
 /// Opens each of `fleets` in order with `open`, which says whether a terminal
 /// of that fleet did not show in time. The ones after such a one are opened
 /// held, starting no terminal, as its window may still come and would be
@@ -1789,6 +1833,28 @@ mod tests {
             assert_eq!(logs_elevated(wants, None, false, false), wants);
             assert_eq!(logs_elevated(wants, None, true, true), wants);
         }
+    }
+
+    #[test]
+    fn the_limits_allow_for_the_largest_opening_and_the_keys_behind_it() {
+        let show = |terminals: u32| SHOW_TIMEOUT * terminals;
+        let one = Config::from_json(r#"{"fleets":[{"name":"crew","count":2}]}"#).unwrap();
+        // Never less than one full fleet, as before.
+        assert!(run_limit(&one) > show(MAX_FLEET));
+        assert!(busy_limit(&one) >= run_limit(&one));
+        let three = Config::from_json(
+            r#"{"fleets":[
+                {"name":"crew","count":16,"hotkey":null},
+                {"name":"site","count":16,"hotkey":null},
+                {"name":"lead","count":16,"with":["crew","site"]},
+                {"name":"solo","count":16,"hotkey":"ctrl + alt + 9"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(run_limit(&three) > show(48), "{:?}", run_limit(&three));
+        // A key for `solo` pressed while `lead` opens waits behind it.
+        assert!(busy_limit(&three) > show(64), "{:?}", busy_limit(&three));
+        assert!(busy_limit(&three) >= run_limit(&three));
     }
 
     #[test]

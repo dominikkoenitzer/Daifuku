@@ -2070,13 +2070,18 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     doctor.check(running, "daemon running", &start_fix);
 
     let elevated = process::current_is_elevated();
+    // As long as the daemon may stay busy on the config it runs.
+    let busy_limit = match &config {
+        Some(Ok(c)) => config::busy_limit(c),
+        _ => BUSY_LIMIT,
+    };
     // The daemon's own logs, once its answer tells whether it runs elevated.
     let mut logs_elevated = wants_elevated;
     if running {
         let mut told = false;
         let start = Instant::now();
         let reply = patient_status(
-            BUSY_LIMIT,
+            busy_limit,
             || start.elapsed(),
             || {
                 let reply = status_reply(
@@ -2087,7 +2092,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
                 if matches!(reply, StatusReply::Busy) && !std::mem::replace(&mut told, true) {
                     doctor.note(&format!(
                         "{BUSY_NOTE}: waiting for it, and calling it stuck only after {} seconds",
-                        BUSY_LIMIT.as_secs()
+                        busy_limit.as_secs()
                     ));
                 }
                 reply
@@ -2142,7 +2147,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
             StatusReply::Busy | StatusReply::Stuck => doctor.check(
                 false,
                 "daemon answers",
-                &stuck_fix(process::session(), wants_elevated, &task),
+                &stuck_fix(process::session(), wants_elevated, &task, busy_limit),
             ),
             // An elevated daemon answers only an administrator terminal.
             StatusReply::Refused if !elevated => doctor.note(
@@ -2244,7 +2249,9 @@ pub const BUSY_NOTE: &str = "daemon busy with another command, such as opening a
 
 /// How long doctor waits for a busy daemon before it counts it as stuck: as
 /// long as the daemon lets one command run, so the largest fleet, each of
-/// whose terminals may take its whole show timeout, has opened by then.
+/// whose terminals may take its whole show timeout, has opened by then. The
+/// least it waits, and all it waits when the config does not read; a config
+/// whose fleets open more gets [`config::busy_limit`].
 const BUSY_LIMIT: Duration = config::SHOW_TIMEOUT
     .saturating_mul(config::MAX_FLEET)
     .saturating_add(Duration::from_secs(30));
@@ -2259,9 +2266,9 @@ fn start_again(wants_elevated: bool, task: &str) -> String {
     }
 }
 
-/// What to do about a daemon stuck in one command, in Remote Desktop session
-/// `session`. An ordinary daemon is started again on demand, an elevated one
-/// through its logon task `task`.
+/// What to do about a daemon stuck in one command for over `limit`, in Remote
+/// Desktop session `session`. An ordinary daemon is started again on demand,
+/// an elevated one through its logon task `task`.
 ///
 /// It ends only the daemon of this session. The pipes are per session, so
 /// each session holds at most one daemon, the signed-in user's, while another
@@ -2270,10 +2277,10 @@ fn start_again(wants_elevated: bool, task: &str) -> String {
 /// PowerShell does not expand and which would also reach the same user's
 /// daemon in another session, nor by process id: the stuck daemon does not
 /// answer to say its own.
-fn stuck_fix(session: u32, wants_elevated: bool, task: &str) -> String {
+fn stuck_fix(session: u32, wants_elevated: bool, task: &str, limit: Duration) -> String {
     format!(
         "it has been busy with one command for over {} seconds, longer than opening the largest fleet takes: restart it with `taskkill /F /FI \"SESSION eq {session}\" /IM daifukud.exe`, then {}",
-        BUSY_LIMIT.as_secs(),
+        limit.as_secs(),
         start_again(wants_elevated, task),
     )
 }
@@ -5303,7 +5310,7 @@ mod tests {
     #[test]
     fn a_stuck_daemon_is_ended_only_in_this_session() {
         let task = r"\Daifuku\Daemon-S-1-5-21-1-2-3-1001";
-        let fix = stuck_fix(2, true, task);
+        let fix = stuck_fix(2, true, task, BUSY_LIMIT);
         assert!(
             fix.contains(r#"`taskkill /F /FI "SESSION eq 2" /IM daifukud.exe`"#),
             "{fix}"
@@ -5315,7 +5322,7 @@ mod tests {
             fix.ends_with(r"`schtasks /Run /TN \Daifuku\Daemon-S-1-5-21-1-2-3-1001`"),
             "{fix}"
         );
-        let ordinary = stuck_fix(2, false, task);
+        let ordinary = stuck_fix(2, false, task, BUSY_LIMIT);
         assert!(ordinary.ends_with("`daifuku reload`"), "{ordinary}");
         assert!(!ordinary.contains("schtasks"), "{ordinary}");
     }
@@ -5410,7 +5417,7 @@ mod tests {
         );
         assert!(matches!(reply, StatusReply::Stuck), "{reply:?}");
         assert!(now.get() > held, "stuck after {:?}", now.get());
-        let fix = stuck_fix(2, false, "task");
+        let fix = stuck_fix(2, false, "task", BUSY_LIMIT);
         assert!(
             fix.contains(&format!("for over {} seconds", BUSY_LIMIT.as_secs())),
             "{fix}"

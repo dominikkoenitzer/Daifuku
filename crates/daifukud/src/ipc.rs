@@ -7,7 +7,7 @@
 //! writes it back.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
 
@@ -27,15 +27,24 @@ pub const WM_INBOX: u32 = WM_APP + 1;
 /// did not.
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a command the main thread has taken up may run. Opening a fleet
-/// is the longest: each of up to [`MAX_FLEET`] terminals may take its whole
-/// [`SHOW_TIMEOUT`] to show.
+/// How long a command the main thread has taken up may run, in seconds.
+/// Opening fleets is the longest: each terminal of the config's largest
+/// opening may take its whole [`SHOW_TIMEOUT`] to show. The main thread sets
+/// it from every config it loads: see [`allow_for`].
 ///
-/// [`MAX_FLEET`]: daifuku_core::config::MAX_FLEET
 /// [`SHOW_TIMEOUT`]: crate::fleet::SHOW_TIMEOUT
-const RUN_TIMEOUT: Duration = crate::fleet::SHOW_TIMEOUT
-    .saturating_mul(daifuku_core::config::MAX_FLEET)
-    .saturating_add(Duration::from_secs(30));
+static RUN_TIMEOUT: AtomicU64 = AtomicU64::new(
+    crate::fleet::SHOW_TIMEOUT
+        .saturating_mul(daifuku_core::config::MAX_FLEET)
+        .saturating_add(Duration::from_secs(30))
+        .as_secs(),
+);
+
+/// Lets a command run as long as `config`'s largest opening takes.
+pub fn allow_for(config: &daifuku_core::config::Config) {
+    let limit = daifuku_core::config::run_limit(config).as_secs();
+    RUN_TIMEOUT.store(limit, Ordering::SeqCst);
+}
 
 /// How long a hook has, from the moment its instance takes the connection, to
 /// deliver its whole line. A hook writes as soon as it connects; a client
@@ -314,7 +323,8 @@ fn serve_control(
                 Response::error("the daemon is shutting down")
             } else {
                 wake(main_thread);
-                let (response, ran) = await_reply(&answer, &claimed, QUEUE_TIMEOUT, RUN_TIMEOUT);
+                let running = Duration::from_secs(RUN_TIMEOUT.load(Ordering::SeqCst));
+                let (response, ran) = await_reply(&answer, &claimed, QUEUE_TIMEOUT, running);
                 stop &= ran;
                 response
             }
