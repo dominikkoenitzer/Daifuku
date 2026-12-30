@@ -108,6 +108,10 @@ pub struct Saved {
     /// save from a version that kept none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_labels: Vec<(String, String)>,
+    /// Each terminal's account, by its Claude Code folder as its status line
+    /// last reported it, missing in a save from a version that kept none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_folders: Vec<(u64, String)>,
 }
 
 /// One agent's process.
@@ -220,7 +224,22 @@ mod tests {
             processes: Vec::new(),
             labels: Vec::new(),
             session_labels: Vec::new(),
+            account_folders: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_terminals_accounts_come_back_with_the_save() {
+        let s = Saved {
+            account_folders: vec![(9, r"C:\Users\me\.claude".into())],
+            ..saved(1_000, HOUR)
+        };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.account_folders, s.account_folders);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("account_folders");
+        let back: Saved = serde_json::from_value(old).unwrap();
+        assert!(back.account_folders.is_empty());
     }
 
     #[test]

@@ -2673,7 +2673,7 @@ impl Daemon {
             &saved.fleets,
             shown,
             &saved.processes,
-            (&saved.labels, &saved.session_labels),
+            (&saved.labels, &saved.session_labels, &saved.account_folders),
         )) else {
             return;
         };
@@ -2729,6 +2729,9 @@ impl Daemon {
         let mut labels: Vec<(u64, String)> =
             self.labels.iter().map(|(&w, l)| (w, l.clone())).collect();
         labels.sort();
+        // By window, so a status line that reports again saves nothing new.
+        let mut account_folders = self.usage.terminals().to_vec();
+        account_folders.sort();
         Saved {
             boot_id: 0,
             at: 0,
@@ -2747,6 +2750,7 @@ impl Daemon {
             processes,
             labels,
             session_labels: self.session_labels.iter().cloned().collect(),
+            account_folders,
         }
     }
 
@@ -2794,7 +2798,7 @@ impl Daemon {
     /// Puts `saved` in place at interrupt time `ticks`, keeping only the
     /// agents whose window passes `alive` and whose process still runs, where
     /// it is known, only the fleet terminals that are still terminals, and
-    /// only the labels of terminals that pass `alive`.
+    /// only the labels and accounts of terminals that pass `alive`.
     fn take_back(&mut self, saved: Saved, ticks: u64, alive: impl Fn(u64) -> bool) {
         self.agents = saved.agents;
         let gone: Vec<u64> = self
@@ -2859,6 +2863,8 @@ impl Daemon {
             .collect();
         let skip = saved.session_labels.len().saturating_sub(MAX_SESSIONS);
         self.session_labels = saved.session_labels.into_iter().skip(skip).collect();
+        self.usage
+            .take_back_terminals(saved.account_folders, &alive);
         let now = std::time::Instant::now();
         self.shown_since = saved
             .shown
@@ -8643,6 +8649,50 @@ mod tests {
         assert_eq!(after.label_of(7).as_deref(), Some("tester"));
         assert_eq!(after.label_of(8).as_deref(), Some("site"));
         assert_eq!(after.label_of(9), None, "its window is gone");
+    }
+
+    #[test]
+    fn a_terminal_on_the_profile_s_own_account_still_warns_after_a_restart() {
+        use daifuku_core::state::HookEvent;
+        use daifuku_core::usage::{Limits, Window};
+        let config = r#"{"accounts":{"own":{"claude":"C:\\Users\\me\\.claude","warn":80}}}"#;
+        let mut before = daemon();
+        before.config = Config::from_json(config).unwrap();
+        before.agents.apply(
+            7,
+            &HookEvent {
+                session_id: "s".into(),
+                hook_event_name: "Stop".into(),
+                daifuku_at: Some(clock::ticks()),
+                ..HookEvent::default()
+            },
+        );
+        let report = UsageReport {
+            usage: Limits {
+                five_hour: Some(Window {
+                    used: 90,
+                    resets_at: wall_seconds() + 3600,
+                }),
+                seven_day: None,
+            },
+            folder: r"C:\Users\me\.claude".into(),
+            window: None,
+        };
+        before.usage.note(&report, Some(7), now_stamp());
+        assert!(before.update_warnings());
+        assert_eq!(before.warned, vec![7]);
+        let text = serde_json::to_string(&before.to_saved(clock::ticks())).unwrap();
+        let saved: Saved = serde_json::from_str(&text).unwrap();
+        let mut after = daemon();
+        after.config = Config::from_json(config).unwrap();
+        after.usage.note(&report, None, now_stamp());
+        after.take_back(saved, clock::ticks(), |w| w == 7);
+        after.update_warnings();
+        assert_eq!(
+            after.warned,
+            vec![7],
+            "the warning stays until the window resets"
+        );
     }
 
     #[test]
