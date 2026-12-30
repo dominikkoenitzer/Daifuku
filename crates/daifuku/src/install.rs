@@ -1769,12 +1769,11 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
     if !hooks.is_empty() {
         println!("\n{}", hooks.join("\n"));
     }
-    if facts.installed && facts.other.is_some() {
-        return Ok(false);
-    }
+    let shared = facts.installed && facts.other.is_some();
     // This program, moved aside because it runs, goes once it has exited.
     let moved = std::env::temp_dir().join(aside_name("daifuku.exe"));
-    if moved.is_file()
+    if !shared
+        && moved.is_file()
         && let Some(system) = paths::system_dir()
         && let Some(args) = delete_after_exit(&moved, &system)
     {
@@ -1790,7 +1789,10 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
             .stderr(std::process::Stdio::null())
             .spawn();
     }
-    Ok(true)
+    if !left.data.is_empty() {
+        bail!("{}", left.data.join("; "));
+    }
+    Ok(!shared)
 }
 
 /// What an uninstall's steps left for the user to take out by hand.
@@ -1798,16 +1800,24 @@ pub fn uninstall(purge: bool) -> anyhow::Result<bool> {
 struct Left {
     /// The settings files whose hooks were not taken out.
     hooks: Vec<PathBuf>,
+    /// Why each data folder that did not go stayed, with what to do.
+    data: Vec<String>,
 }
 
-/// Runs an uninstall's `steps` with `run` and gathers what they left; an error stops it.
+/// Runs an uninstall's `steps` with `run`; an error stops it, but for a data folder.
 fn run_uninstall(
     steps: &[Step],
     mut run: impl FnMut(&Step) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Left> {
     let mut left = Left::default();
     for step in steps {
-        let done = run(step)?;
+        let done = match (run(step), step) {
+            (Err(e), Step::RemoveData { .. }) => {
+                left.data.push(format!("{e:#}; delete it by hand"));
+                continue;
+            }
+            (done, _) => done?,
+        };
         if let (false, Step::RemoveHooks { file, .. }) = (done, step) {
             left.hooks.push(file.clone());
         }
@@ -4111,6 +4121,45 @@ mod tests {
         assert_eq!(hooks_left(&both.hooks).len(), 2);
         let none = run_uninstall(&steps, |_| Ok(true)).unwrap();
         assert!(none.hooks.is_empty() && hooks_left(&none.hooks).is_empty());
+    }
+
+    /// The program is gone by then, so there is no uninstall to run again.
+    #[test]
+    fn a_data_folder_that_does_not_go_is_named_and_the_rest_still_runs() {
+        let mut f = installed();
+        let user_data = PathBuf::from(r"C:\Users\u\AppData\Local\Daifuku");
+        f.user_data = Some(user_data.clone());
+        f.hooks[1].uninstall = Err("no desktop shell".into());
+        let steps = uninstall_plan(&f, true);
+        let held = |dir: &Path| anyhow!("could not remove {}: it is in use", dir.display());
+        let mut removed = Vec::new();
+        let left = run_uninstall(&steps, |s| match s {
+            Step::RemoveData { dir, .. } if *dir == f.data => Err(held(dir)),
+            Step::RemoveData { dir, .. } => {
+                removed.push(dir.clone());
+                Ok(true)
+            }
+            Step::RemoveHooks { file, .. } => Ok(*file != f.hooks[1].file),
+            _ => Ok(true),
+        })
+        .unwrap();
+        assert_eq!(removed, std::slice::from_ref(&user_data));
+        assert_eq!(
+            left.data,
+            [format!(
+                "could not remove {}: it is in use; delete it by hand",
+                f.data.display()
+            )]
+        );
+        assert_eq!(left.hooks, std::slice::from_ref(&f.hooks[1].file));
+        // Neither goes: both named, in order.
+        let both = run_uninstall(&steps, |s| match s {
+            Step::RemoveData { dir, .. } => Err(held(dir)),
+            _ => Ok(true),
+        })
+        .unwrap();
+        assert_eq!(both.data.len(), 2);
+        assert!(both.data[1].contains(&user_data.display().to_string()));
     }
 
     #[test]
