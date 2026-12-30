@@ -87,12 +87,16 @@
           "description": "Margin between the outermost terminals and the edge of the area the\nfleet fills.",
           "type": "integer",
           "format": "int32",
+          "minimum": 0,
+          "maximum": 1000,
           "default": 24
         },
         "inner": {
           "description": "Space between two neighbouring terminals.",
           "type": "integer",
           "format": "int32",
+          "minimum": 0,
+          "maximum": 1000,
           "default": 20
         }
       },
@@ -111,12 +115,16 @@
           "description": "Thickness in physical pixels, 1 to 64; 0, which earlier versions took,\ndraws as 1. `enabled: false` draws none.",
           "type": "integer",
           "format": "int32",
+          "minimum": 0,
+          "maximum": 64,
           "default": 4
         },
         "offset": {
           "description": "How far outside the visible frame the border sits, -64 to 64 pixels;\nnegative overlaps the window's own edge.",
           "type": "integer",
           "format": "int32",
+          "minimum": -64,
+          "maximum": 64,
           "default": 0
         },
         "palette": {
@@ -290,7 +298,8 @@
           "description": "How many terminals, 1 to 16.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
+          "maximum": 16,
           "default": 6
         },
         "monitor": {
@@ -544,8 +553,8 @@
             "null"
           ],
           "format": "uint8",
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 100
         },
         "stop_at": {
           "description": "When its fleets get no more tasks from their backlog: the first rule\nthat holds for a window, in the order written, says how much of it\nmay be used. A window no rule holds for has no stop. Needs\n`daifuku status-line` in Claude Code's status line; with rules but no\nnumbers reported yet, no task is handed out.",
@@ -565,8 +574,8 @@
           "description": "No task is handed out once this share of the window is used, in\npercent, 1 to 100.",
           "type": "integer",
           "format": "uint8",
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 100
         },
         "window": {
           "description": "The window it is for, `five_hour` or `seven_day`. Left out, both.",
@@ -600,7 +609,8 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1,
+          "maximum": 10080
         }
       },
       "additionalProperties": false,

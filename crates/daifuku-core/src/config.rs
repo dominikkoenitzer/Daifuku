@@ -111,6 +111,7 @@ pub struct Account {
     /// terminals turn the warning colour until the window resets. Needs
     /// `daifuku status-line` in Claude Code's status line.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 100))]
     pub warn: Option<u8>,
     /// When its fleets get no more tasks from their backlog: the first rule
     /// that holds for a window, in the order written, says how much of it
@@ -128,6 +129,7 @@ pub struct Account {
 pub struct StopAt {
     /// No task is handed out once this share of the window is used, in
     /// percent, 1 to 100.
+    #[schemars(range(min = 1, max = 100))]
     pub share: u8,
     /// The window it is for, `five_hour` or `seven_day`. Left out, both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +144,7 @@ pub struct StopAt {
     pub hours: Option<String>,
     /// It holds only in this many minutes before the window resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 10_080))]
     pub last_minutes: Option<u32>,
 }
 
@@ -282,9 +285,11 @@ pub struct Border {
     pub enabled: bool,
     /// Thickness in physical pixels, 1 to 64; 0, which earlier versions took,
     /// draws as 1. `enabled: false` draws none.
+    #[schemars(range(min = 0, max = 64))]
     pub width: i32,
     /// How far outside the visible frame the border sits, -64 to 64 pixels;
     /// negative overlaps the window's own edge.
+    #[schemars(range(min = -64, max = 64))]
     pub offset: i32,
     /// The colours, as a set. `catppuccin` by default; `colorblind` is the
     /// Okabe-Ito palette, which stays distinct for every common kind of
@@ -476,6 +481,7 @@ pub struct Fleet {
     /// The name `daifuku open <name>` takes. Unique.
     pub name: String,
     /// How many terminals, 1 to 16.
+    #[schemars(range(min = 1, max = MAX_FLEET))]
     pub count: u32,
     /// Which monitor the fleet goes on.
     pub monitor: MonitorPick,
@@ -2806,6 +2812,42 @@ mod tests {
         for key in ["gaps", "border", "hotkeys", "fleets", "accounts"] {
             assert!(schema["properties"][key].is_object(), "{key}");
         }
+    }
+
+    #[test]
+    fn the_schema_bounds_each_number_as_the_loader_does() {
+        let schema: serde_json::Value = serde_json::from_str(&Config::schema()).unwrap();
+        let bounds = |def: &str, key: &str| {
+            let p = &schema["$defs"][def]["properties"][key];
+            (p["minimum"].as_i64(), p["maximum"].as_i64())
+        };
+        assert_eq!(
+            bounds("Fleet", "count"),
+            (Some(1), Some(i64::from(MAX_FLEET)))
+        );
+        assert_eq!(bounds("Account", "warn"), (Some(1), Some(100)));
+        assert_eq!(bounds("StopAt", "share"), (Some(1), Some(100)));
+        assert_eq!(bounds("StopAt", "last_minutes"), (Some(1), Some(10_080)));
+        assert_eq!(bounds("Gaps", "outer"), (Some(0), Some(1000)));
+        assert_eq!(bounds("Gaps", "inner"), (Some(0), Some(1000)));
+        assert_eq!(bounds("Border", "width"), (Some(0), Some(64)));
+        assert_eq!(bounds("Border", "offset"), (Some(-64), Some(64)));
+        let fleet = |key: &str, n: i64| {
+            Config::from_json(&format!(r#"{{"fleets":[{{"name":"a","{key}":{n}}}]}}"#)).is_ok()
+        };
+        assert!(
+            !fleet("count", 0) && fleet("count", 1) && fleet("count", 16) && !fleet("count", 17)
+        );
+        let top = |key: &str, inner: &str| {
+            Config::from_json(&format!(r#"{{"{key}":{{{inner}}}}}"#)).is_ok()
+        };
+        assert!(top("gaps", r#""outer":0,"inner":1000"#) && !top("gaps", r#""outer":-1"#));
+        assert!(!top("gaps", r#""inner":1001"#));
+        assert!(
+            top("border", r#""width":0,"offset":-64"#)
+                && top("border", r#""width":64,"offset":64"#)
+        );
+        assert!(!top("border", r#""width":65"#) && !top("border", r#""offset":-65"#));
     }
 
     // Windows only, as the tests that call it: off Windows it is never used.
