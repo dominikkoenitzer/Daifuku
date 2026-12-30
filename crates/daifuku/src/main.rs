@@ -1946,12 +1946,28 @@ fn group_cmd(
     };
     // Only now: Ctrl+C while waiting for the turn ends the wait.
     job::outlive_ctrl_c();
-    let mut command = std::process::Command::new(program);
-    command.args(args);
-    if queue {
-        command.env(job::IN_HEAVY, "1");
+    let start = |program: &std::ffi::OsStr| {
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        if queue {
+            command.env(job::IN_HEAVY, "1");
+        }
+        command.spawn()
+    };
+    let mut started = program.clone();
+    let mut spawned = start(program);
+    // Windows adds only `.exe` to a bare name; a terminal also runs a script such as `npm.cmd`.
+    if matches!(&spawned, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && let Some(script) = script_on_path(
+            program,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        )
+    {
+        spawned = start(script.as_os_str());
+        started = script.into_os_string();
     }
-    let code = match command.spawn() {
+    let code = match spawned {
         Ok(mut child) => {
             job::running(child.id());
             child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
@@ -1959,7 +1975,7 @@ fn group_cmd(
         Err(e) => {
             eprintln!(
                 "daifuku: could not start {}: {}",
-                program.to_string_lossy(),
+                started.to_string_lossy(),
                 io_reason(&e)
             );
             std::process::exit(1);
@@ -1975,6 +1991,42 @@ fn group_cmd(
 fn group_cmd(_: daifuku_core::config::Priority, _: bool, _: &[std::ffi::OsString]) -> ExitCode {
     eprintln!("daifuku runs on Windows only");
     ExitCode::FAILURE
+}
+
+/// The script a bare `program` names on `path`, found as a terminal finds
+/// it, with each of `pathext` in turn in each folder.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn script_on_path(
+    program: &std::ffi::OsStr,
+    path: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let mut parts = std::path::Path::new(program).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return None;
+    }
+    let pathext = pathext.map_or_else(
+        || ".COM;.EXE;.BAT;.CMD".to_owned(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let extensions: Vec<&str> = pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|e| e.starts_with('.'))
+        .collect();
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            extensions.iter().find_map(|ext| {
+                let mut name = program.to_owned();
+                name.push(ext);
+                let found = dir.join(name);
+                found.is_file().then_some(found)
+            })
+        })
 }
 
 /// A window handle as `daifuku label` takes it.
@@ -2579,6 +2631,45 @@ mod tests {
         assert!(may_work_a_backlog(&Err(
             "line 9 column 20: a comma or a } is missing".into()
         )));
+    }
+
+    #[test]
+    fn a_bare_program_name_finds_a_script_on_path_as_a_terminal_does() {
+        use std::ffi::OsStr;
+        let root = std::env::temp_dir().join(format!("daifuku-script-{}", std::process::id()));
+        let (first, second, empty) = (root.join("first"), root.join("second"), root.join("empty"));
+        for d in [&first, &second, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(second.join("npm.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(second.join("npm.bat"), "@echo off\r\n").unwrap();
+        std::fs::write(first.join("tool.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(second.join("tool.bat"), "@echo off\r\n").unwrap();
+        let path = std::env::join_paths([&empty, &first, &second]).unwrap();
+        let ext = OsStr::new(".com;.exe;.bat;.cmd");
+        let find = |name: &str| script_on_path(OsStr::new(name), Some(&path), Some(ext));
+        // In one folder, PATHEXT's order; across folders, PATH's.
+        assert_eq!(find("npm"), Some(second.join("npm.bat")));
+        assert_eq!(find("tool"), Some(first.join("tool.cmd")));
+        // Windows' own PATHEXT is in capitals, its file names in any case.
+        let upper = script_on_path(
+            OsStr::new("npm"),
+            Some(&path),
+            Some(OsStr::new(".CMD;.EXE")),
+        );
+        assert_eq!(upper, cfg!(windows).then(|| second.join("npm.CMD")));
+        assert_eq!(find("missing"), None);
+        // A name with a folder in it is not looked up on PATH.
+        assert_eq!(
+            find(&format!("second{}npm", std::path::MAIN_SEPARATOR)),
+            None
+        );
+        assert_eq!(script_on_path(OsStr::new("npm"), None, Some(ext)), None);
+        // Without PATHEXT, the one Windows sets.
+        let only = std::env::join_paths([&second]).unwrap();
+        let found = script_on_path(OsStr::new("npm"), Some(&only), None);
+        assert_eq!(found.is_some(), cfg!(windows), "{found:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
