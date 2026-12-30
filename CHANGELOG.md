@@ -6,16 +6,20 @@
   Without one, every terminal asks whether you trust your profile folder.
 - `daifuku config` says that a file with a mistake is not used, and which
   command says what is wrong.
-- `daifuku task` marks a task whose folder an agent made in `claims` as taken by
-  hand, and `--json` has it as `taken`. It looked free.
-- With 256 tasks out, `daifuku task` names no next one and says why.
+- `daifuku task` marks a task as taken by hand when `claims` has a folder with
+  its id, and `--json` has it as `taken`. It looked free.
+- With 256 tasks handed out, the most at once, `daifuku task` names no next one
+  and says why. It named one that did not go out.
 - The schema for the config has the same limits for numbers as the program, so
   an editor shows a wrong one while you type.
-- After a limit was reset early and reached again, the next reset is told too.
+- When a window ends a little later than first reported and its stop is told
+  again in between, `daifuku events` tells the later reset too. It was missing,
+  so the stop seemed to hold on.
 - `daifuku group` and `daifuku heavy` find a script by its bare name, so
   `daifuku heavy -- npm test` runs `npm.cmd`.
-- `stop-agents` ends with exit code 1 when a terminal stayed open, and `restore`
-  when a peer did not open. Both ended with 0, so a script went on.
+- `stop-agents` ends with exit code 1 when a terminal it closes is still open,
+  and `restore` when a terminal did not open, unless its session runs already.
+  Both ended with 0, so a script went on.
 
 ## 0.4.9, 2026-12-30
 
