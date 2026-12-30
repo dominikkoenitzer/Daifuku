@@ -284,7 +284,9 @@ enum Command {
         /// Print each new event as it comes, until stopped.
         #[arg(long)]
         follow: bool,
-        /// Only the events numbered above this one.
+        /// Only the events numbered above this one. With `--follow`, a new
+        /// daemon below it is followed from its first event, and one already
+        /// past it cannot be told from the old one.
         #[arg(long, value_parser = parse_digits::<u64>)]
         after: Option<u64>,
         #[command(flatten)]
@@ -2271,7 +2273,9 @@ fn follow_events(
     loop {
         match ask(after.unwrap_or(0)) {
             Ok((events, last, started_at)) => {
-                if daemon.replace(started_at).is_some_and(|d| d != started_at) {
+                // A latest number below the place asked from is a new daemon's.
+                let restarted = daemon.replace(started_at).is_some_and(|d| d != started_at);
+                if restarted || after.is_some_and(|a| last < a) {
                     after = Some(0);
                     continue;
                 }
@@ -3396,7 +3400,14 @@ mod tests {
             after,
             |after| {
                 asked.borrow_mut().push(after);
-                left.borrow_mut().next().unwrap()
+                // As the daemon does, only the events above `after`.
+                left.borrow_mut().next().unwrap().map(|(events, last, at)| {
+                    (
+                        events.into_iter().filter(|e| e.seq > after).collect(),
+                        last,
+                        at,
+                    )
+                })
             },
             |e| printed.push(e.seq),
             || installing(asked.borrow().len()),
@@ -3448,6 +3459,27 @@ mod tests {
         // `daifuku stop` holds no install: it ends at once.
         let (printed, asked, _) = follow_events_on(None, answers(), |_| false);
         assert_eq!((printed, asked), (Vec::new(), vec![0, 5]));
+    }
+
+    #[test]
+    fn events_follow_after_a_number_a_new_daemon_has_not_reached_prints_all_of_its() {
+        let answers = vec![
+            Ok((Vec::new(), 3, 200)),
+            Ok((logged(1..=3), 3, 200)),
+            Ok((logged(4..=4), 4, 200)),
+            not_running(),
+        ];
+        let (printed, asked, _) = follow_events_on(Some(40), answers, |_| false);
+        assert_eq!(printed, vec![1, 2, 3, 4]);
+        assert_eq!(asked, vec![40, 0, 3, 4]);
+        // One the daemon has reached is a place in its own events.
+        let answers = vec![
+            Ok((logged(41..=42), 42, 200)),
+            Ok((Vec::new(), 42, 200)),
+            not_running(),
+        ];
+        let (printed, asked, _) = follow_events_on(Some(40), answers, |_| false);
+        assert_eq!((printed, asked), (vec![41, 42], vec![40, 42, 42]));
     }
 
     #[test]
