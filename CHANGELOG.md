@@ -20,6 +20,12 @@
 - `stop-agents` ends with exit code 1 when a terminal it closes is still open,
   and `restore` when a terminal did not open, unless its session runs already.
   Both ended with 0, so a script went on.
+- A terminal opens when the path of its shell or of `daifuku.exe` holds a
+  semicolon. Windows Terminal cut the command there.
+- `daifuku wait` with a label that two terminals share stops and says so, as
+  `close` does. It waited for one of the two.
+- An empty command in PowerShell opens the shell. It got an option without a
+  value.
 
 ## 0.4.9, 2026-12-30
 
