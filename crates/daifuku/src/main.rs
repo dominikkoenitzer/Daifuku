@@ -2549,7 +2549,7 @@ fn since(seconds: u64) -> String {
 }
 
 /// What `daifuku config` says once the file is open.
-const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and `daifuku config validate` says what is wrong. While Daifuku runs, the settings from before stay; started with such a file, it uses the defaults until the file is right.";
+const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and `daifuku config validate` says what is wrong. While Daifuku runs, the settings from before stay; started with such a file, it uses the defaults until the file is right. A change to `elevated` takes `daifuku install`, twice to turn it on.";
 
 #[cfg(test)]
 mod tests {
@@ -2559,6 +2559,11 @@ mod tests {
     fn after_opening_the_config_it_says_what_a_mistake_does() {
         assert!(AFTER_CONFIG.contains("A file with a mistake is not used"));
         assert!(AFTER_CONFIG.contains("`daifuku config validate`"));
+    }
+
+    #[test]
+    fn after_opening_the_config_it_says_what_elevated_takes() {
+        assert!(AFTER_CONFIG.contains("A change to `elevated` takes `daifuku install`, twice"));
     }
 
     #[test]
