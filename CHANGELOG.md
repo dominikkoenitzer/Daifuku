@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.10, 2026-12-31
 
 - The last line of `install` says to give a Claude Code fleet a folder first.
   Without one, every terminal asks whether you trust your profile folder.
