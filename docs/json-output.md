@@ -63,7 +63,8 @@ it prints the local status instead, with exit code 0. `open` fails with code
 `daemon` when it started fewer terminals than the fleet has, and `close`
 when one is still open after the wait; the message counts them.
 `daifuku doctor --json` works from any terminal and says whether the daemon
-runs.
+runs. While the daemon is busy with another command it can take almost four
+minutes to print its report; it says so on standard error as the wait begins.
 
 ### `status`
 
