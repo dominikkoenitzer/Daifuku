@@ -2070,6 +2070,8 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     doctor.check(running, "daemon running", &start_fix);
 
     let elevated = process::current_is_elevated();
+    // The daemon's own logs, once its answer tells whether it runs elevated.
+    let mut logs_elevated = wants_elevated;
     if running {
         let mut told = false;
         let start = Instant::now();
@@ -2101,6 +2103,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
             _ => None,
         };
         let rights = config::rights_as_asked(asked, status, refused, elevated);
+        logs_elevated = config::logs_elevated(wants_elevated, status, refused, elevated);
         // From an ordinary terminal only a mismatch is said; the note below follows in any case.
         if let Some(ok) = rights.filter(|&ok| !ok || status.is_some()) {
             doctor.check(
@@ -2160,7 +2163,7 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
             ),
         }
     }
-    if let Some(logs) = paths::log_dir(wants_elevated) {
+    if let Some(logs) = paths::log_dir(logs_elevated) {
         (doctor.report)(Finding::Logs(logs.display().to_string()));
     }
     doctor.ok

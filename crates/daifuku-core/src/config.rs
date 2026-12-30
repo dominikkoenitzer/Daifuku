@@ -91,6 +91,14 @@ pub fn rights_as_asked(
     Some(asked? == daemon_elevated(status, refused, terminal)?)
 }
 
+/// Whether the logs doctor names are an elevated daemon's: those of the
+/// daemon that runs when its answer tells, as [`daemon_elevated`] takes it,
+/// and otherwise of the one the config asks for, `wants`.
+#[must_use]
+pub fn logs_elevated(wants: bool, status: Option<bool>, refused: bool, terminal: bool) -> bool {
+    daemon_elevated(status, refused, terminal).unwrap_or(wants)
+}
+
 /// The whole config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -1760,6 +1768,26 @@ mod tests {
         for (refused, terminal) in [(false, false), (false, true), (true, true)] {
             assert_eq!(rights_as_asked(Some(false), None, refused, terminal), None);
             assert_eq!(daemon_elevated(None, refused, terminal), None);
+        }
+    }
+
+    #[test]
+    fn doctor_names_the_logs_of_the_daemon_that_runs() {
+        for wants in [false, true] {
+            for daemon in [false, true] {
+                for terminal in [false, true] {
+                    let refused = daemon && !terminal;
+                    let status = (!refused).then_some(daemon);
+                    assert_eq!(
+                        logs_elevated(wants, status, refused, terminal),
+                        daemon,
+                        "wants {wants}, daemon {daemon}, terminal {terminal}"
+                    );
+                }
+            }
+            // No answer that tells: the daemon the config asks for.
+            assert_eq!(logs_elevated(wants, None, false, false), wants);
+            assert_eq!(logs_elevated(wants, None, true, true), wants);
         }
     }
 
