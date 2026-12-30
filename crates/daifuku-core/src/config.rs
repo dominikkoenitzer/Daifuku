@@ -1169,14 +1169,19 @@ pub enum ConfigError {
     /// A path in which a single backslash was read with the letter after it:
     /// `\t` in `C:\temp` is a tab.
     #[error(
-        "{}: `{key}` holds a tab, a line break or the like, because a backslash must be written twice, as in \"C:\\\\work\"",
-        one_line(.place)
+        "{}: `{key}` has a single backslash{}, but a backslash must be written twice, as in \"C:\\\\work\"",
+        one_line(.place),
+        .line.map_or_else(String::new, |n| format!(" on line {n}"))
     )]
     SingleBackslash {
         /// The fleet or account.
         place: String,
         /// The key the path is under.
         key: &'static str,
+        /// What was read, with the tab or the like in it.
+        value: String,
+        /// The line of the file it is in, from 1.
+        line: Option<usize>,
     },
     /// A hotkey that does not parse.
     #[error("hotkey `{}`: {}", one_line(.text), one_line(.reason))]
@@ -1442,6 +1447,25 @@ fn single_backslash(path: &Path) -> bool {
     path.to_string_lossy().chars().any(|c| c < ' ')
 }
 
+/// The text of `path`, empty for none.
+fn written(path: Option<&Path>) -> String {
+    path.map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+}
+
+/// The line of `text`, from 1, on which `key` has `value`.
+fn line_of(text: &str, key: &str, value: &str) -> Option<usize> {
+    let quoted = format!("\"{key}\"");
+    text.match_indices(&quoted).find_map(|(at, _)| {
+        let rest = text[at + quoted.len()..].trim_start().strip_prefix(':')?;
+        let read = serde_json::Deserializer::from_str(rest)
+            .into_iter::<String>()
+            .next()?
+            .ok()?;
+        let start = text.len() - rest.trim_start().len();
+        (read == value).then(|| text[..start].matches('\n').count() + 1)
+    })
+}
+
 /// Whether a path in `command` was pasted with single backslashes. A tab or
 /// line break may be meant in a command, but not right after a drive, where
 /// every pasted path that JSON takes has one: `C:\tools`, never `C:\src`.
@@ -1524,7 +1548,17 @@ impl Config {
                 .map_err(|e| ConfigError::Parse(plain_json_error(&e)))?
                 .0
         };
-        config.validate()?;
+        config.validate().map_err(|e| match e {
+            ConfigError::SingleBackslash {
+                place, key, value, ..
+            } => ConfigError::SingleBackslash {
+                line: line_of(text, key, &value),
+                place,
+                key,
+                value,
+            },
+            other => other,
+        })?;
         Ok(config)
     }
 
@@ -1594,6 +1628,8 @@ impl Config {
                     return Err(ConfigError::SingleBackslash {
                         place: format!("fleet `{}`", fleet.name),
                         key,
+                        value: written(path.as_deref()),
+                        line: None,
                     });
                 }
             }
@@ -1605,6 +1641,8 @@ impl Config {
                 return Err(ConfigError::SingleBackslash {
                     place: format!("fleet `{}`", fleet.name),
                     key: "command",
+                    value: fleet.command.clone().unwrap_or_default(),
+                    line: None,
                 });
             }
             if fleet.backlog.as_deref().is_some_and(|b| !b.is_absolute()) {
@@ -1705,6 +1743,8 @@ impl Config {
                     return Err(ConfigError::SingleBackslash {
                         place: format!("account `{name}`"),
                         key,
+                        value: written(path.as_deref()),
+                        line: None,
                     });
                 }
             }
@@ -2238,6 +2278,27 @@ mod tests {
             let message = Config::from_json(text).unwrap_err().to_string();
             assert!(message.starts_with(place), "{message}");
         }
+    }
+
+    #[test]
+    fn a_single_backslash_is_refused_with_its_line() {
+        let text = concat!(
+            "{\r\n  \"fleets\": [\r\n",
+            r#"    { "name": "a", "directory": "C:\\work" },"#,
+            "\r\n    {\r\n      \"name\": \"b\",\r\n",
+            r#"      "directory": "C:\temp""#,
+            "\r\n    }\r\n  ]\r\n}"
+        );
+        assert_eq!(
+            Config::from_json(text).unwrap_err().to_string(),
+            r#"fleet `b`: `directory` has a single backslash on line 6, but a backslash must be written twice, as in "C:\\work""#
+        );
+        let command = "{\"fleets\":[\n{\"name\":\"a\",\n\"command\":\n\"C:\\tools\\\\new.bat\"}]}";
+        let message = Config::from_json(command).unwrap_err().to_string();
+        assert!(
+            message.starts_with("fleet `a`: `command` has a single backslash on line 4"),
+            "{message}"
+        );
     }
 
     #[test]

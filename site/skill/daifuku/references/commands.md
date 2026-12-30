@@ -48,6 +48,8 @@ fleets
 
 agents
   <state>  <time in state>  <window title>  (<window handle>)
+             label <its label, else its fleet and number>
+             account <the account it runs on>, past its warn
              in <the folder its session works in>
              asks: <what it asks, while it waits>
 
@@ -55,9 +57,9 @@ usage
   <account or folder>  5h <used>%, <n> over pace, <time> left; week <used>%, <n> under pace, <time> left; <age> ago; warns at <warn>%
 ```
 
-`usage` lists each account a status line reported for, most recent first, and is left out when none has. Pace is how far use is ahead of an even spread over the window. A window that has reset since reads `reset since`. `past its warn at 77%` means the account's terminals show the warning border colour.
+`usage` lists each account a status line reported for, most recent first, and is left out when none has. Pace is how far use is ahead of an even spread over the window. A window that has reset since reads `reset since`. `past its warn at 77%` means the account's terminals show the warning border colour, and their `account` lines end in `, past its warn`.
 
-Agents are listed most urgent first: waiting, failed, working, done, and within each state the one in it longest first. Times read `41s`, `3m 12s`, `2h 5m`. `none open` and `none reporting` mean there is nothing in that list. The `in` and `asks:` lines appear only when the agent's hooks reported them. A hotkey another program holds ends in `: refused, another program holds it`.
+Agents are listed most urgent first: waiting, failed, working, done, and within each state the one in it longest first. Times read `41s`, `3m 12s`, `2h 5m`. `none open` and `none reporting` mean there is nothing in that list. The `label` line appears only when the agent has a label or a fleet, and the `account` line only when it runs on an account named under `accounts` in the config. The `in` and `asks:` lines appear only when the agent's hooks reported them. A hotkey another program holds ends in `: refused, another program holds it`.
 
 ### `daifuku status --json`
 
@@ -70,7 +72,7 @@ Fields of a status reply: `result` (`"status"`), `version`, `config`, `elevated`
 One line, for example:
 
 ```text
-daifuku 0.4.9 installed, daemon running, logon task registered, config valid (C:\ProgramData\Daifuku\daifuku.json); fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status
+daifuku 0.4.10 installed, daemon running, logon task registered, config valid (C:\ProgramData\Daifuku\daifuku.json); fleets, agents and hotkeys need an administrator terminal: open Terminal as administrator (Win+X, then Terminal (Admin), or Windows PowerShell (Admin) on Windows 10) and run: daifuku status
 ```
 
 With `--json`, one object: `result` (`"local_status"`), `version` (this `daifuku`), `installed`, `installed_version` (null when not known), `daemon_running` (a `daifukud.exe` process in this session), `logon_task`, `config` (the path), `config_exists`, `config_valid` (true when there is no file: the defaults apply), `config_error` (null when valid), `live_state` and `message`. Exit code 0 whatever it says. `live_state` is `"not_running"` when an ordinary daemon is installed but not running, or is just starting or stopping: the next agent hook or daemon command other than `status` and `stop` starts it, and `daifuku reload` does so without opening anything. It is also `"not_running"` when Daifuku is not installed (`installed` is `false`) and no daemon runs: installing it is the way on. Otherwise it is `"needs_administrator_terminal"`: for fleets, agents and hotkeys, give the user the command to run in an administrator terminal.

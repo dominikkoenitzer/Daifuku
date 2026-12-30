@@ -360,7 +360,10 @@ tells nothing.
 With `--follow`, each line is one of `events[]` as it comes, starting from
 now, or after `--after` when it is given. It asks the daemon every two
 seconds, and when a new daemon answered since, it prints all of that one's
-events. When the daemon cannot be asked, it prints the error and exits.
+events, as it does when the first daemon to answer has a latest number below
+`--after`; one already past it cannot be told from the old one. When the
+daemon cannot be asked, it prints the error and exits, but it waits out an
+install or uninstall that runs.
 
 ### `status` from a terminal that is not elevated, when the daemon does not answer it
 

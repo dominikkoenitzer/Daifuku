@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.10, 2026-12-31
 
 - The last line of `install` says to give a Claude Code fleet a folder first.
   Without one, every terminal asks whether you trust your profile folder.
@@ -10,8 +10,9 @@
   write it. `C:\repos\trading` or `C:\temp` passed the check, with a tab or line
   break in it, and the fleet opened in your profile folder.
   The same goes for a path in a fleet's `command`, such as `C:\tools\new.bat`.
-  After the update such a config is not used until the path is mended;
-  `daifuku config validate` names the fleet or account.
+  `install` and `daifuku config validate` name the line, and an update stops
+  before it changes anything, so the version you have and its fleets run on
+  until the path is mended.
 - `daifuku config` says that a file with a mistake is not used, and which
   command says what is wrong.
 - `daifuku task` marks a task as taken by hand when `claims` has a folder with
@@ -48,6 +49,15 @@
   gone.
 - `uninstall --purge` goes on when a file in one data folder is in use, removes
   the other, and says which one to delete by hand.
+- After an install, terminals keep the labels `daifuku label` gave them, and one
+  whose account is past its `warn` keeps the warning colour. Both were gone once
+  the new daemon had started.
+- `daifuku wait` and `daifuku events --follow` go on through an install. They
+  ended with "not running" while it replaced the daemon.
+- `daifuku events --follow --after` with a number past the latest starts with
+  the new daemon's first event. After an install it stayed silent.
+- `daifuku status` shows each agent's label, its account when that is one in
+  the config, and when the account is past its warning. Only `--json` had them.
 
 ## 0.4.9, 2026-12-30
 

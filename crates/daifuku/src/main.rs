@@ -50,7 +50,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use daifuku_core::config::Config;
-use daifuku_core::protocol::Request;
+use daifuku_core::protocol::{LoggedEvent, Request};
 use output::{ErrorCode, ErrorDoc, Finding};
 
 // The `--json` flag, the same on every command that takes it. A doc comment
@@ -284,7 +284,9 @@ enum Command {
         /// Print each new event as it comes, until stopped.
         #[arg(long)]
         follow: bool,
-        /// Only the events numbered above this one.
+        /// Only the events numbered above this one. With `--follow`, a new
+        /// daemon below it is followed from its first event, and one already
+        /// past it cannot be told from the old one.
         #[arg(long, value_parser = parse_digits::<u64>)]
         after: Option<u64>,
         #[command(flatten)]
@@ -2156,6 +2158,7 @@ fn wait_cmd(target: &str, until: wait::Until, timeout: u64, json: bool) -> ExitC
         std::time::Duration::from_secs(timeout),
         status,
         daifuku_win::window::exists,
+        daifuku_win::setup::install_running,
         // Twice a second, so a short turn is seen working.
         || std::thread::sleep(std::time::Duration::from_millis(500)),
         || start.elapsed(),
@@ -2211,46 +2214,82 @@ fn events_cmd(after: Option<u64>, follow: bool, json: bool) -> ExitCode {
             json,
         );
     }
-    let fail = |code: ErrorCode, message: &str| {
-        if json {
-            fail_json(code, message)
-        } else {
-            eprintln!("daifuku: {message}");
-            ExitCode::FAILURE
-        }
-    };
     let asked = events_line(after, json);
-    let mut after = after;
-    let mut daemon = None;
-    loop {
-        let request = Request::Events {
-            after: after.unwrap_or(0),
-        };
-        let (events, last, started_at) = match ask(&request, &asked, None) {
-            Ok(Response::Events {
+    let start = std::time::Instant::now();
+    let failed = |code, message| wait::Unanswered {
+        code,
+        message,
+        busy: false,
+    };
+    let end = follow_events(
+        after,
+        |after| match ask(&Request::Events { after }, &asked, None)? {
+            Response::Events {
                 events,
                 last,
                 started_at,
-            }) => (events, last, started_at),
-            Ok(Response::Error { message }) => return fail(reply_error_code(&message), &message),
-            Ok(_) => return fail(ErrorCode::Ipc, "the daemon did not answer with its events"),
-            Err(e) => return fail(e.code, &e.message),
-        };
-        if daemon.replace(started_at).is_some_and(|d| d != started_at) {
-            after = Some(0);
-            continue;
-        }
-        if after.is_some() {
-            for e in &events {
-                if json {
-                    println!("{}", output::ascii_json(&output::to_json(e)));
-                } else {
-                    println!("{}", e.event.line());
-                }
+            } => Ok((events, last, started_at)),
+            Response::Error { message } => Err(failed(reply_error_code(&message), message)),
+            _ => Err(failed(
+                ErrorCode::Ipc,
+                "the daemon did not answer with its events".to_owned(),
+            )),
+        },
+        |e| {
+            if json {
+                println!("{}", output::ascii_json(&output::to_json(e)));
+            } else {
+                println!("{}", e.event.line());
             }
+        },
+        daifuku_win::setup::install_running,
+        || std::thread::sleep(std::time::Duration::from_secs(2)),
+        || start.elapsed(),
+    );
+    if json {
+        fail_json(end.code, &end.message)
+    } else {
+        eprintln!("daifuku: {}", end.message);
+        ExitCode::FAILURE
+    }
+}
+
+/// Follows the events from `after`, from now without it: asks with `ask` for
+/// the ones after the place reached, hands each new one to `print`, and
+/// pauses with `pause` between two asks. A daemon that does not answer while
+/// an install runs, as `installing` says, is asked again. Returns the failure
+/// that ended it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn follow_events(
+    mut after: Option<u64>,
+    mut ask: impl FnMut(u64) -> Result<(Vec<LoggedEvent>, u64, u64), wait::Unanswered>,
+    mut print: impl FnMut(&LoggedEvent),
+    installing: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+    waited: impl Fn() -> std::time::Duration,
+) -> wait::Unanswered {
+    let mut daemon = None;
+    let mut install = None;
+    loop {
+        match ask(after.unwrap_or(0)) {
+            Ok((events, last, started_at)) => {
+                // A latest number below the place asked from is a new daemon's.
+                let restarted = daemon.replace(started_at).is_some_and(|d| d != started_at);
+                if restarted || after.is_some_and(|a| last < a) {
+                    after = Some(0);
+                    continue;
+                }
+                if after.is_some() {
+                    for e in &events {
+                        print(e);
+                    }
+                }
+                after = Some(last);
+            }
+            Err(_) if wait::outlasts_install(installing(), &mut install, waited()) => {}
+            Err(e) => return e,
         }
-        after = Some(last);
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        pause();
     }
 }
 
@@ -2577,12 +2616,25 @@ fn heading(a: &daifuku_core::protocol::AgentWindow) -> String {
     )
 }
 
-/// The lines under an agent in `daifuku status`: the folder it works in,
-/// and what it asks while it waits. Both are what a hook said, so each goes
-/// through `one_line` and stays on its line.
+/// The lines under an agent in `daifuku status`: its label, its account and
+/// whether that is past its warn, the folder it works in, and what it asks
+/// while it waits. Each can come from a hook, so each goes through
+/// `one_line` and stays on its line.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn details(a: &daifuku_core::protocol::AgentWindow) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(label) = &a.label {
+        lines.push(format!("label {}", one_line(label)));
+    }
+    // The warning colour has no width of its own, so the words carry it too.
+    match (&a.account, a.warning) {
+        (Some(account), true) => {
+            lines.push(format!("account {}, past its warn", one_line(account)));
+        }
+        (Some(account), false) => lines.push(format!("account {}", one_line(account))),
+        (None, true) => lines.push("its account is past its warn".to_owned()),
+        (None, false) => {}
+    }
     if let Some(cwd) = &a.cwd {
         lines.push(format!("in {}", one_line(cwd)));
     }
@@ -2897,6 +2949,88 @@ mod tests {
         assert!(json.contains(r#""cwd":"a\u2028b\u2029c""#));
         a.cwd = None;
         assert!(details(&a).is_empty());
+    }
+
+    #[test]
+    fn status_names_each_agent_by_its_label() {
+        use daifuku_core::protocol::AgentWindow;
+        use daifuku_core::state::AgentState;
+        let agent = |window, label: Option<&str>| AgentWindow {
+            window,
+            title: "claude".into(),
+            state: AgentState::Working,
+            for_seconds: 0,
+            label: label.map(str::to_owned),
+            fleet: None,
+            session_id: None,
+            cwd: Some("C:\\src".into()),
+            last_tool: None,
+            last_message: None,
+            transcript_path: None,
+            account: None,
+            warning: false,
+        };
+        // Six alike titles: the label is what `wait` and `close --terminal` take.
+        let site = agent(0x1005e, Some("site"));
+        let lines = [vec![heading(&site)], details(&site)].concat();
+        assert!(lines.iter().any(|l| l.contains("site")), "{lines:?}");
+        assert_eq!(details(&site), ["label site", "in C:\\src"]);
+        // The fleet's name and number stand in for a label, and read the same way.
+        assert_eq!(
+            details(&agent(2, Some("agents 2"))),
+            ["label agents 2", "in C:\\src"]
+        );
+        // A label comes from a hook's session too, so it stays on its line.
+        assert_eq!(
+            details(&agent(3, Some("site\r\nfake line\u{202e}x"))),
+            ["label site  fake line x", "in C:\\src"]
+        );
+        assert_eq!(details(&agent(4, None)), ["in C:\\src"]);
+    }
+
+    #[test]
+    fn status_names_the_account_an_agent_runs_on_and_its_warning() {
+        use daifuku_core::protocol::AgentWindow;
+        use daifuku_core::state::AgentState;
+        let agent = |state, account: Option<&str>, warning| AgentWindow {
+            window: 1,
+            title: "claude".into(),
+            state,
+            for_seconds: 0,
+            label: None,
+            fleet: None,
+            session_id: None,
+            cwd: None,
+            last_tool: None,
+            last_message: None,
+            transcript_path: None,
+            account: account.map(str::to_owned),
+            warning,
+        };
+        // Two fleets on two accounts, one past its warn: the warned border differs only in colour.
+        assert_eq!(
+            details(&agent(AgentState::Working, Some("work"), true)),
+            ["account work, past its warn"]
+        );
+        assert_eq!(
+            details(&agent(AgentState::Working, Some("home"), false)),
+            ["account home"]
+        );
+        // Waiting keeps its own colour, but the account is past its warn all the same.
+        assert_eq!(
+            details(&agent(AgentState::Waiting, Some("work"), true)),
+            ["account work, past its warn"]
+        );
+        assert_eq!(
+            details(&agent(AgentState::Done, None, true)),
+            ["its account is past its warn"]
+        );
+        assert!(details(&agent(AgentState::Done, None, false)).is_empty());
+        // An account name is the config's, but it stays on its line like the rest.
+        assert_eq!(
+            details(&agent(AgentState::Done, Some("a\nb"), false)),
+            ["account a b"]
+        );
     }
     use clap::CommandFactory;
 
@@ -3342,6 +3476,105 @@ mod tests {
             };
             assert_eq!(back, request, "{line}");
         }
+    }
+
+    type EventsAnswer = Result<(Vec<LoggedEvent>, u64, u64), wait::Unanswered>;
+
+    /// [`follow_events`] from `after` on `answers`, one every two seconds,
+    /// with `installing` saying from the number of asks so far whether an
+    /// install runs: the numbers printed, each `after` asked for, and the end.
+    fn follow_events_on(
+        after: Option<u64>,
+        answers: Vec<EventsAnswer>,
+        installing: impl Fn(usize) -> bool,
+    ) -> (Vec<u64>, Vec<u64>, ErrorCode) {
+        let left = std::cell::RefCell::new(answers.into_iter());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut printed = Vec::new();
+        let end = follow_events(
+            after,
+            |after| {
+                asked.borrow_mut().push(after);
+                // As the daemon does, only the events above `after`.
+                left.borrow_mut().next().unwrap().map(|(events, last, at)| {
+                    (
+                        events.into_iter().filter(|e| e.seq > after).collect(),
+                        last,
+                        at,
+                    )
+                })
+            },
+            |e| printed.push(e.seq),
+            || installing(asked.borrow().len()),
+            || {},
+            || std::time::Duration::from_secs(2 * asked.borrow().len() as u64),
+        );
+        (printed, asked.into_inner(), end.code)
+    }
+
+    fn logged(seqs: std::ops::RangeInclusive<u64>) -> Vec<LoggedEvent> {
+        seqs.map(|seq| LoggedEvent {
+            seq,
+            age_seconds: 0,
+            event: daifuku_core::protocol::FleetEvent::Idle {
+                window: 7,
+                label: None,
+                fleet: "crew".into(),
+                task: format!("T{seq}"),
+            },
+        })
+        .collect()
+    }
+
+    fn not_running() -> EventsAnswer {
+        Err(wait::Unanswered {
+            code: ErrorCode::Ipc,
+            message: "not running".into(),
+            busy: false,
+        })
+    }
+
+    #[test]
+    fn events_follow_outlasts_an_install_but_not_a_stop() {
+        let answers = || {
+            vec![
+                Ok((Vec::new(), 5, 100)),
+                not_running(),
+                not_running(),
+                // The new daemon, three events in by the time it answers.
+                Ok((Vec::new(), 3, 200)),
+                Ok((logged(1..=3), 3, 200)),
+                not_running(),
+            ]
+        };
+        let (printed, asked, end) = follow_events_on(None, answers(), |n| (2..=3).contains(&n));
+        assert_eq!(printed, vec![1, 2, 3], "{asked:?}");
+        assert_eq!(asked, vec![0, 5, 5, 5, 0, 3]);
+        assert_eq!(end, ErrorCode::Ipc, "a stop after the install ends it");
+        // `daifuku stop` holds no install: it ends at once.
+        let (printed, asked, _) = follow_events_on(None, answers(), |_| false);
+        assert_eq!((printed, asked), (Vec::new(), vec![0, 5]));
+    }
+
+    #[test]
+    fn events_follow_after_a_number_a_new_daemon_has_not_reached_prints_all_of_its() {
+        let answers = vec![
+            Ok((Vec::new(), 3, 200)),
+            Ok((logged(1..=3), 3, 200)),
+            Ok((logged(4..=4), 4, 200)),
+            not_running(),
+        ];
+        let (printed, asked, _) = follow_events_on(Some(40), answers, |_| false);
+        assert_eq!(printed, vec![1, 2, 3, 4]);
+        assert_eq!(asked, vec![40, 0, 3, 4]);
+        // One the daemon has reached is a place in its own events.
+        let answers = vec![
+            Ok((logged(41..=42), 42, 200)),
+            Ok((Vec::new(), 42, 200)),
+            not_running(),
+        ];
+        let (printed, asked, _) = follow_events_on(Some(40), answers, |_| false);
+        assert_eq!((printed, asked), (vec![41, 42], vec![40, 42, 42]));
     }
 
     #[test]
