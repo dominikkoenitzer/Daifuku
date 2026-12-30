@@ -3024,20 +3024,27 @@ fn edit_agent_file(
     edit: impl FnOnce(&mut serde_json::Value) -> anyhow::Result<usize>,
 ) -> anyhow::Result<usize> {
     let profile = paths::profile_dir().context("no profile folder")?;
-    let run = || {
-        if !stays_inside(path, &profile) {
-            bail!(
-                "{} leads outside your profile, left untouched",
-                path.display()
-            );
-        }
-        edit_json(path, edit)
-    };
+    let run = || edit_inside(path, &profile, edit);
     // With the user's own rights, so a link swapped in while the file is
     // edited cannot lead the write anywhere the user may not write. Without
     // a desktop shell to borrow them from, as on a build server, the file is
     // left alone: the checks above alone do not close that gap.
     process::as_shell_user(run).unwrap_or_else(|e| Err(shell_refused(e, path)))
+}
+
+/// [`edit_json`] only while `path`, with every link followed, is inside `profile`.
+fn edit_inside(
+    path: &Path,
+    profile: &Path,
+    edit: impl FnOnce(&mut serde_json::Value) -> anyhow::Result<usize>,
+) -> anyhow::Result<usize> {
+    if !stays_inside(path, profile) {
+        bail!(
+            "{} leads outside your profile, left untouched",
+            path.display()
+        );
+    }
+    edit_json(path, edit)
 }
 
 /// Why an agent's settings file was not edited when the user's own rights
@@ -5646,6 +5653,51 @@ mod tests {
         assert!(made.status.success(), "{made:?}");
         assert!(inside, "a file yet to be made under the root");
         assert!(!through, "a junction that leads out of the root");
+    }
+
+    /// The README promises it: the edit that writes refuses a file a junction leads out to.
+    #[test]
+    fn a_settings_file_through_a_junction_out_of_the_profile_is_not_written() {
+        let base = std::env::temp_dir().join(format!("daifuku-edit-out-{}", std::process::id()));
+        let profile = base.join("profile");
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(profile.join(".codex")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let before = "{ \"theme\": \"dark\" }";
+        std::fs::write(outside.join("settings.json"), before).unwrap();
+        std::fs::write(profile.join(".codex").join("hooks.json"), before).unwrap();
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(profile.join(".claude"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        let add = |s: &mut serde_json::Value| {
+            s["hooks"] = serde_json::json!({});
+            Ok(1)
+        };
+        let through = edit_inside(
+            &profile.join(".claude").join("settings.json"),
+            &profile,
+            add,
+        );
+        let after = std::fs::read_to_string(outside.join("settings.json")).unwrap();
+        let inside = edit_inside(&profile.join(".codex").join("hooks.json"), &profile, add);
+        let written = std::fs::read_to_string(profile.join(".codex").join("hooks.json")).unwrap();
+        let _ = std::fs::remove_dir(profile.join(".claude"));
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let why = through.unwrap_err().to_string();
+        assert!(
+            why.ends_with("leads outside your profile, left untouched"),
+            "{why}"
+        );
+        assert_eq!(after, before, "the file outside is unchanged");
+        assert_eq!(inside.unwrap(), 1);
+        assert!(
+            written.contains("\"hooks\""),
+            "a file inside is still edited"
+        );
     }
 
     #[test]
