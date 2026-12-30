@@ -63,7 +63,7 @@ A list of fleets. Each opens with its own hotkey or with `daifuku open <name>`.
 ```json
 {
   "fleets": [
-    { "name": "agents", "count": 6, "monitor": "portrait" },
+    { "name": "agents", "count": 6, "monitor": "portrait", "directory": "C:\\src\\app" },
     {
       "name": "site",
       "count": 4,
@@ -334,7 +334,7 @@ folder Claude Code keeps its sign-in and settings in, the one it reads from
     "work": { "claude": "C:\\Users\\you\\.claude-work" }
   },
   "fleets": [
-    { "name": "agents", "count": 6, "monitor": "portrait" },
+    { "name": "agents", "count": 6, "monitor": "portrait", "directory": "C:\\src\\app" },
     { "name": "crew", "count": 3, "account": "work", "hotkey": "ctrl + alt + shift + w" }
   ]
 }

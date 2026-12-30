@@ -1347,11 +1347,31 @@ fn first_fleet_line(
             ));
         }
     };
+    let line = if kept.as_ref().is_ok_and(asks_for_trust) {
+        format!("{SET_A_FOLDER}\n{line}")
+    } else {
+        line
+    };
     // No key and no command opens anything without it.
     Some(if terminal {
         line
     } else {
         format!("Install Windows Terminal first.\n{line}")
+    })
+}
+
+/// What to do before a first fleet that [`asks_for_trust`].
+const SET_A_FOLDER: &str = "Give your fleet a folder first: run `daifuku config` and set `directory` in `fleets`. Without one its terminals start in your profile folder, and Claude Code asks in each of them whether you trust it.";
+
+/// Whether the first fleet runs Claude Code in the profile folder, the one
+/// folder whose trust Claude Code does not remember.
+fn asks_for_trust(config: &Config) -> bool {
+    config.fleets.first().is_some_and(|f| {
+        f.directory.is_none()
+            && f.command
+                .as_deref()
+                .and_then(|c| c.split_whitespace().next())
+                .is_some_and(|program| program.eq_ignore_ascii_case("claude"))
     })
 }
 
@@ -4803,6 +4823,28 @@ mod tests {
         assert_eq!(how_to_open(&c), None);
     }
 
+    /// The default config with a folder for its fleet, which needs no advice.
+    fn with_a_folder() -> Config {
+        let mut c = Config::default();
+        c.fleets[0].directory = Some(PathBuf::from(r"C:\code"));
+        c
+    }
+
+    #[test]
+    fn a_first_fleet_of_claude_without_a_folder_is_told_to_get_one_first() {
+        let line = |c: Config| first_fleet_line(&Ok(c), false, true, true).unwrap();
+        let plain = line(with_a_folder());
+        assert!(!plain.contains("`directory`"), "{plain}");
+        assert_eq!(
+            line(Config::default()),
+            format!("{SET_A_FOLDER}\n{plain}"),
+            "the folder comes before the key"
+        );
+        let mut other = Config::default();
+        other.fleets[0].command = Some("codex".to_owned());
+        assert_eq!(line(other), plain, "only Claude Code forgets the trust");
+    }
+
     #[test]
     fn an_install_whose_daemon_did_not_start_says_to_run_open() {
         let open = "Run `daifuku open` to start the daemon and your first fleet.";
@@ -4810,7 +4852,7 @@ mod tests {
         let again = format!(
             "{press}\nAfter you sign in to Windows again, run `daifuku open` once: the keys work from then on."
         );
-        let ordinary = Ok(Config::default());
+        let ordinary = Ok(with_a_folder());
         assert_eq!(
             first_fleet_line(&ordinary, false, true, true).as_deref(),
             Some(again.as_str())
@@ -4826,7 +4868,7 @@ mod tests {
         );
         let elevated = Ok(Config {
             elevated: true,
-            ..Config::default()
+            ..with_a_folder()
         });
         assert_eq!(
             first_fleet_line(&elevated, true, true, true).as_deref(),

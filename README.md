@@ -45,8 +45,8 @@ scripted ones.
 
 ## Configure
 
-Every key is optional, and the defaults work without editing. To change
-them, `daifuku config` opens `C:\ProgramData\Daifuku\daifuku.json` in your
+Every key is optional, but give a Claude Code fleet a `directory`, as said
+below. `daifuku config` opens `C:\ProgramData\Daifuku\daifuku.json` in your
 editor for `.json` files, or Notepad when there is none. While the daemon
 runs with your own rights, install lets you write that file. Once it sets
 `"elevated": true` only administrators may, so from an ordinary terminal
@@ -64,7 +64,7 @@ path to check another file first.
 ```json
 {
   "fleets": [
-    { "name": "agents", "count": 6, "monitor": "portrait" },
+    { "name": "agents", "count": 6, "monitor": "portrait", "directory": "C:\\src\\app" },
     {
       "name": "site",
       "count": 4,

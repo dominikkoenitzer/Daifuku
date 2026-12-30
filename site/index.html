@@ -405,14 +405,14 @@ footer p { margin: 0.3rem 0; }
 <div class="text">
 <p class="label">Config</p>
 <h2 id="ai-h">Every key is optional</h2>
-<p>The defaults work without editing. <code>daifuku config</code> opens the file, and the daemon picks up every saved change within two seconds.</p>
+<p>Give your fleet a <code>directory</code>; every other key can stay as it is. <code>daifuku config</code> opens the file, and the daemon picks up every saved change within two seconds.</p>
 <p>Set how many terminals a fleet opens, on which monitor, in which folder and with which key. <code>daifuku config validate</code> checks the file the way the daemon reads it.</p>
 </div>
 <div class="codecard" tabindex="0" role="region" aria-label="C:\ProgramData\Daifuku\daifuku.json">
 <p class="cap">C:\ProgramData\Daifuku\daifuku.json</p>
 <pre><code>{
   &quot;fleets&quot;: [
-    { &quot;name&quot;: &quot;agents&quot;, &quot;count&quot;: 6, &quot;monitor&quot;: &quot;portrait&quot; },
+    { &quot;name&quot;: &quot;agents&quot;, &quot;count&quot;: 6, &quot;monitor&quot;: &quot;portrait&quot;, &quot;directory&quot;: &quot;C:\\src\\app&quot; },
     {
       &quot;name&quot;: &quot;site&quot;,
       &quot;count&quot;: 4,
