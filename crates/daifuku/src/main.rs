@@ -3608,6 +3608,61 @@ mod tests {
         assert!(missing.is_empty(), "{missing:#?}");
     }
 
+    /// An elevated daemon's control pipe turns every command on it away from a
+    /// terminal that is not elevated, so the skill names each, `status` aside.
+    #[test]
+    fn the_skill_names_every_command_an_elevated_daemon_turns_away() {
+        let requests = [
+            Request::Open { fleet: None },
+            Request::Snap,
+            Request::Close { fleet: None },
+            Request::CloseAll,
+            Request::CloseTerminal {
+                terminal: "site".into(),
+            },
+            Request::StopAgents { dry_run: false },
+            Request::Next,
+            Request::Demo,
+            Request::Spawn(daifuku_core::peer::Spawn::default()),
+            Request::Label {
+                window: 1,
+                label: None,
+            },
+            Request::Restore {
+                dry_run: false,
+                forget: false,
+            },
+            Request::Status,
+            Request::Tasks,
+            Request::TaskRelease { id: "C6".into() },
+            Request::Events { after: 0 },
+            Request::Reload,
+            Request::Stop,
+        ];
+        let lines: Vec<String> = requests.iter().map(|r| command_line(r, false)).collect();
+        // `wait` asks the daemon for its status on the same pipe.
+        let names: std::collections::BTreeSet<&str> = lines
+            .iter()
+            .filter_map(|l| l.split(' ').nth(1))
+            .chain(["wait"])
+            .filter(|&n| n != "status")
+            .collect();
+        let skill = include_str!("../../../site/skill/daifuku/SKILL.md");
+        let listed = skill
+            .split("the daemon commands (")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .expect("SKILL.md lists the daemon commands");
+        let missing: Vec<&str> = names
+            .into_iter()
+            .filter(|n| !listed.contains(&format!("`{n}`")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "SKILL.md rule 4 should name {missing:?}"
+        );
+    }
+
     #[test]
     fn only_a_console_of_its_own_with_a_keyboard_offers_to_install() {
         assert_eq!(bare(true, true, false), Bare::Offer { elevate: true });
