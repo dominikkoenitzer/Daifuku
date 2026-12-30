@@ -1169,9 +1169,9 @@ pub enum ConfigError {
     /// A path in which a single backslash was read with the letter after it:
     /// `\t` in `C:\temp` is a tab.
     #[error(
-        "{}in `{key}` of {}, a backslash must be written twice, as in \"C:\\\\work\"",
-        .line.map_or_else(String::new, |n| format!("line {n}: ")),
-        one_line(.place)
+        "{}: `{key}` has a single backslash{}, but a backslash must be written twice, as in \"C:\\\\work\"",
+        one_line(.place),
+        .line.map_or_else(String::new, |n| format!(" on line {n}"))
     )]
     SingleBackslash {
         /// The fleet or account.
@@ -2291,12 +2291,12 @@ mod tests {
         );
         assert_eq!(
             Config::from_json(text).unwrap_err().to_string(),
-            r#"line 6: in `directory` of fleet `b`, a backslash must be written twice, as in "C:\\work""#
+            r#"fleet `b`: `directory` has a single backslash on line 6, but a backslash must be written twice, as in "C:\\work""#
         );
         let command = "{\"fleets\":[\n{\"name\":\"a\",\n\"command\":\n\"C:\\tools\\\\new.bat\"}]}";
         let message = Config::from_json(command).unwrap_err().to_string();
         assert!(
-            message.starts_with("line 4: in `command` of fleet `a`"),
+            message.starts_with("fleet `a`: `command` has a single backslash on line 4"),
             "{message}"
         );
     }

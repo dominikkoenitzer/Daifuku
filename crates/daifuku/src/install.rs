@@ -3307,7 +3307,7 @@ mod tests {
         let bad = "{\"fleets\":[\n{\"name\":\"bots\",\"directory\":\"C:\\repos\\trading\"}]}";
         assert_eq!(
             single_backslash_note(file, bad).unwrap(),
-            r#"not installed, nothing was changed: C:\ProgramData\Daifuku\daifuku.json, line 2: in `directory` of fleet `bots`, a backslash must be written twice, as in "C:\\work""#
+            r#"not installed, nothing was changed: C:\ProgramData\Daifuku\daifuku.json, fleet `bots`: `directory` has a single backslash on line 2, but a backslash must be written twice, as in "C:\\work""#
         );
         // A config that was no good before stops no install, as ever.
         for text in ["{", r#"{"fleets":[{"name":"a","directory":"C:\\repos"}]}"#] {
