@@ -63,7 +63,7 @@ Start an elevated daemon through its logon task, not by running `daifukud.exe` y
 
 ## The daemon does not answer
 
-Doctor waits about 20 seconds for a daemon busy with another command, such as opening a fleet. When it stays busy, doctor prints a restart that ends only this session's daemon:
+Doctor waits for a daemon busy with another command, such as opening a fleet, and calls it stuck only after 222 seconds, as long as the daemon lets one command run. When it stays busy, doctor prints a restart that ends only this session's daemon:
 
 ```powershell
 taskkill /F /FI "SESSION eq <session>" /IM daifukud.exe

@@ -2052,19 +2052,27 @@ pub fn doctor(report: &mut dyn FnMut(Finding)) -> bool {
     let elevated = process::current_is_elevated();
     if running {
         let mut told = false;
-        let reply = patient_status(BUSY_TRIES, || {
-            let reply = status_reply(
-                to_line(&Request::Status)
-                    .map_err(std::io::Error::other)
-                    .and_then(|l| send(Pipe::Control, &l, Duration::from_secs(2))),
-            );
-            if matches!(reply, StatusReply::Busy) && !std::mem::replace(&mut told, true) {
-                doctor.note(
-                    "daemon busy with another command, such as opening a fleet: waiting for it",
+        let start = Instant::now();
+        let reply = patient_status(
+            BUSY_LIMIT,
+            || start.elapsed(),
+            || {
+                let reply = status_reply(
+                    to_line(&Request::Status)
+                        .map_err(std::io::Error::other)
+                        .and_then(|l| send(Pipe::Control, &l, Duration::from_secs(2))),
                 );
-            }
-            reply
-        });
+                if matches!(reply, StatusReply::Busy) && !std::mem::replace(&mut told, true) {
+                    doctor.note(
+                    &format!(
+                        "daemon busy with another command, such as opening a fleet: waiting for it, and calling it stuck only after {} seconds",
+                        BUSY_LIMIT.as_secs()
+                    ),
+                );
+                }
+                reply
+            },
+        );
         match reply {
             StatusReply::Status(s) => {
                 doctor.check(
@@ -2177,8 +2185,8 @@ enum StatusReply {
     /// Nothing yet: another command, such as opening a fleet, holds the one
     /// control pipe.
     Busy,
-    /// Busy on every one of [`BUSY_TRIES`] asks: one command has held the
-    /// daemon far longer than any should.
+    /// Busy on every ask for [`BUSY_LIMIT`]: one command has held the
+    /// daemon longer than any should.
     Stuck,
     /// Windows refused the pipe. From a terminal that is not elevated, the
     /// daemon is: its pipe admits only elevated processes. An administrator
@@ -2192,10 +2200,16 @@ enum StatusReply {
     Silent,
 }
 
-/// How many times doctor asks a busy daemon before it counts it as stuck.
-/// Each ask waits up to two seconds for the pipe, so this is about twenty:
-/// opening a fleet takes a few.
+/// How many times stop asks a busy daemon. Each ask waits up to two seconds
+/// for the pipe, so this is about twenty: opening a fleet takes a few.
 const BUSY_TRIES: usize = 10;
+
+/// How long doctor waits for a busy daemon before it counts it as stuck: as
+/// long as the daemon lets one command run, so the largest fleet, each of
+/// whose terminals may take its whole show timeout, has opened by then.
+const BUSY_LIMIT: Duration = config::SHOW_TIMEOUT
+    .saturating_mul(config::MAX_FLEET)
+    .saturating_add(Duration::from_secs(30));
 
 /// The command that starts the daemon again after it is ended: an ordinary
 /// one on demand, an elevated one through its logon task `task`.
@@ -2220,8 +2234,8 @@ fn start_again(wants_elevated: bool, task: &str) -> String {
 /// answer to say its own.
 fn stuck_fix(session: u32, wants_elevated: bool, task: &str) -> String {
     format!(
-        "it has been busy with one command for over {} seconds, far longer than opening a fleet takes: restart it with `taskkill /F /FI \"SESSION eq {session}\" /IM daifukud.exe`, then {}",
-        BUSY_TRIES * 2,
+        "it has been busy with one command for over {} seconds, longer than opening the largest fleet takes: restart it with `taskkill /F /FI \"SESSION eq {session}\" /IM daifukud.exe`, then {}",
+        BUSY_LIMIT.as_secs(),
         start_again(wants_elevated, task),
     )
 }
@@ -2262,16 +2276,22 @@ fn rights_fix(elevated: bool, task: &str, to_elevate: &str) -> String {
     }
 }
 
-/// Asks with `ask` until the answer is not [`StatusReply::Busy`], at most
-/// `tries` times; busy every time is [`StatusReply::Stuck`].
-fn patient_status(tries: usize, mut ask: impl FnMut() -> StatusReply) -> StatusReply {
-    for _ in 0..tries {
+/// Asks with `ask` until the answer is not [`StatusReply::Busy`], until
+/// `waited` says `limit` has passed; busy every time is [`StatusReply::Stuck`].
+fn patient_status(
+    limit: Duration,
+    waited: impl Fn() -> Duration,
+    mut ask: impl FnMut() -> StatusReply,
+) -> StatusReply {
+    loop {
         match ask() {
             StatusReply::Busy => {}
             other => return other,
         }
+        if waited() >= limit {
+            return StatusReply::Stuck;
+        }
     }
-    StatusReply::Stuck
 }
 
 /// What to do about another account's process that answers in the daemon's
@@ -2290,9 +2310,9 @@ fn status_reply(reply: std::io::Result<Option<String>>) -> StatusReply {
     match reply {
         Ok(Some(line)) => match from_line::<Response>(&line) {
             Ok(Response::Status(s)) => StatusReply::Status(s),
-            // Withdrawn after half a minute in the queue: longer than doctor waits.
+            // Withdrawn after half a minute in the queue: asked again until doctor's limit.
             Ok(Response::Error { message }) if message == daifuku_core::protocol::WAS_BUSY => {
-                StatusReply::Stuck
+                StatusReply::Busy
             }
             _ => StatusReply::Silent,
         },
@@ -5120,12 +5140,12 @@ mod tests {
         assert_eq!(asks, 1, "only busy is asked again");
     }
 
-    /// What the daemon answers a status ask it never took up in time: busy
-    /// for longer than doctor waits, not silent, so `daifuku stop` is no fix.
+    /// What the daemon answers a status ask it never took up in time: busy,
+    /// asked again, not silent, so `daifuku stop` is no fix.
     #[test]
-    fn a_status_ask_the_daemon_withdrew_as_busy_is_stuck_not_silent() {
+    fn a_status_ask_the_daemon_withdrew_as_busy_is_busy_not_silent() {
         let line = to_line(&Response::error(daifuku_core::protocol::WAS_BUSY)).unwrap();
-        assert!(matches!(status_reply(Ok(Some(line))), StatusReply::Stuck));
+        assert!(matches!(status_reply(Ok(Some(line))), StatusReply::Busy));
         let other = to_line(&Response::error("something else")).unwrap();
         assert!(matches!(status_reply(Ok(Some(other))), StatusReply::Silent));
     }
@@ -5178,18 +5198,21 @@ mod tests {
 
     #[test]
     fn a_daemon_busy_on_every_ask_is_stuck() {
-        let mut asks = 0;
-        let stuck = patient_status(3, || {
-            asks += 1;
+        // Each ask waits two seconds for the pipe on a made-up clock.
+        let limit = Duration::from_secs(6);
+        let asks = std::cell::Cell::new(0u64);
+        let waited = || Duration::from_secs(2 * asks.get());
+        let stuck = patient_status(limit, waited, || {
+            asks.set(asks.get() + 1);
             StatusReply::Busy
         });
         assert!(matches!(stuck, StatusReply::Stuck), "{stuck:?}");
-        assert_eq!(asks, 3);
+        assert_eq!(asks.get(), 3);
 
-        let mut asks = 0;
-        let answered = patient_status(3, || {
-            asks += 1;
-            if asks < 3 {
+        asks.set(0);
+        let answered = patient_status(limit, waited, || {
+            asks.set(asks.get() + 1);
+            if asks.get() < 3 {
                 StatusReply::Busy
             } else {
                 StatusReply::Status(Status::default())
@@ -5197,13 +5220,78 @@ mod tests {
         });
         assert!(matches!(answered, StatusReply::Status(_)), "{answered:?}");
 
-        let mut asks = 0;
-        let silent = patient_status(3, || {
-            asks += 1;
+        asks.set(0);
+        let silent = patient_status(limit, waited, || {
+            asks.set(asks.get() + 1);
             StatusReply::Silent
         });
         assert!(matches!(silent, StatusReply::Silent));
-        assert_eq!(asks, 1, "only busy is asked again");
+        assert_eq!(asks.get(), 1, "only busy is asked again");
+    }
+
+    /// The largest fleet, each terminal taking its whole show timeout, holds
+    /// the main thread this long: doctor must not call that stuck, whether a
+    /// command over the pipe or a hotkey opened it.
+    #[test]
+    fn a_daemon_busy_opening_the_largest_fleet_is_waited_for_not_stuck() {
+        let held = config::SHOW_TIMEOUT * config::MAX_FLEET;
+        let status = || to_line(&Response::Status(Status::default())).unwrap();
+        let withdrawn = || to_line(&Response::error(WAS_BUSY)).unwrap();
+        let now = std::cell::Cell::new(Duration::ZERO);
+        // A command over the pipe holds it: each ask finds it taken for two seconds.
+        let reply = patient_status(
+            BUSY_LIMIT,
+            || now.get(),
+            || {
+                let asked = now.get();
+                if asked + Duration::from_secs(2) >= held {
+                    now.set(held);
+                    status_reply(Ok(Some(status())))
+                } else {
+                    now.set(asked + Duration::from_secs(2));
+                    status_reply(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "busy",
+                    )))
+                }
+            },
+        );
+        assert!(matches!(reply, StatusReply::Status(_)), "{reply:?}");
+        // A hotkey holds it: each ask waits half a minute in the queue and is withdrawn.
+        now.set(Duration::ZERO);
+        let reply = patient_status(
+            BUSY_LIMIT,
+            || now.get(),
+            || {
+                let asked = now.get();
+                if asked + Duration::from_secs(30) >= held {
+                    now.set(held);
+                    status_reply(Ok(Some(status())))
+                } else {
+                    now.set(asked + Duration::from_secs(30));
+                    status_reply(Ok(Some(withdrawn())))
+                }
+            },
+        );
+        assert!(matches!(reply, StatusReply::Status(_)), "{reply:?}");
+        // One that never ends is still found, but only after the largest fleet has had its time.
+        now.set(Duration::ZERO);
+        let reply = patient_status(
+            BUSY_LIMIT,
+            || now.get(),
+            || {
+                now.set(now.get() + Duration::from_secs(30));
+                status_reply(Ok(Some(withdrawn())))
+            },
+        );
+        assert!(matches!(reply, StatusReply::Stuck), "{reply:?}");
+        assert!(now.get() > held, "stuck after {:?}", now.get());
+        let fix = stuck_fix(2, false, "task");
+        assert!(
+            fix.contains(&format!("for over {} seconds", BUSY_LIMIT.as_secs())),
+            "{fix}"
+        );
+        assert!(BUSY_LIMIT > held);
     }
 
     /// A file held open without leave to delete it can be neither deleted
