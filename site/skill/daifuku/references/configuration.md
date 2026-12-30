@@ -20,7 +20,7 @@ To check a draft without the daemon, run `daifuku config validate <path>`; witho
 {
   "$schema": "https://portfolio-izanagi.vercel.app/get/daifuku/schema.json",
   "fleets": [
-    { "name": "agents", "count": 6, "monitor": "portrait" },
+    { "name": "agents", "count": 6, "monitor": "portrait", "directory": "C:\\src\\app" },
     {
       "name": "site",
       "count": 4,

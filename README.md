@@ -64,7 +64,7 @@ path to check another file first.
 ```json
 {
   "fleets": [
-    { "name": "agents", "count": 6, "monitor": "portrait" },
+    { "name": "agents", "count": 6, "monitor": "portrait", "directory": "C:\\src\\app" },
     {
       "name": "site",
       "count": 4,

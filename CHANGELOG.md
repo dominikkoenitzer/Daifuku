@@ -5,7 +5,7 @@
 - The last line of `install` says to give a Claude Code fleet a folder first.
   Without one, every terminal asks whether you trust your profile folder.
 - `daifuku config` says that a file with a mistake is not used, and which
-  command names the line.
+  command says what is wrong.
 
 ## 0.4.9, 2026-12-30
 

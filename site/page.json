@@ -139,7 +139,7 @@
       "Set how many terminals a fleet opens, on which monitor, in which folder and with which key. <code>daifuku config validate</code> checks the file the way the daemon reads it."
     ],
     "caption": "C:\\ProgramData\\Daifuku\\daifuku.json",
-    "code": "{\n  \"fleets\": [\n    { \"name\": \"agents\", \"count\": 6, \"monitor\": \"portrait\" },\n    {\n      \"name\": \"site\",\n      \"count\": 4,\n      \"monitor\": \"primary\",\n      \"directory\": \"C:\\\\src\\\\site\",\n      \"hotkey\": \"ctrl + alt + w\"\n    }\n  ]\n}"
+    "code": "{\n  \"fleets\": [\n    { \"name\": \"agents\", \"count\": 6, \"monitor\": \"portrait\", \"directory\": \"C:\\\\src\\\\app\" },\n    {\n      \"name\": \"site\",\n      \"count\": 4,\n      \"monitor\": \"primary\",\n      \"directory\": \"C:\\\\src\\\\site\",\n      \"hotkey\": \"ctrl + alt + w\"\n    }\n  ]\n}"
   },
   "new": {
     "version": "0.4.9",
