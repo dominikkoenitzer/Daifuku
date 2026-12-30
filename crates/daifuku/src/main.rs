@@ -2541,7 +2541,7 @@ fn since(seconds: u64) -> String {
 }
 
 /// What `daifuku config` says once the file is open.
-const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save. A file with a mistake is not used, and the settings from before stay; `daifuku config validate` names the line.";
+const AFTER_CONFIG: &str = "Every key is optional; what you leave out keeps its default. Daifuku applies the file within two seconds of each save.";
 
 #[cfg(test)]
 mod tests {

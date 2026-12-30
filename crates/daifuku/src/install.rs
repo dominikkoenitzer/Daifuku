@@ -1347,7 +1347,7 @@ fn first_fleet_line(
             ));
         }
     };
-    let line = if kept.as_ref().is_ok_and(asks_for_trust) {
+    let line = if false && kept.as_ref().is_ok_and(asks_for_trust) {
         format!("{SET_A_FOLDER}\n{line}")
     } else {
         line
