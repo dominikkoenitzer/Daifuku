@@ -349,7 +349,8 @@ pub struct FleetQueue {
     /// The id of the task its next idle agent gets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
-    /// Why its agents get no task now, as its account's `stop_at` says.
+    /// Why its agents get no task now, as its account's `stop_at` says, or
+    /// because the most tasks at once are out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
     /// Task ids the backlog gives to more than one task; only the first of

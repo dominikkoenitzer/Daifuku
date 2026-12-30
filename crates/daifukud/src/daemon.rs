@@ -1121,7 +1121,14 @@ impl Daemon {
                 error: None,
                 tasks: Vec::new(),
                 next: None,
-                stopped: self.stop_reason(&fleet, None),
+                stopped: self.stop_reason(&fleet, None).or_else(|| {
+                    self.queue.full().then(|| {
+                        format!(
+                            "{} tasks are out already, the most at once",
+                            queue::MAX_CLAIMS
+                        )
+                    })
+                }),
                 repeated: Vec::new(),
             };
             match queue::read(&path, self.elevated) {
@@ -5452,6 +5459,30 @@ mod tests {
         let taken: Vec<_> = q.tasks.iter().map(|t| (t.id.as_str(), t.taken)).collect();
         assert_eq!(taken, [("A1", true), ("A2", false), ("A3", false)]);
         assert_eq!(q.next.as_deref(), Some("A2"));
+    }
+
+    #[test]
+    fn with_every_claim_out_the_list_names_no_next_task_and_says_why() {
+        let mut c = Crew::new();
+        for i in 0..queue::MAX_CLAIMS {
+            assert!(c.d.queue.claim(queue::Claim {
+                backlog: PathBuf::from(r"C:\other\BACKLOG.md"),
+                id: format!("T{i}"),
+                window: 0,
+                session: format!("s{i}"),
+                since: now_stamp(),
+                fleet: None,
+                was: None,
+                over: false,
+            }));
+        }
+        let q = &c.d.queues()[0];
+        assert_eq!(q.next, None);
+        assert_eq!(
+            q.stopped.as_deref(),
+            Some("256 tasks are out already, the most at once")
+        );
+        assert!(!c.outer("Stop", ""), "and none goes out");
     }
 
     #[test]
