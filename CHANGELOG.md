@@ -10,8 +10,9 @@
   write it. `C:\repos\trading` or `C:\temp` passed the check, with a tab or line
   break in it, and the fleet opened in your profile folder.
   The same goes for a path in a fleet's `command`, such as `C:\tools\new.bat`.
-  After the update such a config is not used until the path is mended;
-  `daifuku config validate` names the fleet or account.
+  `install` and `daifuku config validate` name the line, and an update stops
+  before it changes anything, so the version you have and its fleets run on
+  until the path is mended.
 - `daifuku config` says that a file with a mistake is not used, and which
   command says what is wrong.
 - `daifuku task` marks a task as taken by hand when `claims` has a folder with

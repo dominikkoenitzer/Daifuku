@@ -1061,6 +1061,7 @@ fn unsigned_accounts(facts: &Facts) -> Vec<String> {
 /// The plan `install --dry-run` prints.
 pub fn install_dry_run(options: &Options) -> anyhow::Result<Plan> {
     let facts = Facts::gather()?;
+    refuse_a_single_backslash(&facts)?;
     let mut plan = Plan::new("install", facts.elevated);
     for step in install_plan(&facts, options) {
         plan.steps.extend(step.describe());
@@ -1275,6 +1276,7 @@ pub fn install(options: &Options) -> anyhow::Result<bool> {
         "sign in to Windows with an administrator account, or have this one made an administrator, and install again",
     )?;
     let facts = Facts::gather()?;
+    refuse_a_single_backslash(&facts)?;
     if let Some(note) = loosened_note(&facts) {
         println!("Warning: {note}.\n");
     }
@@ -1307,7 +1309,8 @@ pub fn install(options: &Options) -> anyhow::Result<bool> {
     }
     // From the config on disk, which an update keeps, so the key named is
     // the one the daemon registers.
-    let kept = read_config(&facts.data.join("daifuku.json"));
+    let file = facts.data.join("daifuku.json");
+    let kept = read_config(&file).map_err(|e| format!("{}: {e}", file.display()));
     if let Some(note) = kept.as_ref().ok().and_then(admin_without_elevation) {
         println!("\nNote: {note}.");
     }
@@ -1315,6 +1318,33 @@ pub fn install(options: &Options) -> anyhow::Result<bool> {
         println!("\n{line}");
     }
     Ok(true)
+}
+
+/// Stops an install before its first step when a path in the config has single
+/// backslashes. Versions up to 0.4.9 took such a config, so their daemon runs
+/// its fleets, and the new one would start on its defaults without them.
+fn refuse_a_single_backslash(facts: &Facts) -> anyhow::Result<()> {
+    if !facts.config_kept {
+        return Ok(());
+    }
+    let file = facts.data.join("daifuku.json");
+    let text = std::fs::read(&file).and_then(|b| config::decode(&b));
+    match text.ok().and_then(|t| single_backslash_note(&file, &t)) {
+        Some(note) => bail!("{note}"),
+        None => Ok(()),
+    }
+}
+
+/// What to mend in the config `text` of `file` before an update; `None` for
+/// one without a single backslash in a path.
+fn single_backslash_note(file: &Path, text: &str) -> Option<String> {
+    match Config::from_json(text) {
+        Err(e @ config::ConfigError::SingleBackslash { .. }) => Some(format!(
+            "not installed, nothing was changed: {}, {e}",
+            file.display()
+        )),
+        _ => None,
+    }
 }
 
 /// The line that ends an install, from the config kept, `--no-start` and
@@ -3269,6 +3299,20 @@ mod tests {
 
     fn names(steps: &[Step]) -> Vec<&'static str> {
         actions(steps).into_iter().map(|(a, _)| a).collect()
+    }
+
+    #[test]
+    fn an_update_names_the_line_with_a_single_backslash_and_stops() {
+        let file = Path::new(r"C:\ProgramData\Daifuku\daifuku.json");
+        let bad = "{\"fleets\":[\n{\"name\":\"bots\",\"directory\":\"C:\\repos\\trading\"}]}";
+        assert_eq!(
+            single_backslash_note(file, bad).unwrap(),
+            r#"not installed, nothing was changed: C:\ProgramData\Daifuku\daifuku.json, line 2: in `directory` of fleet `bots`, a backslash must be written twice, as in "C:\\work""#
+        );
+        // A config that was no good before stops no install, as ever.
+        for text in ["{", r#"{"fleets":[{"name":"a","directory":"C:\\repos"}]}"#] {
+            assert_eq!(single_backslash_note(file, text), None, "{text}");
+        }
     }
 
     #[test]
