@@ -2616,12 +2616,15 @@ fn heading(a: &daifuku_core::protocol::AgentWindow) -> String {
     )
 }
 
-/// The lines under an agent in `daifuku status`: the folder it works in,
-/// and what it asks while it waits. Both are what a hook said, so each goes
-/// through `one_line` and stays on its line.
+/// The lines under an agent in `daifuku status`: its label, the folder it
+/// works in, and what it asks while it waits. Each can come from a hook, so
+/// each goes through `one_line` and stays on its line.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn details(a: &daifuku_core::protocol::AgentWindow) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(label) = &a.label {
+        lines.push(format!("label {}", one_line(label)));
+    }
     if let Some(cwd) = &a.cwd {
         lines.push(format!("in {}", one_line(cwd)));
     }
@@ -2936,6 +2939,43 @@ mod tests {
         assert!(json.contains(r#""cwd":"a\u2028b\u2029c""#));
         a.cwd = None;
         assert!(details(&a).is_empty());
+    }
+
+    #[test]
+    fn status_names_each_agent_by_its_label() {
+        use daifuku_core::protocol::AgentWindow;
+        use daifuku_core::state::AgentState;
+        let agent = |window, label: Option<&str>| AgentWindow {
+            window,
+            title: "claude".into(),
+            state: AgentState::Working,
+            for_seconds: 0,
+            label: label.map(str::to_owned),
+            fleet: None,
+            session_id: None,
+            cwd: Some("C:\\src".into()),
+            last_tool: None,
+            last_message: None,
+            transcript_path: None,
+            account: None,
+            warning: false,
+        };
+        // Six alike titles: the label is what `wait` and `close --terminal` take.
+        let site = agent(0x1005e, Some("site"));
+        let lines = [vec![heading(&site)], details(&site)].concat();
+        assert!(lines.iter().any(|l| l.contains("site")), "{lines:?}");
+        assert_eq!(details(&site), ["label site", "in C:\\src"]);
+        // The fleet's name and number stand in for a label, and read the same way.
+        assert_eq!(
+            details(&agent(2, Some("agents 2"))),
+            ["label agents 2", "in C:\\src"]
+        );
+        // A label comes from a hook's session too, so it stays on its line.
+        assert_eq!(
+            details(&agent(3, Some("site\r\nfake line\u{202e}x"))),
+            ["label site  fake line x", "in C:\\src"]
+        );
+        assert_eq!(details(&agent(4, None)), ["in C:\\src"]);
     }
     use clap::CommandFactory;
 
