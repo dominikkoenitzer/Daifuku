@@ -242,19 +242,26 @@ pub fn follow(
                     ),
                 ));
             }
-            Ok(status) => match step(&status, target, until, &mut seen) {
-                Step::Waiting => {}
-                Step::Unknown => {
-                    return Err(failed(
-                        ErrorCode::Daemon,
-                        format!("no agent terminal is called `{target}`"),
-                    ));
+            Ok(status) => {
+                let there = step(&status, target, until, &mut seen);
+                // The new daemon knows the agent, so its going is an end again.
+                if status.agents.iter().any(|a| Some(a.window) == seen.window) {
+                    install = None;
                 }
-                // A daemon started since may not know the terminal yet: not a sign its agent ended.
-                Step::Closed(w) if open(w) && install.is_some() => {}
-                Step::Closed(w) if open(w) => return Ok(Step::Exited(w)),
-                there => return Ok(there),
-            },
+                match there {
+                    Step::Waiting => {}
+                    Step::Unknown => {
+                        return Err(failed(
+                            ErrorCode::Daemon,
+                            format!("no agent terminal is called `{target}`"),
+                        ));
+                    }
+                    // A daemon started since may not know the terminal yet: not a sign its agent ended.
+                    Step::Closed(w) if open(w) && install.is_some() => {}
+                    Step::Closed(w) if open(w) => return Ok(Step::Exited(w)),
+                    there => return Ok(there),
+                }
+            }
             Err(e) if e.busy => {}
             Err(_) if outlasts_install(installing(), &mut install, waited()) => {}
             Err(e) => return Err(e),
@@ -407,6 +414,19 @@ mod tests {
         answers.extend((0..6).map(|_| knows_nothing()));
         let (end, asked) = follow_installing(answers, |n| n == 2);
         assert_eq!((end.unwrap_err().code, asked), (ErrorCode::Timeout, 8));
+    }
+
+    #[test]
+    fn an_agent_that_ends_after_an_install_took_it_back_has_exited() {
+        let answers = vec![
+            Ok(status()),
+            unanswered(false),
+            Ok(Status::default()),
+            Ok(status()),
+            Ok(Status::default()),
+        ];
+        let (end, asked) = follow_installing(answers, |n| n == 2);
+        assert_eq!((end, asked), (Ok(Step::Exited(10)), 5));
     }
 
     #[test]
