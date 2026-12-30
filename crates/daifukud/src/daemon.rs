@@ -3922,7 +3922,8 @@ impl Daemon {
             .peers
             .iter()
             .any(|p| p.spawn.resume.as_deref() == Some(id));
-        (open || self.agents.knows(id)).then(|| format!("session {id} runs already"))
+        (open || self.agents.knows(id))
+            .then(|| format!("session {id} {}", daifuku_core::protocol::RUNS_ALREADY))
     }
 
     /// Opens one peer as `spawn` asks, from the fleet it names or the first

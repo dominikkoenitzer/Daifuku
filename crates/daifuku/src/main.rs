@@ -1524,7 +1524,8 @@ fn reply_error_code(message: &str) -> ErrorCode {
 }
 
 /// Whether `reply` to `request` left work undone: a terminal `stop-agents`
-/// did not close, or a peer `restore` did not open.
+/// did not close, or a peer `restore` did not open but for one that runs
+/// already.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn left_undone(reply: &daifuku_core::protocol::Response, request: &Request) -> bool {
     use daifuku_core::protocol::Response;
@@ -1538,7 +1539,11 @@ fn left_undone(reply: &daifuku_core::protocol::Response, request: &Request) -> b
                 dry_run: false,
                 forget: false,
             },
-        ) => peers.iter().any(|p| p.error.is_some()),
+        ) => peers.iter().any(|p| {
+            p.error
+                .as_deref()
+                .is_some_and(|e| !e.ends_with(daifuku_core::protocol::RUNS_ALREADY))
+        }),
         _ => false,
     }
 }
@@ -3041,6 +3046,14 @@ mod tests {
             &restore(false, false)
         ));
         assert!(!left_undone(&restored(&[]), &restore(false, false)));
+        // A session that runs already is never opened again, by design.
+        let running = restored(&[None, Some("session made-up-2 runs already")]);
+        assert!(!left_undone(&running, &restore(false, false)));
+        let both = restored(&[
+            Some("session made-up-2 runs already"),
+            Some("there is no folder"),
+        ]);
+        assert!(left_undone(&both, &restore(false, false)));
         // A dry run or forget opens nothing, also for a peer that could not open now.
         assert!(!left_undone(&failed, &restore(true, false)));
         assert!(!left_undone(&failed, &restore(false, true)));

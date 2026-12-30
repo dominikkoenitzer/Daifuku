@@ -226,6 +226,9 @@ pub enum Response {
     },
 }
 
+/// How a peer's error from `restore` ends when its session runs already, which restore never opens twice.
+pub const RUNS_ALREADY: &str = "runs already";
+
 /// What the daemon answers a command it did not take up in time: it never
 /// runs, so asking again is safe.
 pub const WAS_BUSY: &str =
