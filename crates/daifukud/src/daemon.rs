@@ -328,6 +328,9 @@ struct Daemon {
     backlog_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// The same of each file a task handed out is in.
     claim_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    /// The stamp of each such file when reading it last failed, so each
+    /// version of it is read at most twice.
+    claim_failed: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// Where fleets and peers open and terminals come to the front.
     desk: Box<dyn fleet::Desk>,
     /// Above 0 while a caller that snaps once at its end runs, so no step
@@ -516,6 +519,7 @@ impl Daemon {
             idle_stale: false,
             backlog_stamps: HashMap::new(),
             claim_stamps: HashMap::new(),
+            claim_failed: HashMap::new(),
             desk: Box::new(fleet::Live),
             snaps_held: 0,
             marked: std::collections::BTreeSet::new(),
@@ -1202,10 +1206,11 @@ impl Daemon {
         }
     }
 
-    /// Reads each backlog with a task handed out when it changed, and again
-    /// two sweeps after it lacked one: a task its agent took out of the file,
-    /// or marked in a file no fleet names any more, is let go of then, and the
-    /// agent, which got nothing at its stop, told as idle.
+    /// Reads each backlog with a task handed out when it changed, once more
+    /// at the next sweep when that read failed, and again two sweeps after it
+    /// lacked one: a task its agent took out of the file, or marked in a file
+    /// no fleet names any more, is let go of then, and the agent, which got
+    /// nothing at its stop, told as idle.
     fn settle_backlogs(&mut self) {
         self.queue.next_look();
         // Another file is named only by a config read anew, which says so; to
@@ -1215,6 +1220,7 @@ impl Daemon {
         }
         let files = self.queue.files();
         self.claim_stamps.retain(|f, _| files.contains(f));
+        self.claim_failed.retain(|f, _| files.contains(f));
         let mut read = self.queue.in_doubt();
         for path in files {
             let now = stamp(&path);
@@ -1225,9 +1231,18 @@ impl Daemon {
         }
         let mut changed = false;
         for path in read {
-            if let Ok(backlog) = queue::read(&path, self.elevated) {
-                changed |= self.queue.settle(&path, &backlog);
-                changed |= self.queue.finish(&path, &backlog);
+            match queue::read(&path, self.elevated) {
+                Ok(backlog) => {
+                    self.claim_failed.remove(&path);
+                    changed |= self.queue.settle(&path, &backlog);
+                    changed |= self.queue.finish(&path, &backlog);
+                }
+                // Held for a moment, as by a scanner: the next sweep reads it once more.
+                Err(_) => {
+                    let failed = self.claim_failed.entry(path.clone()).or_default();
+                    let stamp = self.claim_stamps.entry(path.clone()).or_default();
+                    retry_once(failed, stamp);
+                }
             }
         }
         if changed {
@@ -2763,7 +2778,7 @@ impl Daemon {
             return;
         };
         let file = state_to_read(own, self.legacy_state_file.as_deref());
-        let text = match daifuku_win::day::read_day_only(file) {
+        let text = match read_while_held(file) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
@@ -4354,7 +4369,7 @@ fn single_quoted(text: &str) -> String {
 /// terminal and when it started, ends what still runs once
 /// [`LEFTOVER_WAIT`] passed, by process: never a program in `windowed`, or
 /// one that shows a window of its own by then, as a browser an agent was
-/// the first to open.
+/// the first to open, nor what that started.
 fn end_leftovers(
     found: Vec<(u64, process::Proc, u64)>,
     windowed: &mut std::collections::HashSet<u32>,
@@ -4365,8 +4380,10 @@ fn end_leftovers(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     windowed.extend(shown_window_owners());
+    let theirs = started_by_spared(&found, windowed, runs);
     found
         .into_iter()
+        .filter(|(_, p, _)| !theirs.contains(&p.pid))
         .map(|(w, p, at)| {
             let (ended, reason) = if !runs(&p, at) {
                 (false, None)
@@ -4398,6 +4415,35 @@ fn spared(pid: u32, windowed: &std::collections::HashSet<u32>) -> Option<String>
     windowed
         .contains(&pid)
         .then(|| "it shows a window of its own".to_owned())
+}
+
+/// Of `found`, what a program that shows a window of its own, as `windowed`
+/// lists them, started, and so on down: left running with it, and left out
+/// as [`process::descendants`] leaves it out. A parent counts only when it
+/// started no later than its child and, by `runs`, still runs as itself.
+fn started_by_spared(
+    found: &[(u64, process::Proc, u64)],
+    windowed: &std::collections::HashSet<u32>,
+    runs: impl Fn(&process::Proc, u64) -> bool,
+) -> std::collections::HashSet<u32> {
+    let mut theirs = std::collections::HashSet::new();
+    loop {
+        let before = theirs.len();
+        for (_, p, at) in found {
+            let spared_parent = found.iter().any(|(_, q, q_at)| {
+                q.pid == p.parent
+                    && q.pid != p.pid
+                    && q_at <= at
+                    && ((windowed.contains(&q.pid) && runs(q, *q_at)) || theirs.contains(&q.pid))
+            });
+            if spared_parent {
+                theirs.insert(p.pid);
+            }
+        }
+        if theirs.len() == before {
+            return theirs;
+        }
+    }
 }
 
 /// What `close --terminal` says about terminal `name`, once it `closed` or
@@ -5450,6 +5496,74 @@ mod tests {
     }
 
     #[test]
+    fn a_backlog_a_sweep_could_not_read_is_read_again() {
+        // One sweep finds the file held, as a scanner may hold it, and its time unchanged.
+        let held = |c: &mut Crew, file: &std::path::Path| {
+            let (text, at) = (std::fs::read(file).unwrap(), stamp(file).unwrap());
+            let put = |bytes: &[u8]| {
+                std::fs::write(file, bytes).unwrap();
+                let f = std::fs::File::options().write(true).open(file).unwrap();
+                f.set_modified(at).unwrap();
+            };
+            put(b"\x80");
+            c.d.settle_backlogs();
+            put(&text);
+        };
+        // Its agent takes its task out of the file, or marks it done in the
+        // file it was told of after its fleet moved to a copy.
+        for moved in [false, true] {
+            let mut c = Crew::new();
+            c.outer("PreToolUse", "");
+            assert!(c.outer("Stop", ""), "handed the first one");
+            let old = c.d.config.fleets[0].backlog.clone().unwrap();
+            let text = std::fs::read_to_string(&old).unwrap();
+            let after = if moved {
+                let new = old.with_file_name("COPY.md");
+                std::fs::copy(&old, &new).unwrap();
+                c.d.config.fleets[0].backlog = Some(new);
+                c.d.idle_stale = true;
+                c.d.settle_backlogs();
+                text.replacen("status: open", "status: done", 1)
+            } else {
+                text.lines().skip(1).map(|l| format!("{l}\n")).collect()
+            };
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&old, after).unwrap();
+            assert!(!c.outer("Stop", ""), "{moved}: it holds one still");
+            // The sweep that reads the file next.
+            let failed = if moved { 0 } else { 1 };
+            for sweep in 0..6 {
+                if sweep == failed {
+                    held(&mut c, &old);
+                } else {
+                    c.d.settle_backlogs();
+                }
+                c.d.watch_idle();
+            }
+            assert!(
+                c.d.events
+                    .iter()
+                    .any(|(_, _, e)| matches!(e, FleetEvent::Idle { .. })),
+                "{moved}: told idle"
+            );
+            assert!(
+                c.outer("Stop", ""),
+                "{moved}: its next stop gets the next one"
+            );
+        }
+        // One that stays unreadable is read once more, then not until it changes.
+        let mut c = Crew::new();
+        assert!(c.outer("Stop", ""));
+        let file = c.d.config.fleets[0].backlog.clone().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"\x80").unwrap();
+        for _ in 0..4 {
+            c.d.settle_backlogs();
+        }
+        assert_eq!(c.d.claim_stamps.get(&file), Some(&stamp(&file)));
+    }
+
+    #[test]
     fn an_agent_handed_a_task_shows_working_at_once() {
         let mut c = Crew::new();
         c.outer("UserPromptSubmit", "");
@@ -6177,6 +6291,48 @@ mod tests {
     /// hook, the agent, and 1 as the terminal's process.
     fn resident(d: &mut Daemon, w: u64, agent: u32) {
         d.note_resident(w, agent, &[99, agent, 1], 1);
+    }
+
+    #[test]
+    fn what_a_program_with_a_window_started_is_left_running_with_it() {
+        // The agent 20 started 30, which started 31 and showed a window only
+        // while the terminal closed; 40 has no window; 50 names 31 as its
+        // parent but started before it, so that id was another's; 60's
+        // parent is not in the list.
+        let found: Vec<(u64, process::Proc, u64)> = [
+            (20, 1, 100),
+            (30, 20, 110),
+            (40, 20, 120),
+            (31, 30, 111),
+            (51, 50, 130),
+            (50, 31, 90),
+            (60, 99, 140),
+        ]
+        .into_iter()
+        .map(|(pid, parent, at)| {
+            let name = format!("{pid}.exe");
+            (7, process::Proc { pid, parent, name }, at)
+        })
+        .collect();
+        let windowed: std::collections::HashSet<u32> = [30].into_iter().collect();
+        let mut theirs: Vec<u32> = started_by_spared(&found, &windowed, |_, _| true)
+            .into_iter()
+            .collect();
+        theirs.sort_unstable();
+        assert_eq!(theirs, [31]);
+        // In whatever order they were found.
+        let mut back = found.clone();
+        back.reverse();
+        let mut theirs: Vec<u32> = started_by_spared(&back, &windowed, |_, _| true)
+            .into_iter()
+            .collect();
+        theirs.sort_unstable();
+        assert_eq!(theirs, [31]);
+        let none = std::collections::HashSet::new();
+        assert!(started_by_spared(&found, &none, |_, _| true).is_empty());
+        // Its id handed to another program with a window: 30 is gone.
+        let gone = |p: &process::Proc, _| p.pid != 30;
+        assert!(started_by_spared(&found, &windowed, gone).is_empty());
     }
 
     #[test]
@@ -7593,6 +7749,44 @@ mod tests {
         assert_eq!(d.dormant.len(), 1);
         assert!(d.peers_file.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_file_held_for_a_moment_at_start_is_read() {
+        use daifuku_core::state::HookEvent;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("daifuku-held-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        let event = |name: &str, at: u64| HookEvent {
+            session_id: "s".into(),
+            hook_event_name: name.into(),
+            daifuku_at: Some(at),
+            ..HookEvent::default()
+        };
+        let mut before = daemon();
+        before.state_file = Some(file.clone());
+        before.agents.apply(7, &event("PreToolUse", 10));
+        before.agents.apply(7, &event("SessionEnd", 30));
+        before.save(true);
+        let mut after = daemon();
+        after.state_file = Some(file.clone());
+        // A scanner or a backup tool lets go of it soon after the daemon
+        // starts at logon.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(holder);
+        });
+        after.restore();
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // The save came back: a late hook of the session that ended is still late.
+        assert!(!after.agents.apply(7, &event("PostToolUse", 20)));
     }
 
     #[test]
