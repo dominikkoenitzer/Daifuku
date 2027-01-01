@@ -328,6 +328,9 @@ struct Daemon {
     backlog_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// The same of each file a task handed out is in.
     claim_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    /// The stamp of each such file when reading it last failed, so each
+    /// version of it is read at most twice.
+    claim_failed: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// Where fleets and peers open and terminals come to the front.
     desk: Box<dyn fleet::Desk>,
     /// Above 0 while a caller that snaps once at its end runs, so no step
@@ -516,6 +519,7 @@ impl Daemon {
             idle_stale: false,
             backlog_stamps: HashMap::new(),
             claim_stamps: HashMap::new(),
+            claim_failed: HashMap::new(),
             desk: Box::new(fleet::Live),
             snaps_held: 0,
             marked: std::collections::BTreeSet::new(),
@@ -1202,10 +1206,11 @@ impl Daemon {
         }
     }
 
-    /// Reads each backlog with a task handed out when it changed, and again
-    /// two sweeps after it lacked one: a task its agent took out of the file,
-    /// or marked in a file no fleet names any more, is let go of then, and the
-    /// agent, which got nothing at its stop, told as idle.
+    /// Reads each backlog with a task handed out when it changed, once more
+    /// at the next sweep when that read failed, and again two sweeps after it
+    /// lacked one: a task its agent took out of the file, or marked in a file
+    /// no fleet names any more, is let go of then, and the agent, which got
+    /// nothing at its stop, told as idle.
     fn settle_backlogs(&mut self) {
         self.queue.next_look();
         // Another file is named only by a config read anew, which says so; to
@@ -1215,6 +1220,7 @@ impl Daemon {
         }
         let files = self.queue.files();
         self.claim_stamps.retain(|f, _| files.contains(f));
+        self.claim_failed.retain(|f, _| files.contains(f));
         let mut read = self.queue.in_doubt();
         for path in files {
             let now = stamp(&path);
@@ -1225,9 +1231,18 @@ impl Daemon {
         }
         let mut changed = false;
         for path in read {
-            if let Ok(backlog) = queue::read(&path, self.elevated) {
-                changed |= self.queue.settle(&path, &backlog);
-                changed |= self.queue.finish(&path, &backlog);
+            match queue::read(&path, self.elevated) {
+                Ok(backlog) => {
+                    self.claim_failed.remove(&path);
+                    changed |= self.queue.settle(&path, &backlog);
+                    changed |= self.queue.finish(&path, &backlog);
+                }
+                // Held for a moment, as by a scanner: the next sweep reads it once more.
+                Err(_) => {
+                    let failed = self.claim_failed.entry(path.clone()).or_default();
+                    let stamp = self.claim_stamps.entry(path.clone()).or_default();
+                    retry_once(failed, stamp);
+                }
             }
         }
         if changed {
@@ -5447,6 +5462,74 @@ mod tests {
             "{event:?}"
         );
         assert!(c.outer("Stop", ""), "and its next stop gets the next one");
+    }
+
+    #[test]
+    fn a_backlog_a_sweep_could_not_read_is_read_again() {
+        // One sweep finds the file held, as a scanner may hold it, and its time unchanged.
+        let held = |c: &mut Crew, file: &std::path::Path| {
+            let (text, at) = (std::fs::read(file).unwrap(), stamp(file).unwrap());
+            let put = |bytes: &[u8]| {
+                std::fs::write(file, bytes).unwrap();
+                let f = std::fs::File::options().write(true).open(file).unwrap();
+                f.set_modified(at).unwrap();
+            };
+            put(b"\x80");
+            c.d.settle_backlogs();
+            put(&text);
+        };
+        // Its agent takes its task out of the file, or marks it done in the
+        // file it was told of after its fleet moved to a copy.
+        for moved in [false, true] {
+            let mut c = Crew::new();
+            c.outer("PreToolUse", "");
+            assert!(c.outer("Stop", ""), "handed the first one");
+            let old = c.d.config.fleets[0].backlog.clone().unwrap();
+            let text = std::fs::read_to_string(&old).unwrap();
+            let after = if moved {
+                let new = old.with_file_name("COPY.md");
+                std::fs::copy(&old, &new).unwrap();
+                c.d.config.fleets[0].backlog = Some(new);
+                c.d.idle_stale = true;
+                c.d.settle_backlogs();
+                text.replacen("status: open", "status: done", 1)
+            } else {
+                text.lines().skip(1).map(|l| format!("{l}\n")).collect()
+            };
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&old, after).unwrap();
+            assert!(!c.outer("Stop", ""), "{moved}: it holds one still");
+            // The sweep that reads the file next.
+            let failed = if moved { 0 } else { 1 };
+            for sweep in 0..6 {
+                if sweep == failed {
+                    held(&mut c, &old);
+                } else {
+                    c.d.settle_backlogs();
+                }
+                c.d.watch_idle();
+            }
+            assert!(
+                c.d.events
+                    .iter()
+                    .any(|(_, _, e)| matches!(e, FleetEvent::Idle { .. })),
+                "{moved}: told idle"
+            );
+            assert!(
+                c.outer("Stop", ""),
+                "{moved}: its next stop gets the next one"
+            );
+        }
+        // One that stays unreadable is read once more, then not until it changes.
+        let mut c = Crew::new();
+        assert!(c.outer("Stop", ""));
+        let file = c.d.config.fleets[0].backlog.clone().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"\x80").unwrap();
+        for _ in 0..4 {
+            c.d.settle_backlogs();
+        }
+        assert_eq!(c.d.claim_stamps.get(&file), Some(&stamp(&file)));
     }
 
     #[test]
