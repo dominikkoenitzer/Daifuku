@@ -4369,7 +4369,7 @@ fn single_quoted(text: &str) -> String {
 /// terminal and when it started, ends what still runs once
 /// [`LEFTOVER_WAIT`] passed, by process: never a program in `windowed`, or
 /// one that shows a window of its own by then, as a browser an agent was
-/// the first to open.
+/// the first to open, nor what that started.
 fn end_leftovers(
     found: Vec<(u64, process::Proc, u64)>,
     windowed: &mut std::collections::HashSet<u32>,
@@ -4380,8 +4380,10 @@ fn end_leftovers(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     windowed.extend(shown_window_owners());
+    let theirs = started_by_spared(&found, windowed, runs);
     found
         .into_iter()
+        .filter(|(_, p, _)| !theirs.contains(&p.pid))
         .map(|(w, p, at)| {
             let (ended, reason) = if !runs(&p, at) {
                 (false, None)
@@ -4413,6 +4415,35 @@ fn spared(pid: u32, windowed: &std::collections::HashSet<u32>) -> Option<String>
     windowed
         .contains(&pid)
         .then(|| "it shows a window of its own".to_owned())
+}
+
+/// Of `found`, what a program that shows a window of its own, as `windowed`
+/// lists them, started, and so on down: left running with it, and left out
+/// as [`process::descendants`] leaves it out. A parent counts only when it
+/// started no later than its child and, by `runs`, still runs as itself.
+fn started_by_spared(
+    found: &[(u64, process::Proc, u64)],
+    windowed: &std::collections::HashSet<u32>,
+    runs: impl Fn(&process::Proc, u64) -> bool,
+) -> std::collections::HashSet<u32> {
+    let mut theirs = std::collections::HashSet::new();
+    loop {
+        let before = theirs.len();
+        for (_, p, at) in found {
+            let spared_parent = found.iter().any(|(_, q, q_at)| {
+                q.pid == p.parent
+                    && q.pid != p.pid
+                    && q_at <= at
+                    && ((windowed.contains(&q.pid) && runs(q, *q_at)) || theirs.contains(&q.pid))
+            });
+            if spared_parent {
+                theirs.insert(p.pid);
+            }
+        }
+        if theirs.len() == before {
+            return theirs;
+        }
+    }
 }
 
 /// What `close --terminal` says about terminal `name`, once it `closed` or
@@ -6260,6 +6291,48 @@ mod tests {
     /// hook, the agent, and 1 as the terminal's process.
     fn resident(d: &mut Daemon, w: u64, agent: u32) {
         d.note_resident(w, agent, &[99, agent, 1], 1);
+    }
+
+    #[test]
+    fn what_a_program_with_a_window_started_is_left_running_with_it() {
+        // The agent 20 started 30, which started 31 and showed a window only
+        // while the terminal closed; 40 has no window; 50 names 31 as its
+        // parent but started before it, so that id was another's; 60's
+        // parent is not in the list.
+        let found: Vec<(u64, process::Proc, u64)> = [
+            (20, 1, 100),
+            (30, 20, 110),
+            (40, 20, 120),
+            (31, 30, 111),
+            (51, 50, 130),
+            (50, 31, 90),
+            (60, 99, 140),
+        ]
+        .into_iter()
+        .map(|(pid, parent, at)| {
+            let name = format!("{pid}.exe");
+            (7, process::Proc { pid, parent, name }, at)
+        })
+        .collect();
+        let windowed: std::collections::HashSet<u32> = [30].into_iter().collect();
+        let mut theirs: Vec<u32> = started_by_spared(&found, &windowed, |_, _| true)
+            .into_iter()
+            .collect();
+        theirs.sort_unstable();
+        assert_eq!(theirs, [31]);
+        // In whatever order they were found.
+        let mut back = found.clone();
+        back.reverse();
+        let mut theirs: Vec<u32> = started_by_spared(&back, &windowed, |_, _| true)
+            .into_iter()
+            .collect();
+        theirs.sort_unstable();
+        assert_eq!(theirs, [31]);
+        let none = std::collections::HashSet::new();
+        assert!(started_by_spared(&found, &none, |_, _| true).is_empty());
+        // Its id handed to another program with a window: 30 is gone.
+        let gone = |p: &process::Proc, _| p.pid != 30;
+        assert!(started_by_spared(&found, &windowed, gone).is_empty());
     }
 
     #[test]
