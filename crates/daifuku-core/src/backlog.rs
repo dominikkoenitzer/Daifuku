@@ -58,7 +58,8 @@ pub fn parse(text: &str) -> Vec<Task> {
     let mut open: Option<(char, usize)> = None;
     let mut comment = false;
     let mut tasks = Vec::new();
-    for line in text.lines() {
+    // A lone carriage return ends a line as well, as in CommonMark.
+    for line in text.split(['\n', '\r']) {
         if comment || (open.is_none() && opens_comment(line)) {
             comment = !line.contains("-->");
         } else if let Some((mark, length, bare)) = fence(line) {
@@ -320,6 +321,32 @@ Steps and sources.
             parse("### A1. x\u{feff}y | owner: | status: open\n\u{feff}### A2. z | status: open\n");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].title, "x\u{feff}y");
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_line_as_the_other_line_ends_do() {
+        let read = |end: &str| -> Vec<(String, bool, bool)> {
+            let text = [
+                "### A1. One | owner: | status: open",
+                "```",
+                "### X1. Example | status: open",
+                "```",
+                "### A2. Two | owner: crew-2 | status: done",
+                "",
+            ]
+            .join(end);
+            parse(&text)
+                .into_iter()
+                .map(|t| (t.id.clone(), t.is_open(), t.is_finished()))
+                .collect()
+        };
+        let want = [
+            ("A1".to_owned(), true, false),
+            ("A2".to_owned(), false, true),
+        ];
+        for end in ["\n", "\r\n", "\r", "\r\r\n"] {
+            assert_eq!(read(end), want, "{end:?}");
+        }
     }
 
     #[test]
