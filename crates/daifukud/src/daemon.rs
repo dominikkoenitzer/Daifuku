@@ -1148,7 +1148,7 @@ impl Daemon {
                     q.repeated = daifuku_core::backlog::repeated_ids(&backlog.tasks);
                     q.next = self.queue.next(&path, &backlog).map(|t| t.id.clone());
                     for task in &backlog.tasks {
-                        let claim = self.queue.claims_in(&path).find(|c| c.id == task.id);
+                        let claim = self.queue.claim_on(&path, &task.id);
                         if claim.is_none() && !task.is_open() {
                             continue;
                         }
