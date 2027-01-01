@@ -176,7 +176,9 @@ impl Queue {
             .filter(|(k, id, _)| {
                 *k != key
                     || self.claims.iter().any(|c| {
-                        c.id == *id && c.was.as_ref().is_some_and(|w| folder_key(w) == key)
+                        c.id == *id
+                            && c.was.as_ref().is_some_and(|w| folder_key(w) == key)
+                            && folder_key(&c.backlog) != key
                     })
             })
             .chain(missing_now)
@@ -685,6 +687,42 @@ mod tests {
         });
         q.follow(&fleets, |_| None);
         assert_eq!(q.claims_in(Path::new(NEW)).count(), 1);
+    }
+
+    #[test]
+    fn a_claim_back_on_the_file_it_was_told_of_is_not_let_go_on_one_cut_read() {
+        const NEW: &str = r"D:\new\BACKLOG.md";
+        let cut = &TEXT[..TEXT.find("### A2").expect("TEXT lists A2")];
+        // A stop and a listing may read the same rewrite; only the sweep also runs `finish`.
+        for (reads_of_the_cut, sweep) in [(1, false), (2, false), (2, true)] {
+            let mut q = Queue::default();
+            q.claim(Claim {
+                fleet: Some("crew".into()),
+                ..claim("A2", 7, "s1")
+            });
+            // The fleet names a copy, then its own file again.
+            let there = [("crew".to_owned(), PathBuf::from(NEW))];
+            assert!(q.follow(&there, |_| Some(Ok(backlog(TEXT)))));
+            let back = [("crew".to_owned(), PathBuf::from(FILE))];
+            assert!(q.follow(&back, |_| Some(Ok(backlog(TEXT)))));
+            q.next_look();
+            for _ in 0..reads_of_the_cut {
+                assert!(!q.settle(Path::new(FILE), &backlog(cut)));
+            }
+            // The next read lists it again, and much later one other rewrite is caught cut.
+            q.next_look();
+            assert!(!q.settle(Path::new(FILE), &backlog(TEXT)));
+            if sweep {
+                assert!(!q.finish(Path::new(FILE), &backlog(TEXT)));
+            }
+            q.next_look();
+            q.next_look();
+            assert!(
+                !q.settle(Path::new(FILE), &backlog(cut)),
+                "one cut read lets go of nothing, after {reads_of_the_cut}, sweep {sweep}"
+            );
+            assert!(q.held(7, "s1", |_| true).is_some());
+        }
     }
 
     #[test]
