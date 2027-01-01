@@ -2826,13 +2826,15 @@ impl Daemon {
             self.agents.forget_window(w);
         }
         for p in saved.processes {
-            let running = AgentProcess::open(p.pid)
-                .filter(|a| a.mark.as_ref() == Some(&p.mark) && !a.watch.ended());
+            let opened = AgentProcess::open(p.pid);
+            let ended = opened.as_ref().is_some_and(|a| a.watch.ended());
+            let running = opened.filter(|a| a.mark.as_ref() == Some(&p.mark) && !ended);
             let now = process::started(p.pid).map(|at| process_mark(p.pid, at, clock::boot_id()));
             let there = || {
                 same_process(
                     &p.mark,
                     now.as_deref(),
+                    ended,
                     process::snapshot().contains_key(&p.pid),
                 )
             };
@@ -4713,12 +4715,12 @@ pub(crate) fn shells_in(all: &HashMap<u32, process::Proc>) -> Vec<u32> {
 }
 
 /// Whether the process a save names by its `mark` still runs, by the mark of
-/// the one that has its id now, `None` when that does not read, and whether
-/// there is one at all, `listed`: one the daemon has no right to ask counts
-/// as running. One that ended says when it started for as long as a program
-/// holds on to it, and is no longer listed.
-fn same_process(mark: &str, now: Option<&str>, listed: bool) -> bool {
-    listed && now.is_none_or(|m| m == mark)
+/// the one that has its id now, `None` when that does not read, whether that
+/// one has `ended`, and whether there is one at all, `listed`: one the daemon
+/// has no right to ask counts as running. One that ended says when it started
+/// for as long as a program holds on to it, and is listed a moment longer.
+fn same_process(mark: &str, now: Option<&str>, ended: bool, listed: bool) -> bool {
+    !ended && listed && now.is_none_or(|m| m == mark)
 }
 
 /// Whether the windows of a Windows Terminal that `gone` at the same moment
@@ -9739,12 +9741,16 @@ mod tests {
 
     #[test]
     fn a_process_that_does_not_open_is_not_taken_for_ended() {
-        assert!(same_process("m", Some("m"), true));
-        assert!(!same_process("m", Some("n"), true), "another one");
-        assert!(same_process("m", None, true), "it does not say");
-        assert!(!same_process("m", None, false), "there is none");
+        assert!(same_process("m", Some("m"), false, true));
+        assert!(!same_process("m", Some("n"), false, true), "another one");
+        assert!(same_process("m", None, false, true), "it does not say");
+        assert!(!same_process("m", None, false, false), "there is none");
         assert!(
-            !same_process("m", Some("m"), false),
+            !same_process("m", Some("m"), true, true),
+            "ended, and listed a moment longer"
+        );
+        assert!(
+            !same_process("m", Some("m"), false, false),
             "ended, and still held"
         );
     }
