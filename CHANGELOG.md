@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- A backlog whose lines end with a lone carriage return is read line by line.
+  The whole file counted as one task.
+- A task heading may stand up to three spaces in, or have a tab after `###`.
+  Such a task never went out.
+- When a fleet's config names another backlog and then its first one again, a
+  single read caught in the middle of a save no longer lets go of a task that
+  is being worked on.
+- When a fleet moves to a copy of its backlog, another fleet that works through
+  the first file is not given the task that is still being worked on, and
+  `daifuku task` shows there who has it.
+
 ## 0.4.10, 2026-12-31
 
 - The last line of `install` says to give a Claude Code fleet a folder first.

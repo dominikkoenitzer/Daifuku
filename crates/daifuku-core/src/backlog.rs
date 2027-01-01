@@ -58,7 +58,8 @@ pub fn parse(text: &str) -> Vec<Task> {
     let mut open: Option<(char, usize)> = None;
     let mut comment = false;
     let mut tasks = Vec::new();
-    for line in text.lines() {
+    // A lone carriage return ends a line as well, as in CommonMark.
+    for line in text.split(['\n', '\r']) {
         if comment || (open.is_none() && opens_comment(line)) {
             comment = !line.contains("-->");
         } else if let Some((mark, length, bare)) = fence(line) {
@@ -128,7 +129,13 @@ pub fn id_ok(id: &str) -> bool {
 }
 
 fn task(line: &str) -> Option<Task> {
-    let rest = line.strip_prefix("### ")?;
+    // A heading as CommonMark has it: up to three spaces before, a space or a tab after.
+    let indented = line.trim_start_matches(' ');
+    if line.len() - indented.len() > 3 {
+        return None;
+    }
+    let rest = indented.strip_prefix("###")?;
+    let rest = rest.strip_prefix([' ', '\t'])?;
     let mut parts = rest.split('|');
     let head = parts.next()?.trim();
     let (id, title) = head.split_once('.')?;
@@ -320,6 +327,44 @@ Steps and sources.
             parse("### A1. x\u{feff}y | owner: | status: open\n\u{feff}### A2. z | status: open\n");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].title, "x\u{feff}y");
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_line_as_the_other_line_ends_do() {
+        let read = |end: &str| -> Vec<(String, bool, bool)> {
+            let text = [
+                "### A1. One | owner: | status: open",
+                "```",
+                "### X1. Example | status: open",
+                "```",
+                "### A2. Two | owner: crew-2 | status: done",
+                "",
+            ]
+            .join(end);
+            parse(&text)
+                .into_iter()
+                .map(|t| (t.id.clone(), t.is_open(), t.is_finished()))
+                .collect()
+        };
+        let want = [
+            ("A1".to_owned(), true, false),
+            ("A2".to_owned(), false, true),
+        ];
+        for end in ["\n", "\r\n", "\r", "\r\r\n"] {
+            assert_eq!(read(end), want, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_heading_indented_up_to_three_spaces_or_with_a_tab_is_a_task_too() {
+        let ids = |text: &str| -> Vec<String> { parse(text).into_iter().map(|t| t.id).collect() };
+        let text = " ### A1. One | owner: | status: open\n\
+                    \x20\x20\x20### A2. Two | owner: | status: open\n\
+                    ###\tA3. Three | owner: | status: open\n\
+                    \x20\x20\x20\x20### X1. Indented code | status: open\n\
+                    ###A4. No space | status: open\n";
+        assert_eq!(ids(text), ["A1", "A2", "A3"]);
+        assert!(parse(text).iter().all(Task::is_open));
     }
 
     #[test]

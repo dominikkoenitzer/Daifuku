@@ -176,7 +176,9 @@ impl Queue {
             .filter(|(k, id, _)| {
                 *k != key
                     || self.claims.iter().any(|c| {
-                        c.id == *id && c.was.as_ref().is_some_and(|w| folder_key(w) == key)
+                        c.id == *id
+                            && c.was.as_ref().is_some_and(|w| folder_key(w) == key)
+                            && folder_key(&c.backlog) != key
                     })
             })
             .chain(missing_now)
@@ -351,7 +353,19 @@ impl Queue {
             .iter()
             .filter(|&t| seen.insert(t.id.as_str()))
             .filter(|t| t.is_open())
-            .find(|t| !backlog.taken.contains(&t.id) && !self.claims_in(path).any(|c| c.id == t.id))
+            .find(|t| !backlog.taken.contains(&t.id) && self.claim_on(path, &t.id).is_none())
+    }
+
+    /// The claim on the task `id` of the backlog at `path`: handed out from
+    /// that file, or from another one with its agent told of this one, which has
+    /// not finished it there.
+    pub fn claim_on<'a>(&'a self, path: &'a Path, id: &str) -> Option<&'a Claim> {
+        let key = folder_key(path);
+        self.claims_in(path).find(|c| c.id == id).or_else(|| {
+            self.claims.iter().find(|c| {
+                c.id == id && !c.over && c.was.as_ref().is_some_and(|w| folder_key(w) == key)
+            })
+        })
     }
 
     /// Whether [`MAX_CLAIMS`] are out already, so no more go out.
@@ -685,6 +699,75 @@ mod tests {
         });
         q.follow(&fleets, |_| None);
         assert_eq!(q.claims_in(Path::new(NEW)).count(), 1);
+    }
+
+    #[test]
+    fn a_claim_back_on_the_file_it_was_told_of_is_not_let_go_on_one_cut_read() {
+        const NEW: &str = r"D:\new\BACKLOG.md";
+        let cut = &TEXT[..TEXT.find("### A2").expect("TEXT lists A2")];
+        // A stop and a listing may read the same rewrite; only the sweep also runs `finish`.
+        for (reads_of_the_cut, sweep) in [(1, false), (2, false), (2, true)] {
+            let mut q = Queue::default();
+            q.claim(Claim {
+                fleet: Some("crew".into()),
+                ..claim("A2", 7, "s1")
+            });
+            // The fleet names a copy, then its own file again.
+            let there = [("crew".to_owned(), PathBuf::from(NEW))];
+            assert!(q.follow(&there, |_| Some(Ok(backlog(TEXT)))));
+            let back = [("crew".to_owned(), PathBuf::from(FILE))];
+            assert!(q.follow(&back, |_| Some(Ok(backlog(TEXT)))));
+            q.next_look();
+            for _ in 0..reads_of_the_cut {
+                assert!(!q.settle(Path::new(FILE), &backlog(cut)));
+            }
+            // The next read lists it again, and much later one other rewrite is caught cut.
+            q.next_look();
+            assert!(!q.settle(Path::new(FILE), &backlog(TEXT)));
+            if sweep {
+                assert!(!q.finish(Path::new(FILE), &backlog(TEXT)));
+            }
+            q.next_look();
+            q.next_look();
+            assert!(
+                !q.settle(Path::new(FILE), &backlog(cut)),
+                "one cut read lets go of nothing, after {reads_of_the_cut}, sweep {sweep}"
+            );
+            assert!(q.held(7, "s1", |_| true).is_some());
+        }
+    }
+
+    #[test]
+    fn a_task_that_moved_on_does_not_go_out_again_from_the_file_its_agent_was_told_of() {
+        const NEW: &str = r"D:\new\BACKLOG.md";
+        let mut q = Queue::default();
+        q.claim(Claim {
+            fleet: Some("crew".into()),
+            ..claim("A1", 7, "s1")
+        });
+        let moved = [("crew".to_owned(), PathBuf::from(NEW))];
+        assert!(q.follow(&moved, |_| Some(Ok(backlog(TEXT)))), "copied");
+        // A later config lets another fleet work through the old file.
+        let shared = [
+            ("crew".to_owned(), PathBuf::from(NEW)),
+            ("docs".to_owned(), PathBuf::from(FILE)),
+        ];
+        assert!(!q.follow(&shared, |_| Some(Ok(backlog(TEXT)))));
+        for file in [NEW, FILE, r"c:\WORK\backlog.md"] {
+            assert_eq!(
+                q.next(Path::new(file), &backlog(TEXT)).unwrap().id,
+                "A2",
+                "{file}"
+            );
+            // `daifuku task` shows who has it there.
+            assert_eq!(q.claim_on(Path::new(file), "A1").unwrap().window, 7);
+        }
+        // Finished there, then set back to open.
+        let done = TEXT.replacen("status: open", "status: done", 1);
+        assert!(q.finish(Path::new(FILE), &backlog(&done)));
+        assert!(q.claim_on(Path::new(FILE), "A1").is_none());
+        assert_eq!(q.next(Path::new(FILE), &backlog(TEXT)).unwrap().id, "A1");
+        assert_eq!(q.next(Path::new(NEW), &backlog(TEXT)).unwrap().id, "A2");
     }
 
     #[test]
