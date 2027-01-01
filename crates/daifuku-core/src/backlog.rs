@@ -129,7 +129,13 @@ pub fn id_ok(id: &str) -> bool {
 }
 
 fn task(line: &str) -> Option<Task> {
-    let rest = line.strip_prefix("### ")?;
+    // A heading as CommonMark has it: up to three spaces before, a space or a tab after.
+    let indented = line.trim_start_matches(' ');
+    if line.len() - indented.len() > 3 {
+        return None;
+    }
+    let rest = indented.strip_prefix("###")?;
+    let rest = rest.strip_prefix([' ', '\t'])?;
     let mut parts = rest.split('|');
     let head = parts.next()?.trim();
     let (id, title) = head.split_once('.')?;
@@ -347,6 +353,18 @@ Steps and sources.
         for end in ["\n", "\r\n", "\r", "\r\r\n"] {
             assert_eq!(read(end), want, "{end:?}");
         }
+    }
+
+    #[test]
+    fn a_heading_indented_up_to_three_spaces_or_with_a_tab_is_a_task_too() {
+        let ids = |text: &str| -> Vec<String> { parse(text).into_iter().map(|t| t.id).collect() };
+        let text = " ### A1. One | owner: | status: open\n\
+                    \x20\x20\x20### A2. Two | owner: | status: open\n\
+                    ###\tA3. Three | owner: | status: open\n\
+                    \x20\x20\x20\x20### X1. Indented code | status: open\n\
+                    ###A4. No space | status: open\n";
+        assert_eq!(ids(text), ["A1", "A2", "A3"]);
+        assert!(parse(text).iter().all(Task::is_open));
     }
 
     #[test]
