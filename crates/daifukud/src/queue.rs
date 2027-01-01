@@ -503,7 +503,7 @@ impl Queue {
 }
 
 /// Renames `file` to its name with `.unreadable` after it. True when it went.
-fn put_aside(file: &Path) -> bool {
+pub(crate) fn put_aside(file: &Path) -> bool {
     let aside = file.with_extension("json.unreadable");
     let went = std::fs::rename(file, &aside).is_ok();
     if went {
