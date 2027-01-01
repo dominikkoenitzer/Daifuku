@@ -12,6 +12,7 @@
 - When a fleet moves to a copy of its backlog, another fleet that works through
   the first file is not given the task that is still being worked on, and
   `daifuku task` shows there who has it.
+- An agent that ends just as the daemon starts is no longer shown as working.
 
 ## 0.4.10, 2026-12-31
 
