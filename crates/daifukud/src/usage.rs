@@ -655,7 +655,8 @@ mod tests {
         let file = dir.join("usage.json");
         // As a version this one cannot read might have written it; then empty, cut and not text.
         let newer = br#"{"accounts": [{"folder": "C:\\Users\\me\\.claude-work"}]}"#;
-        for kept in [&newer[..], b"", br#"[{"folder": "C:"#, b"\xff\xfe["] {
+        let all = [&newer[..], b"", br#"[{"folder": "C:"#, b"\xff\xfe["];
+        for kept in all {
             std::fs::write(&file, kept).unwrap();
             let start = || {
                 let mut b = Book {
@@ -668,10 +669,12 @@ mod tests {
             let mut b = start();
             b.note(&report(r"C:\a", Some(50), None), None, stamp(NOW));
             b.save(&daifuku_win::setup::private_file_sddl(None, false));
-            let aside = std::fs::read(dir.join("usage.json.unreadable")).unwrap();
-            assert_eq!(aside, kept, "the numbers it holds are not lost");
             // The daemon starts again: the new numbers are there.
             assert!(start().limits(Path::new(r"C:\a")).is_some());
+        }
+        for (kept, end) in all.iter().zip(["", ".2", ".3", ".4"]) {
+            let aside = std::fs::read(dir.join(format!("usage.json.unreadable{end}"))).unwrap();
+            assert_eq!(aside, *kept, "the numbers it holds are not lost");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
