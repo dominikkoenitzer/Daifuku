@@ -13,6 +13,9 @@
   the first file is not given the task that is still being worked on, and
   `daifuku task` shows there who has it.
 - An agent that ends just as the daemon starts is no longer shown as working.
+- A usage file that does not read is no longer saved over. A damaged one is kept
+  under its name with `.unreadable` after it, and new numbers are saved again.
+  One that another program holds stays as it is until the daemon starts again.
 
 ## 0.4.10, 2026-12-31
 
