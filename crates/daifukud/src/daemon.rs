@@ -2778,7 +2778,7 @@ impl Daemon {
             return;
         };
         let file = state_to_read(own, self.legacy_state_file.as_deref());
-        let text = match daifuku_win::day::read_day_only(file) {
+        let text = match read_while_held(file) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
@@ -7749,6 +7749,44 @@ mod tests {
         assert_eq!(d.dormant.len(), 1);
         assert!(d.peers_file.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_file_held_for_a_moment_at_start_is_read() {
+        use daifuku_core::state::HookEvent;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("daifuku-held-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        let event = |name: &str, at: u64| HookEvent {
+            session_id: "s".into(),
+            hook_event_name: name.into(),
+            daifuku_at: Some(at),
+            ..HookEvent::default()
+        };
+        let mut before = daemon();
+        before.state_file = Some(file.clone());
+        before.agents.apply(7, &event("PreToolUse", 10));
+        before.agents.apply(7, &event("SessionEnd", 30));
+        before.save(true);
+        let mut after = daemon();
+        after.state_file = Some(file.clone());
+        // A scanner or a backup tool lets go of it soon after the daemon
+        // starts at logon.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(holder);
+        });
+        after.restore();
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // The save came back: a late hook of the session that ended is still late.
+        assert!(!after.agents.apply(7, &event("PostToolUse", 20)));
     }
 
     #[test]
