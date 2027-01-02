@@ -92,8 +92,9 @@ For an elevated daemon the second line is `schtasks /Run /TN "\Daifuku\Daemon-<S
 | `C:\Program Files\Daifuku\` | `daifuku.exe`, `daifukud.exe` |
 | `C:\ProgramData\Daifuku\daifuku.json` | the config |
 | `C:\ProgramData\Daifuku\state-<SID>.json` | open fleets and agent states, saved by an elevated daemon; a daemon restarted within five minutes, in the same Windows start, picks them up |
+| `C:\ProgramData\Daifuku\tasks-<SID>.json` | the tasks an elevated daemon handed out. One that is no list of tasks is put aside as `tasks-<SID>.json.unreadable`, later ones as `.unreadable.2` and so on; nothing reads those again |
 | `C:\ProgramData\Daifuku\logs\` | an elevated daemon's log, `daifukud.log`, starting over at 1 MiB with the six before it kept as `daifukud.1.log` to `daifukud.6.log`, at level `info` |
-| `%LocalAppData%\Daifuku\` | the saved state and `logs\` of a daemon with the user's own rights, the default |
+| `%LocalAppData%\Daifuku\` | the saved state, the tasks and `logs\` of a daemon with the user's own rights, the default |
 
 The pipes are `\\.\pipe\daifuku-<session>-hook` and `\\.\pipe\daifuku-<session>-control`, one pair per signed-in session.
 

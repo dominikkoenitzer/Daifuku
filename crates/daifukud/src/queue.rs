@@ -502,9 +502,14 @@ impl Queue {
     }
 }
 
-/// Renames `file` to its name with `.unreadable` after it. True when it went.
-fn put_aside(file: &Path) -> bool {
-    let aside = file.with_extension("json.unreadable");
+/// Renames `file` to its first free name ending in `.unreadable` or `.unreadable.<n>`. True when it went.
+pub(crate) fn put_aside(file: &Path) -> bool {
+    let mut aside = file.with_extension("json.unreadable");
+    let mut n = 1;
+    while aside.exists() {
+        n += 1;
+        aside = file.with_extension(format!("json.unreadable.{n}"));
+    }
     let went = std::fs::rename(file, &aside).is_ok();
     if went {
         crate::daemon::keep_day_only(&aside);
@@ -945,7 +950,8 @@ mod tests {
         let file = dir.join("tasks.json");
         // As a version this one cannot read might have written it; then empty, cut and not text.
         let newer = br#"{"claims": [{"backlog": "C:\\work\\BACKLOG.md", "id": "A1"}]}"#;
-        for kept in [&newer[..], b"", br#"[{"backlog": "C:"#, b"\xff\xfe["] {
+        let all = [&newer[..], b"", br#"[{"backlog": "C:"#, b"\xff\xfe["];
+        for kept in all {
             std::fs::write(&file, kept).unwrap();
             let start = || {
                 let mut q = Queue {
@@ -958,10 +964,12 @@ mod tests {
             let mut q = start();
             assert!(q.claim(claim("A2", 7, "s2")));
             q.save(&daifuku_win::setup::private_file_sddl(None, false));
-            let aside = std::fs::read(dir.join("tasks.json.unreadable")).unwrap();
-            assert_eq!(aside, kept, "the claims it holds are not lost");
             // The daemon starts again: A2 is still out.
             assert_eq!(start().claims_in(Path::new(FILE)).count(), 1);
+        }
+        for (kept, end) in all.iter().zip(["", ".2", ".3", ".4"]) {
+            let aside = std::fs::read(dir.join(format!("tasks.json.unreadable{end}"))).unwrap();
+            assert_eq!(aside, *kept, "the claims it holds are not lost");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

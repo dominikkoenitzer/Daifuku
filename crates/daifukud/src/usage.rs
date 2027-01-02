@@ -254,23 +254,40 @@ impl Book {
 
     /// Reads [`Book::file`]. An account whose windows have all reset since
     /// has nothing left worth showing and is dropped.
+    ///
+    /// A file whose text is no list of accounts is put aside, as the tasks file is. One that
+    /// cannot be opened stays, and nothing is saved over it.
     pub fn load(&mut self, now: u64) {
-        let Some(file) = &self.file else { return };
-        let Ok(text) = daifuku_win::day::read_day_only(file) else {
+        let Some(file) = self.file.clone() else {
             return;
         };
-        let Ok(mut entries) = serde_json::from_str::<Vec<Entry>>(&text) else {
-            tracing::warn!(path = %file.display(), "ignored an unreadable usage file");
-            return;
-        };
-        entries.retain(|e| {
-            [e.limits.five_hour, e.limits.seven_day]
-                .into_iter()
-                .flatten()
-                .any(|w| !w.has_reset(now))
+        let read = crate::daemon::read_while_held(&file).and_then(|text| {
+            serde_json::from_str::<Vec<Entry>>(&text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         });
-        entries.truncate(MAX_ACCOUNTS);
-        self.entries = entries;
+        match read {
+            Ok(mut entries) => {
+                entries.retain(|e| {
+                    [e.limits.five_hour, e.limits.seven_day]
+                        .into_iter()
+                        .flatten()
+                        .any(|w| !w.has_reset(now))
+                });
+                entries.truncate(MAX_ACCOUNTS);
+                self.entries = entries;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::InvalidData
+                    && crate::queue::put_aside(&file) =>
+            {
+                tracing::warn!(path = %file.display(), error = %e, "the usage file does not read; it was put aside as .unreadable");
+            }
+            Err(e) => {
+                tracing::warn!(path = %file.display(), error = %e, "the usage file does not read; it stays as it is and the usage is not saved until the daemon starts again");
+                self.file = None;
+            }
+        }
     }
 
     /// Writes [`Book::file`], made with the access list `sddl` as the saved
@@ -628,5 +645,76 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].folder, r"C:\b");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_usage_file_that_does_not_read_is_kept_aside_and_the_next_numbers_are_saved() {
+        let dir = std::env::temp_dir().join(format!("daifuku-usage-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("usage.json");
+        // As a version this one cannot read might have written it; then empty, cut and not text.
+        let newer = br#"{"accounts": [{"folder": "C:\\Users\\me\\.claude-work"}]}"#;
+        let all = [&newer[..], b"", br#"[{"folder": "C:"#, b"\xff\xfe["];
+        for kept in all {
+            std::fs::write(&file, kept).unwrap();
+            let start = || {
+                let mut b = Book {
+                    file: Some(file.clone()),
+                    ..Book::default()
+                };
+                b.load(NOW);
+                b
+            };
+            let mut b = start();
+            b.note(&report(r"C:\a", Some(50), None), None, stamp(NOW));
+            b.save(&daifuku_win::setup::private_file_sddl(None, false));
+            // The daemon starts again: the new numbers are there.
+            assert!(start().limits(Path::new(r"C:\a")).is_some());
+        }
+        for (kept, end) in all.iter().zip(["", ".2", ".3", ".4"]) {
+            let aside = std::fs::read(dir.join(format!("usage.json.unreadable{end}"))).unwrap();
+            assert_eq!(aside, *kept, "the numbers it holds are not lost");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_usage_file_another_program_holds_is_not_saved_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("daifuku-usage-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("usage.json");
+        let sddl = daifuku_win::setup::private_file_sddl(None, false);
+        let mut first = Book {
+            file: Some(file.clone()),
+            ..Book::default()
+        };
+        first.note(&report(r"C:\a", Some(50), None), None, stamp(NOW));
+        first.save(&sddl);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let mut b = Book {
+            file: Some(file.clone()),
+            ..Book::default()
+        };
+        b.load(NOW);
+        drop(held);
+        b.note(&report(r"C:\b", Some(5), None), None, stamp(NOW));
+        b.save(&sddl);
+        let mut again = Book {
+            file: Some(file),
+            ..Book::default()
+        };
+        again.load(NOW);
+        assert!(
+            again.limits(Path::new(r"C:\a")).is_some(),
+            "the numbers it held are not saved over"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

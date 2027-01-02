@@ -212,7 +212,8 @@ jobs:
       # real-time protection is on, and it cannot say what the behaviour
       # scanner will make of the install. -DisableRemediation makes it ignore
       # Defender's exclusions, so a runner that excludes its drives still
-      # scans these files. Exit 2 means a threat was found; 0 means clean.
+      # scans these files. Exit 2 means a threat was found, or that the
+      # scan did not run, which its output says; 0 means clean.
       # The engine's state is printed with the result.
       - name: Defender scans the built binaries
         shell: pwsh
@@ -231,9 +232,10 @@ jobs:
           )
           foreach ($f in $files) {
               Write-Output "scanning $f"
-              & $mp -Scan -ScanType 3 -File $f -DisableRemediation
+              $said = & $mp -Scan -ScanType 3 -File $f -DisableRemediation | Out-String
               $code = $LASTEXITCODE
-              Write-Output "MpCmdRun exit $code for $f"
+              Write-Output $said "MpCmdRun exit $code for $f"
+              if ($said -match 'Failed with hr') { throw "the scan of $f did not run (exit $code)" }
               if ($code -eq 2) { throw "Defender found a threat in $f" }
               if ($code -ne 0) { throw "the scan of $f did not finish cleanly (exit $code)" }
           }
