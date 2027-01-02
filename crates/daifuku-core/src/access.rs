@@ -122,6 +122,31 @@ mod tests {
     }
 
     #[test]
+    fn each_right_to_change_the_file_counts_on_its_own() {
+        for right in [
+            "0x2",
+            "0x4",
+            "0x10",
+            "0x40",
+            "0x100",
+            "0x10000",
+            "0x40000",
+            "0x80000",
+            "0x10000000",
+            "0x40000000",
+        ] {
+            let sddl = format!("O:BAD:P{ADMINS}(A;;{right};;;WD)");
+            assert_eq!(others(&sddl), ["WD"], "{right}");
+        }
+    }
+
+    #[test]
+    fn everyone_who_may_write_is_named_once() {
+        let sddl = format!("O:BAD:P{ADMINS}(A;;FA;;;WD)(A;;FW;;;{THEM})(A;;GW;;;WD)");
+        assert_eq!(others(&sddl), ["WD", THEM]);
+    }
+
+    #[test]
     fn a_text_that_does_not_read_lets_someone_else_in() {
         for sddl in [
             "",
